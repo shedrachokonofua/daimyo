@@ -15,6 +15,10 @@ use crate::git_pattern::{RefPattern, valid_literal_ref};
 /// streamed directly upstream with no size cap.
 pub const MAX_GIT_COMMAND_BLOCK_BYTES: usize = 1024 * 1024;
 
+/// Refusal reason returned when a push requests the `push-options` capability
+/// on a grant with `allowPushOptions: false`.
+pub const PUSH_OPTIONS_REFUSED: &str = "push options are not allowed on this grant";
+
 /// One proposed ref update parsed from a `git-receive-pack` request body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefUpdate {
@@ -38,6 +42,26 @@ impl RefUpdate {
     }
 }
 
+/// Parsed flush-terminated pkt-line command block from a `git-receive-pack` request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlock {
+    /// Proposed ref updates in command order.
+    pub updates: Vec<RefUpdate>,
+    /// Whether the first command line requested the `push-options` capability
+    /// (meaning a flush-terminated list of push options follows the command block).
+    pub push_options: bool,
+}
+
+impl CommandBlock {
+    /// Empty command block representing a pure `0000` flush probe.
+    pub fn empty() -> Self {
+        Self {
+            updates: Vec::new(),
+            push_options: false,
+        }
+    }
+}
+
 /// Incremental scan result of the pkt-line header block at the start of a
 /// `git-receive-pack` HTTP request body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +72,7 @@ pub enum ScanOutcome {
     /// (modifies zero refs; safe to forward unchanged).
     EmptyProbe,
     /// Complete pkt-line command list parsed up to the terminating `0000` flush packet.
-    Complete(Vec<RefUpdate>),
+    Complete(CommandBlock),
     /// Malformed, truncated, or disallowed pkt-line command list (reject fail-closed).
     Invalid(String),
 }
@@ -62,6 +86,7 @@ pub enum ScanOutcome {
 pub fn scan_command_block(buf: &[u8], eof: bool) -> ScanOutcome {
     let mut pos = 0usize;
     let mut updates = Vec::new();
+    let mut push_options = false;
     let mut saw_flush = false;
 
     while pos < buf.len() {
@@ -123,6 +148,15 @@ pub fn scan_command_block(buf: &[u8], eof: bool) -> ScanOutcome {
                         "unexpected NUL capabilities on non-first command line".to_owned(),
                     );
                 }
+                let caps_bytes = &payload[nul + 1..];
+                if caps_bytes.contains(&0) {
+                    return ScanOutcome::Invalid(
+                        "unexpected NUL byte in git-receive-pack capabilities".to_owned(),
+                    );
+                }
+                push_options = caps_bytes
+                    .split(|b| b.is_ascii_whitespace())
+                    .any(|cap| cap == b"push-options");
                 &payload[..nul]
             }
             None => payload,
@@ -175,17 +209,34 @@ pub fn scan_command_block(buf: &[u8], eof: bool) -> ScanOutcome {
         return ScanOutcome::Invalid("git-receive-pack contained no ref updates".to_owned());
     }
 
-    ScanOutcome::Complete(updates)
+    ScanOutcome::Complete(CommandBlock {
+        updates,
+        push_options,
+    })
 }
 
 /// Parses a complete `git-receive-pack` request body (for tests and full-body checks).
 pub fn parse_receive_pack_updates(body: &[u8]) -> Result<Vec<RefUpdate>, String> {
     match scan_command_block(body, true) {
-        ScanOutcome::Complete(updates) => Ok(updates),
+        ScanOutcome::Complete(block) => Ok(block.updates),
         ScanOutcome::EmptyProbe => Ok(Vec::new()),
         ScanOutcome::Invalid(reason) => Err(reason),
         ScanOutcome::NeedMore => Err("git-receive-pack command list incomplete".to_owned()),
     }
+}
+
+/// Validates a parsed `git-receive-pack` command block against the grant's
+/// `refs` allowlist, optional `expected_old_sha`, and `allow_push_options` flag.
+pub fn validate_receive_pack_command(
+    block: &CommandBlock,
+    refs: Option<&[RefPattern]>,
+    expected_old_sha: Option<&str>,
+    allow_push_options: bool,
+) -> Result<(), String> {
+    if !allow_push_options && block.push_options {
+        return Err(PUSH_OPTIONS_REFUSED.to_owned());
+    }
+    validate_receive_pack_updates(&block.updates, refs, expected_old_sha)
 }
 
 /// Validates parsed ref updates against the grant's `refs` allowlist and
@@ -235,18 +286,20 @@ pub fn validate_receive_pack_updates(
     Ok(())
 }
 
-/// Validates every proposed ref update in a complete `body` against the grant's
-/// `refs` allowlist and optional `expected_old_sha` constraint.
+/// Validates every proposed ref update and capability flag in a complete `body`
+/// against the grant's `refs` allowlist, optional `expected_old_sha`, and
+/// `allow_push_options` constraint.
 pub fn validate_receive_pack_body(
     body: &[u8],
     refs: Option<&[RefPattern]>,
     expected_old_sha: Option<&str>,
+    allow_push_options: bool,
 ) -> Result<Vec<RefUpdate>, String> {
     match scan_command_block(body, true) {
         ScanOutcome::EmptyProbe => Ok(Vec::new()),
-        ScanOutcome::Complete(updates) => {
-            validate_receive_pack_updates(&updates, refs, expected_old_sha)?;
-            Ok(updates)
+        ScanOutcome::Complete(block) => {
+            validate_receive_pack_command(&block, refs, expected_old_sha, allow_push_options)?;
+            Ok(block.updates)
         }
         ScanOutcome::Invalid(reason) => Err(reason),
         ScanOutcome::NeedMore => Err("git-receive-pack command list incomplete".to_owned()),
@@ -313,31 +366,88 @@ mod tests {
         // Allowed literal ref passes.
         let ok_line = format!("{OLD} {NEW} refs/heads/cicada/action-42\0report-status\n");
         let ok_body = receive_pack_body(&[ok_line.as_bytes()]);
-        assert!(validate_receive_pack_body(&ok_body, Some(&allowed), None).is_ok());
+        assert!(validate_receive_pack_body(&ok_body, Some(&allowed), None, true).is_ok());
 
         // Disallowed ref fails.
         let bad_line = format!("{OLD} {NEW} refs/heads/main\0report-status\n");
         let bad_body = receive_pack_body(&[bad_line.as_bytes()]);
-        assert!(validate_receive_pack_body(&bad_body, Some(&allowed), None).is_err());
+        assert!(validate_receive_pack_body(&bad_body, Some(&allowed), None, true).is_err());
 
         // Mixed push (one allowed + one disallowed) fails atomically.
         let mixed = receive_pack_body(&[
             ok_line.as_bytes(),
             format!("{OLD} {NEW} refs/heads/main\n").as_bytes(),
         ]);
-        assert!(validate_receive_pack_body(&mixed, Some(&allowed), None).is_err());
+        assert!(validate_receive_pack_body(&mixed, Some(&allowed), None, true).is_err());
 
         // Deletion fails under scoped refs.
         let del = format!("{OLD} {ZERO} refs/heads/cicada/action-42\0report-status\n");
         let del_body = receive_pack_body(&[del.as_bytes()]);
-        assert!(validate_receive_pack_body(&del_body, Some(&allowed), None).is_err());
+        assert!(validate_receive_pack_body(&del_body, Some(&allowed), None, true).is_err());
 
         // expectedOldSha matches and mismatches.
-        assert!(validate_receive_pack_body(&ok_body, Some(&allowed), Some(OLD)).is_ok());
-        assert!(validate_receive_pack_body(&ok_body, Some(&allowed), Some(NEW)).is_err());
+        assert!(validate_receive_pack_body(&ok_body, Some(&allowed), Some(OLD), true).is_ok());
+        assert!(validate_receive_pack_body(&ok_body, Some(&allowed), Some(NEW), true).is_err());
 
         // Malformed / truncated body fails closed.
-        assert!(validate_receive_pack_body(b"0010short", Some(&allowed), None).is_err());
-        assert!(validate_receive_pack_body(b"0000PACK", Some(&allowed), None).is_err());
+        assert!(validate_receive_pack_body(b"0010short", Some(&allowed), None, true).is_err());
+        assert!(validate_receive_pack_body(b"0000PACK", Some(&allowed), None, true).is_err());
+    }
+
+    #[test]
+    fn detects_and_enforces_push_options_capability() {
+        let allowed = vec![RefPattern::parse("refs/heads/cicada/action-42").unwrap()];
+
+        let without_opts = receive_pack_body(&[format!(
+            "{OLD} {NEW} refs/heads/cicada/action-42\0report-status side-band-64k\n"
+        )
+        .as_bytes()]);
+        assert!(validate_receive_pack_body(&without_opts, Some(&allowed), None, false).is_ok());
+        assert!(validate_receive_pack_body(&without_opts, None, None, false).is_ok());
+
+        // Similar capability names or agent strings must not trigger a false positive.
+        let lookalike = receive_pack_body(&[format!(
+            "{OLD} {NEW} refs/heads/cicada/action-42\0report-status push-options-v2 agent=push-options\n"
+        )
+        .as_bytes()]);
+        assert!(validate_receive_pack_body(&lookalike, None, None, false).is_ok());
+
+        // Real push-options negotiation followed by the second flush-terminated pkt-line section.
+        for caps in [
+            "push-options\n",
+            "report-status push-options side-band-64k\n",
+            "report-status push-options\n",
+        ] {
+            let mut body = Vec::new();
+            body.extend_from_slice(&pkt_line(
+                format!("{OLD} {NEW} refs/heads/cicada/action-42\0{caps}").as_bytes(),
+            ));
+            body.extend_from_slice(b"0000");
+            body.extend_from_slice(&pkt_line(b"merge_request.create=true\n"));
+            body.extend_from_slice(b"0000PACKdummy");
+
+            let err = validate_receive_pack_body(&body, Some(&allowed), None, false).unwrap_err();
+            assert_eq!(err, PUSH_OPTIONS_REFUSED);
+            assert!(validate_receive_pack_body(&body, Some(&allowed), None, true).is_ok());
+        }
+
+        // Shallow line followed by a push-options command line is still caught.
+        let mut shallow_with_opts = Vec::new();
+        shallow_with_opts.extend_from_slice(&pkt_line(format!("shallow {OLD}\n").as_bytes()));
+        shallow_with_opts.extend_from_slice(&pkt_line(
+            format!("{OLD} {NEW} refs/heads/cicada/action-42\0push-options\n").as_bytes(),
+        ));
+        shallow_with_opts.extend_from_slice(b"0000PACKdummy");
+        assert_eq!(
+            validate_receive_pack_body(&shallow_with_opts, None, None, false).unwrap_err(),
+            PUSH_OPTIONS_REFUSED
+        );
+
+        // Embedded NUL inside capabilities is rejected fail-closed.
+        let embedded_nul = receive_pack_body(&[format!(
+            "{OLD} {NEW} refs/heads/cicada/action-42\0report-status\0push-options\n"
+        )
+        .as_bytes()]);
+        assert!(validate_receive_pack_body(&embedded_nul, None, None, true).is_err());
     }
 }

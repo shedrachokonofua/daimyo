@@ -35,6 +35,13 @@ spec:
                           - read
                           - write
                           type: string
+                        allowPushOptions:
+                          description: |-
+                            Whether Git push options (`push-options` capability on
+                            `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+                            `true`; set to `false` to refuse pushes requesting `push-options`.
+                          nullable: true
+                          type: boolean
                         expectedOldSha:
                           description: |-
                             Optional exact old commit SHA required on compare-and-update pushes for

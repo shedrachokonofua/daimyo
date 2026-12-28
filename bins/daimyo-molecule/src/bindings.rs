@@ -13,7 +13,9 @@ use daimyo_sidecar::files::{Broker, FileRoots, FilesClient, Plan};
 use daimyo_sidecar::journal::{BatchVerdict, Journal, ToolAnnotationStore};
 use daimyo_sidecar::mcp::{ParkStart, Parked, audit, park_start, park_wait};
 use daimyo_types::contract::{AgentEvent, DeltaKind as ContractDeltaKind};
-use daimyo_types::git_receive::{MAX_GIT_COMMAND_BLOCK_BYTES, ScanOutcome, scan_command_block};
+use daimyo_types::git_receive::{
+    CommandBlock, MAX_GIT_COMMAND_BLOCK_BYTES, ScanOutcome, scan_command_block,
+};
 use daimyo_types::git_route::{GitEndpoint, GitGrantRule, GitRequest};
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::tool_files::{FILE_KEY, McpFileRule, OUT_KEY};
@@ -2435,7 +2437,7 @@ impl ScopedPush {
 
     /// Scans what is held; `Ok(true)` once the block is complete and allowed.
     fn scan(&self, eof: bool) -> anyhow::Result<bool> {
-        let updates = match scan_command_block(&self.held, eof) {
+        let block = match scan_command_block(&self.held, eof) {
             ScanOutcome::NeedMore if eof => {
                 anyhow::bail!("git push refused: git-receive-pack command list incomplete")
             }
@@ -2443,12 +2445,12 @@ impl ScopedPush {
                 anyhow::bail!("git push refused: command block exceeds validation limit")
             }
             ScanOutcome::NeedMore => return Ok(false),
-            ScanOutcome::EmptyProbe => Vec::new(),
-            ScanOutcome::Complete(updates) => updates,
+            ScanOutcome::EmptyProbe => CommandBlock::empty(),
+            ScanOutcome::Complete(block) => block,
             ScanOutcome::Invalid(reason) => anyhow::bail!("git push refused: {reason}"),
         };
         self.rule
-            .check_updates(&updates)
+            .check_command(&block)
             .map_err(|reason| anyhow::anyhow!("git push refused: {reason}"))?;
         Ok(true)
     }
@@ -3905,6 +3907,7 @@ mod tests {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }
     }
 
@@ -4085,6 +4088,14 @@ mod tests {
     }
 
     fn scoped_git(refs: Option<&str>, expected_old_sha: Option<&str>) -> IssuedGrant {
+        scoped_git_with_push_options(refs, expected_old_sha, None)
+    }
+
+    fn scoped_git_with_push_options(
+        refs: Option<&str>,
+        expected_old_sha: Option<&str>,
+        allow_push_options: Option<bool>,
+    ) -> IssuedGrant {
         IssuedGrant::Git {
             name: "scoped".to_owned(),
             upstream: url::Url::parse("https://git.example").unwrap(),
@@ -4094,6 +4105,7 @@ mod tests {
             refs: refs.map(|r| vec![r.to_owned()]),
             expected_old_sha: expected_old_sha.map(str::to_owned),
             fast_forward_only: false,
+            allow_push_options,
         }
     }
 
@@ -4127,12 +4139,29 @@ mod tests {
     /// Pushes `refname` through a [`ScopedPush`] under `rule`, the command
     /// block split across writes, and returns what reached the forge.
     async fn scoped_push(rule: GitGrantRule, old: &str, refname: &str) -> anyhow::Result<Vec<u8>> {
+        scoped_push_with_caps(rule, old, refname, "report-status", &[]).await
+    }
+
+    async fn scoped_push_with_caps(
+        rule: GitGrantRule,
+        old: &str,
+        refname: &str,
+        caps: &str,
+        push_options: &[&str],
+    ) -> anyhow::Result<Vec<u8>> {
         let recorder = Recorder::default();
         let mut push = ScopedPush::new(Box::new(recorder.clone()), rule);
         // The advertisement read passes through untouched.
         push.read().await?;
-        let mut body = pkt(&format!("{old} {NEW} {refname}\0report-status\n"));
-        body.extend_from_slice(b"0000PACK-bytes-follow");
+        let mut body = pkt(&format!("{old} {NEW} {refname}\0{caps}\n"));
+        body.extend_from_slice(b"0000");
+        if !push_options.is_empty() {
+            for option in push_options {
+                body.extend_from_slice(&pkt(&format!("{option}\n")));
+            }
+            body.extend_from_slice(b"0000");
+        }
+        body.extend_from_slice(b"PACK-bytes-follow");
         let (head, tail) = body.split_at(10);
         push.write(head.to_vec()).await?;
         assert!(recorder.0.lock().unwrap().is_empty(), "held until checked");
@@ -4195,6 +4224,74 @@ mod tests {
         push.write(b"00a0abc".to_vec()).await.unwrap();
         assert!(push.read().await.is_err());
         assert!(recorder.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn allow_push_options_is_enforced_in_molecule_scoped_push() {
+        let rule = |refs: Option<&str>, allow_push_options: Option<bool>| {
+            GitGrantRule::from_issued(&scoped_git_with_push_options(
+                refs,
+                None,
+                allow_push_options,
+            ))
+            .unwrap()
+            .unwrap()
+        };
+
+        // 1. select_git_grant attaches a ScopedPush rule when allowPushOptions is false
+        //    even without ref restrictions.
+        let no_opts_unscoped = vec![scoped_git_with_push_options(None, None, Some(false))];
+        let (_, _, scope) = select_git_grant(
+            &no_opts_unscoped,
+            "https://git.example/so/app.git",
+            GitService::ReceivePack,
+        )
+        .unwrap();
+        assert!(scope.is_some_and(|r| r.is_scoped() && !r.allow_push_options));
+
+        // 2. Normal push without push-options succeeds when allowPushOptions is false.
+        let ok = scoped_push_with_caps(
+            rule(Some("refs/heads/cicada/a-1"), Some(false)),
+            OLD,
+            "refs/heads/cicada/a-1",
+            "report-status side-band-64k",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(ok.ends_with(b"0000PACK-bytes-follow"));
+
+        // 3. Push requesting push-options is refused before anything reaches the forge.
+        let recorder = Recorder::default();
+        let mut blocked = ScopedPush::new(Box::new(recorder.clone()), rule(None, Some(false)));
+        blocked.read().await.unwrap();
+        let mut body = pkt(&format!(
+            "{OLD} {NEW} refs/heads/cicada/a-1\0report-status push-options\n"
+        ));
+        body.extend_from_slice(b"0000");
+        body.extend_from_slice(&pkt("merge_request.create=true\n"));
+        body.extend_from_slice(b"0000PACK-bytes-follow");
+        let err = blocked.write(body).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("git push refused: push options are not allowed on this grant"),
+            "{err}"
+        );
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        // 4. Push requesting push-options succeeds when unset or explicitly true.
+        for allow in [None, Some(true)] {
+            let sent = scoped_push_with_caps(
+                rule(Some("refs/heads/cicada/a-1"), allow),
+                OLD,
+                "refs/heads/cicada/a-1",
+                "report-status push-options",
+                &["merge_request.create=true"],
+            )
+            .await
+            .unwrap();
+            assert!(sent.ends_with(b"0000PACK-bytes-follow"));
+        }
     }
 
     #[test]

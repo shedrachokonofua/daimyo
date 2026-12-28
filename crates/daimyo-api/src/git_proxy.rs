@@ -31,7 +31,7 @@ use daimyo_identity::{Authenticator, GitFenceClaim, GitProxyIdentity, TaskTokenI
 use daimyo_sandbox::{ExecEnv, ExecEnvContext, SandboxError};
 use daimyo_types::crd::GitAccess;
 use daimyo_types::git_pattern::RepoPattern;
-use daimyo_types::git_receive::{MAX_GIT_COMMAND_BLOCK_BYTES, RefUpdate, ScanOutcome};
+use daimyo_types::git_receive::{CommandBlock, MAX_GIT_COMMAND_BLOCK_BYTES, ScanOutcome};
 use daimyo_types::git_route::{GitEndpoint, GitGrantRule, GitRequest, classify};
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::principal::Principal;
@@ -358,7 +358,7 @@ impl GitProxy {
         }
         let mut stream = body.into_data_stream();
         let mut prefix = Vec::new();
-        let updates = loop {
+        let command = loop {
             let next = stream.next().await;
             let eof = next.is_none();
             if let Some(chunk) = next {
@@ -377,21 +377,25 @@ impl GitProxy {
                     return Err(refused("git-receive-pack command list incomplete"));
                 }
                 ScanOutcome::NeedMore => {}
-                ScanOutcome::EmptyProbe => break Vec::<RefUpdate>::new(),
-                ScanOutcome::Complete(updates) => break updates,
+                ScanOutcome::EmptyProbe => break CommandBlock::empty(),
+                ScanOutcome::Complete(command) => break command,
                 ScanOutcome::Invalid(reason) => {
                     tracing::warn!(%reason, "refused scoped git push");
                     return Err(refused(&reason));
                 }
             }
         };
-        if let Err(reason) = rule.check_updates(&updates) {
+        if let Err(reason) = rule.check_command(&command) {
             tracing::warn!(%reason, "refused scoped git push");
             return Err(refused(&reason));
         }
         self.check_fence(identity).await?;
         tracing::info!(
-            refs = ?updates.iter().map(|u| u.refname.as_str()).collect::<Vec<_>>(),
+            refs = ?command
+                .updates
+                .iter()
+                .map(|u| u.refname.as_str())
+                .collect::<Vec<_>>(),
             "forwarding scoped git push"
         );
         let rest = stream.map_err(std::io::Error::other);

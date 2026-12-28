@@ -23,7 +23,10 @@ pub fn has_scoped_git_write_spec(grants: &[GrantSpec]) -> bool {
     grants.iter().any(|grant| {
         grant.git.as_ref().is_some_and(|git| {
             git.access == GitAccess::Write
-                && (git.refs.is_some() || git.expected_old_sha.is_some() || git.fast_forward_only)
+                && (git.refs.is_some()
+                    || git.expected_old_sha.is_some()
+                    || git.fast_forward_only
+                    || git.allow_push_options == Some(false))
         })
     })
 }
@@ -286,6 +289,11 @@ fn narrow_git(name: &str, parent: &GitGrant, child: &GitGrant) -> Result<(), Str
                 "git grant {name:?} cannot disable ceiling fastForwardOnly"
             ));
         }
+        if parent.allow_push_options == Some(false) && child.allow_push_options != Some(false) {
+            return Err(format!(
+                "git grant {name:?} cannot enable ceiling allowPushOptions"
+            ));
+        }
     }
     Ok(())
 }
@@ -443,6 +451,7 @@ mod tests {
                 refs: refs.map(|v| v.into_iter().map(str::to_owned).collect()),
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }),
             http: None,
             mcp: None,
@@ -605,6 +614,7 @@ mod tests {
             ]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         };
         assert!(
             overlap_literal.validate().is_err(),
@@ -621,6 +631,7 @@ mod tests {
             ]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         };
         assert!(
             overlap_prefix.validate().is_err(),
@@ -637,6 +648,7 @@ mod tests {
             ]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         };
         assert!(disjoint.validate().is_ok());
 
@@ -647,10 +659,51 @@ mod tests {
             refs: Some(vec!["refs/heads/cicada/a".to_owned()]),
             expected_old_sha: Some("1111111111111111111111111111111111111111".to_owned()),
             fast_forward_only: true,
+            allow_push_options: None,
         };
         assert!(
             ff.validate().is_err(),
             "fastForwardOnly=true must be declined without ancestry verification"
         );
+    }
+
+    #[test]
+    fn allow_push_options_narrows_and_rejects_widening_or_read_access() {
+        let parent = git_spec("repo", "seven30/routefit", GitAccess::Write, None);
+        assert!(!has_scoped_git_write_spec(std::slice::from_ref(&parent)));
+
+        let mut no_opts = parent.clone();
+        no_opts.git.as_mut().unwrap().allow_push_options = Some(false);
+        assert!(has_scoped_git_write_spec(std::slice::from_ref(&no_opts)));
+
+        // Narrowing from unset (allowed) to false succeeds.
+        assert!(
+            narrow_grants(
+                std::slice::from_ref(&parent),
+                std::slice::from_ref(&no_opts)
+            )
+            .is_ok()
+        );
+
+        // Widening from false back to unset or true is rejected.
+        assert!(narrow_grants(std::slice::from_ref(&no_opts), &[parent]).is_err());
+        let mut explicit_true = no_opts.clone();
+        explicit_true.git.as_mut().unwrap().allow_push_options = Some(true);
+        assert!(narrow_grants(std::slice::from_ref(&no_opts), &[explicit_true]).is_err());
+
+        // Narrowing write(allowPushOptions=false) to read(None) succeeds.
+        let read_only = git_spec("repo", "seven30/routefit", GitAccess::Read, None);
+        assert!(narrow_grants(&[no_opts], &[read_only]).is_ok());
+
+        // allowPushOptions on a read grant is rejected by validate().
+        let read_with_flag = GitGrant {
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Read,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+            allow_push_options: Some(false),
+        };
+        assert!(read_with_flag.validate().is_err());
     }
 }

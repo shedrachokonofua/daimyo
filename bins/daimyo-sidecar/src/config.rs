@@ -128,6 +128,9 @@ pub enum PathRule {
         expected_old_sha: Option<String>,
         /// Require fast-forward updates on the scoped ref.
         fast_forward_only: bool,
+        /// Whether Git push options (`push-options` capability on
+        /// `git-receive-pack`) are allowed.
+        allow_push_options: bool,
     },
     /// Only `/<grant-name>/<prefix>…`, forwarded with the `/<grant-name>` stripped.
     Http {
@@ -160,6 +163,7 @@ impl PartialEq for PathRule {
                     refs,
                     expected_old_sha,
                     fast_forward_only,
+                    allow_push_options,
                 },
                 Self::Git {
                     pattern: other_pattern,
@@ -167,6 +171,7 @@ impl PartialEq for PathRule {
                     refs: other_refs,
                     expected_old_sha: other_expected_old_sha,
                     fast_forward_only: other_ff,
+                    allow_push_options: other_allow_push_options,
                 },
             ) => {
                 pattern == other_pattern
@@ -174,6 +179,7 @@ impl PartialEq for PathRule {
                     && refs == other_refs
                     && expected_old_sha == other_expected_old_sha
                     && fast_forward_only == other_ff
+                    && allow_push_options == other_allow_push_options
             }
             (
                 Self::Http { name, prefixes },
@@ -486,6 +492,7 @@ impl SidecarConfig {
                     refs,
                     expected_old_sha,
                     fast_forward_only,
+                    allow_push_options,
                 } => {
                     // Compile and admission validate the grant; a grants file
                     // that still carries a bad one serves no route.
@@ -495,6 +502,7 @@ impl SidecarConfig {
                         refs.as_deref(),
                         expected_old_sha.as_deref(),
                         *fast_forward_only,
+                        *allow_push_options,
                     ) {
                         Ok(rule) => rule,
                         Err(reason) => {
@@ -518,6 +526,7 @@ impl SidecarConfig {
                             refs: rule.refs,
                             expected_old_sha: rule.expected_old_sha,
                             fast_forward_only: rule.fast_forward_only,
+                            allow_push_options: rule.allow_push_options,
                         },
                         None,
                     )?
@@ -760,6 +769,7 @@ mod tests {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: true,
         }
     }
 
