@@ -1697,13 +1697,14 @@ pub async fn has_live_remote_commands(conn: &mut PgConnection, session: &str) ->
 }
 
 /// Live engine-owned remote command jobs across orgs, for the sweeper to poll
-/// and settle when cold or when their sandbox pod died.
+/// and settle when cold, when their sandbox pod died, or when their container
+/// job directory disappeared. Returns `(org_id, session_id, native_id, created_at)`.
 pub async fn live_remote_commands(
     conn: &mut PgConnection,
     limit: i64,
-) -> Result<Vec<(String, String, String)>> {
+) -> Result<Vec<(String, String, String, DateTime<Utc>)>> {
     Ok(sqlx::query_as(
-        "SELECT org_id, session_id, native_id FROM session_jobs \
+        "SELECT org_id, session_id, native_id, created_at FROM session_jobs \
          WHERE generation = 'engine' AND kind = 'command' \
            AND state IN ('running', 'stopping') \
          ORDER BY created_at LIMIT $1",

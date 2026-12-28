@@ -1820,6 +1820,16 @@ impl SandboxService {
         let pod = sandboxes::get(&mut tx, &slot.sandbox_id).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         let Some(mut fenced) = fenced else {
+            tracing::debug!(
+                %org,
+                swarm = %slot.swarm_id,
+                sandbox = %slot.sandbox_id,
+                slot = slot.slot,
+                session = ?slot.session_id,
+                state = ?slot.state,
+                generation = slot.generation,
+                "skipping member container release; slot changed or has a live remote job"
+            );
             return Ok(());
         };
         // A pod that is not serving holds nothing to reset: it is replaced
@@ -2010,7 +2020,8 @@ impl SandboxService {
         let mut conn = self.store.engine_conn().await?;
         let jobs = daimyo_store::session_jobs::live_remote_commands(&mut conn, SWEEP_BATCH).await?;
         drop(conn);
-        for (org_str, session_str, job_id) in jobs {
+        let not_found_grace = TimeDelta::from_std(OP_TIMEOUT).unwrap_or(TimeDelta::minutes(2));
+        for (org_str, session_str, job_id, created_at) in jobs {
             let (Ok(org), Ok(session_id)) = (
                 OrgName::new(&org_str),
                 daimyo_types::ids::SessionId::new(&session_str),
@@ -2091,26 +2102,52 @@ impl SandboxService {
                     push_tail_capped(&mut stdout, &chunk(data, encoding), 64 * 1024, &mut dropped);
                 }
             }
-            if let Ok(Reply::JobChunk {
-                state: JobRunState::Finished,
-                outcome: Some(outcome),
-                next_cursor,
-                ..
-            }) = serde_json::from_slice::<Reply>(&stdout)
-            {
-                let (state, exit_code, summary) = outcome_to_session_job(&outcome);
-                let mut tx = self.store.org_tx(&org).await?;
-                let _ = daimyo_store::session_jobs::settle_remote_command(
-                    &mut tx,
-                    &session_id,
-                    &job_id,
-                    state,
-                    exit_code,
-                    &summary,
-                    Some(next_cursor),
-                )
-                .await?;
-                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            match serde_json::from_slice::<Reply>(&stdout) {
+                Ok(Reply::JobChunk {
+                    state: JobRunState::Finished,
+                    outcome: Some(outcome),
+                    next_cursor,
+                    ..
+                }) => {
+                    let (state, exit_code, summary) = outcome_to_session_job(&outcome);
+                    let mut tx = self.store.org_tx(&org).await?;
+                    let _ = daimyo_store::session_jobs::settle_remote_command(
+                        &mut tx,
+                        &session_id,
+                        &job_id,
+                        state,
+                        exit_code,
+                        &summary,
+                        Some(next_cursor),
+                    )
+                    .await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                }
+                Ok(Reply::NotFound) if Utc::now() - created_at > not_found_grace => {
+                    let mut tx = self.store.org_tx(&org).await?;
+                    let settled = daimyo_store::session_jobs::settle_remote_command(
+                        &mut tx,
+                        &session_id,
+                        &job_id,
+                        daimyo_types::jobs::JobState::Lost,
+                        None,
+                        "lost: remote job not found in container",
+                        None,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                    if settled.is_some() {
+                        tracing::warn!(
+                            %org,
+                            session = %session_str,
+                            job = %job_id,
+                            sandbox = %pod.id,
+                            slot = slot.slot,
+                            "settled missing remote command job as lost"
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())

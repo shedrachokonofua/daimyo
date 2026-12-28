@@ -39,6 +39,8 @@ import base64, hashlib, json, os, shutil, signal, sys, time
 work = os.environ["FAKE_WORK"]
 if sys.argv[1] == "reset":
     shutil.rmtree(work); os.mkdir(work); sys.exit(0)
+if sys.argv[1] == "read-job":
+    sys.stdout.write('{"result":"notFound"}\n'); sys.exit(0)
 if os.path.exists(work + ".stall"): time.sleep(600)
 if os.path.exists(work + ".emfile"):
     sys.stderr.write("sh: error while loading shared libraries: libc.so.6: cannot close file descriptor: Error 24\n")
@@ -649,5 +651,67 @@ async fn emfile_save_and_tar_rescue_failure_quarantines_slot_and_stops_retry_loo
             .unwrap()
             .is_empty(),
         "healthy bound slot must block pod retirement"
+    );
+}
+
+#[tokio::test]
+async fn poll_live_remote_jobs_settles_missing_job_as_lost_after_grace() {
+    let (_kata, service, _, store) = member().await;
+    let sid_str = ulid::Ulid::generate().to_string();
+    let sid = daimyo_types::ids::SessionId::new(&sid_str).unwrap();
+    let mut conn = store.engine_conn().await.unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, swarm_id, swarm_alias, state, idle_ttl_s, max_lifetime_s, expires_at) \
+         VALUES ($1, 'acme', 'p', 'a', 'r1', 'turn', 'user:test', 'sw', 'builder-2', 'hot', 60, 600, now() + interval '1 hour')",
+    )
+    .bind(&sid_str)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO swarm_sandbox_slots (sandbox_id, slot, swarm_id, org_id, state, session_id, alias) \
+         VALUES ('x', 1, 'sw', 'acme', 'bound', $1, 'builder-2')",
+    )
+    .bind(&sid_str)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let registered = daimyo_store::session_jobs::register_remote_command(
+        &mut conn,
+        &sid,
+        "acme",
+        "missing-job-1",
+        "sleep 60",
+        "",
+        "tc-missing",
+        "missing",
+    )
+    .await
+    .unwrap();
+
+    // Fresh registration must not race an in-flight start-job.
+    within(service.sweep_swarm_pods()).await.unwrap();
+    let still_running = daimyo_store::session_jobs::get(&mut conn, &sid, &registered.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_running.state, daimyo_types::jobs::JobState::Running);
+
+    // Once past OP_TIMEOUT grace, Reply::NotFound settles the row as lost so
+    // the slot stops being pinned forever.
+    sqlx::query("UPDATE session_jobs SET created_at = now() - interval '3 minutes' WHERE id = $1")
+        .bind(&registered.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    within(service.sweep_swarm_pods()).await.unwrap();
+    let settled = daimyo_store::session_jobs::get(&mut conn, &sid, &registered.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, daimyo_types::jobs::JobState::Lost);
+    assert_eq!(
+        settled.summary.as_deref(),
+        Some("lost: remote job not found in container")
     );
 }
