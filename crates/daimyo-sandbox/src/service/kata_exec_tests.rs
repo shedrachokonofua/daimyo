@@ -181,6 +181,15 @@ impl Kata {
                         .join("daimyo-exec");
                     let real = bin.to_str().unwrap();
                     let mut mapped = value.replace("/workspace/", &format!("{}/", root.display()));
+                    // One-shot: the VM restarts just before the next checked
+                    // file operation, which during preparation is a restore.
+                    let lose = self.dir.path().join("lose-restore");
+                    if mapped.contains("'check-slot'")
+                        && mapped.contains("'target'")
+                        && std::fs::remove_file(&lose).is_ok()
+                    {
+                        self.empty();
+                    }
                     let reset = mapped.contains("'reset'");
                     let target = mapped.contains("'target'");
                     let checked = mapped.contains("'check-slot'");
@@ -205,6 +214,12 @@ impl Kata {
                         );
                     } else {
                         mapped = mapped.replace(EXEC_BIN, real);
+                    }
+                    if self.dir.path().join("old-binary").exists()
+                        && (mapped.contains("'mark-slot'") || mapped.contains("'check-slot'"))
+                    {
+                        mapped =
+                            "echo 'daimyo-exec: usage: an earlier release' >&2; exit 199".into();
                     }
                     argv.push(mapped);
                 }
@@ -772,6 +787,7 @@ use daimyo_types::{
 };
 
 struct Workspace {
+    bucket: Arc<InMemory>,
     kata: Arc<Kata>,
     service: SandboxService,
     principal: Principal,
@@ -784,7 +800,8 @@ impl Workspace {
     async fn new() -> Self {
         let (store, org) = member_store().await;
         let (kata, service) = Kata::start_on(store.share()).await;
-        let service = service.with_workspace_bucket(Arc::new(InMemory::new()));
+        let bucket = Arc::new(InMemory::new());
+        let service = service.with_workspace_bucket(bucket.clone());
         let session = daimyo_types::ids::SessionId::generate();
         let swarm = daimyo_types::ids::SwarmId::generate();
         let mut tx = store.engine_tx().await.unwrap();
@@ -823,6 +840,7 @@ impl Workspace {
             }),
         };
         Self {
+            bucket,
             kata,
             service,
             principal,
@@ -906,4 +924,209 @@ async fn instruction_reads_restore_but_never_consume_a_loss() {
         w.kata.empty();
         w.delivered("pkg/a.txt").await;
     }
+}
+
+impl Workspace {
+    async fn failed(&self, req: Call, part: &str) {
+        let reply = self.call(req).await;
+        assert!(
+            matches!(&reply, Reply::Failed { message } if message.contains(part)),
+            "{reply:?}"
+        );
+    }
+    async fn slot(&self) -> slots::Slot {
+        let mut conn = self.store.engine_conn().await.unwrap();
+        slots::held_by(&mut conn, &self.swarm, &self.session)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn committed(&self) -> Option<String> {
+        sqlx::query_scalar("SELECT version FROM vfs_mounts WHERE session_id=$1 AND path='/work'")
+            .bind(&self.session)
+            .fetch_one(&mut *self.store.engine_conn().await.unwrap())
+            .await
+            .unwrap()
+    }
+    async fn exec(&self, sql: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&self.session)
+            .execute(&mut *self.store.engine_conn().await.unwrap())
+            .await
+            .unwrap();
+    }
+}
+fn read_request(path: &str) -> Call {
+    Call::Read {
+        path: path.into(),
+        max_bytes: 65536,
+    }
+}
+
+#[tokio::test]
+async fn hidden_calls_and_syncs_leave_the_report_open() {
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    let hidden = [
+        Some(Call::ReadJob {
+            id: "j1".into(),
+            cursor: 0,
+            wait_ms: 0,
+            max_bytes: 1024,
+        }),
+        Some(Call::StopJob { id: "j1".into() }),
+        None,
+    ];
+    for call in hidden {
+        w.kata.empty();
+        match call {
+            Some(call) => drop(w.call(call).await),
+            None => w.save().await,
+        }
+        assert!(w.report().await.is_some());
+        w.delivered("pkg/a.txt").await;
+    }
+}
+
+#[tokio::test]
+async fn a_loss_without_a_saved_version_says_so() {
+    let w = Workspace::new().await;
+    assert_eq!(w.read("a").await, Reply::NotFound);
+    std::fs::write(w.kata.work().join("a"), "never saved").unwrap();
+    w.kata.empty();
+    w.failed(read_request("a"), "No saved version exists.")
+        .await;
+    assert_eq!(w.read("a").await, Reply::NotFound);
+    assert_eq!(w.report().await, None);
+}
+
+#[tokio::test]
+async fn a_failed_or_interrupted_restore_keeps_the_report_and_the_saved_version() {
+    use futures::TryStreamExt;
+    use object_store::{ObjectStore, ObjectStoreExt};
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    let version = w.committed().await;
+    let mut objects = Vec::new();
+    for meta in w.bucket.list(None).try_collect::<Vec<_>>().await.unwrap() {
+        let body = w.bucket.get(&meta.location).await.unwrap();
+        objects.push((meta.location.clone(), body.bytes().await.unwrap()));
+        w.bucket.delete(&meta.location).await.unwrap();
+    }
+    w.kata.empty();
+    for _ in 0..2 {
+        w.failed(read_request("pkg/a.txt"), "The restore failed: ")
+            .await;
+        assert!(w.report().await.is_some());
+        assert!(
+            w.service
+                .swarm_sandbox_sync(&w.principal, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(w.committed().await, version);
+    }
+    for (path, bytes) in objects {
+        w.bucket.put(&path, bytes.into()).await.unwrap();
+    }
+    std::fs::write(w.kata.dir.path().join("lose-restore"), "").unwrap();
+    w.failed(read_request("pkg/a.txt"), "The restore failed: ")
+        .await;
+    assert_eq!(w.committed().await, version);
+    w.delivered("pkg/a.txt").await;
+}
+
+#[tokio::test]
+async fn a_save_that_predates_a_loss_cannot_commit() {
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    let version = w.committed().await;
+    let before = w.slot().await;
+    let mut conn = w.store.engine_conn().await.unwrap();
+    let pod = daimyo_store::sandboxes::get(&mut conn, "x")
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    w.kata.empty();
+    w.delivered("pkg/a.txt").await;
+    std::fs::write(w.kata.work().join("pkg/a.txt"), "stale").unwrap();
+    let org = OrgName::new("acme").unwrap();
+    let stale = w
+        .service
+        .sync_mounts(&org, &w.session, &pod, &before, false)
+        .await;
+    assert!(stale.is_err(), "{stale:?}");
+    assert_eq!(w.committed().await, version);
+}
+
+#[tokio::test]
+async fn a_loss_found_at_release_reaches_the_member_and_nobody_else() {
+    for clear in [false, true] {
+        let w = Workspace::new().await;
+        w.seed(false).await;
+        let version = w.committed().await;
+        w.kata.empty();
+        w.exec("UPDATE sessions SET state='closed' WHERE id=$1")
+            .await;
+        w.service.sweep_swarm_pods().await.unwrap();
+        let mut conn = w.store.engine_conn().await.unwrap();
+        let slot = &slots::slots(&mut conn, "x").await.unwrap()[0];
+        assert_eq!(slot.state, slots::SlotState::Free);
+        assert_eq!(slot.save_failures, 0);
+        assert_eq!(w.committed().await, version);
+        assert!(w.report().await.is_some());
+        // Another member takes the old slot and hears nothing.
+        let other = daimyo_types::ids::SessionId::generate();
+        sqlx::query("INSERT INTO sessions SELECT (jsonb_populate_record(s, jsonb_build_object('id',$1::text,'swarm_alias','builder-2','state','hot'))).* FROM sessions s WHERE id=$2")
+            .bind(other.as_str())
+            .bind(&w.session)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let mut principal = w.principal.clone();
+        if let Principal::Workload {
+            workload, swarm, ..
+        } = &mut principal
+        {
+            *workload = Workload::Session(other.clone());
+            swarm.as_mut().unwrap().alias = "builder-2".into();
+        }
+        let reply = w
+            .service
+            .swarm_sandbox_call(&principal, read_request("pkg/a.txt"))
+            .await
+            .unwrap();
+        assert_eq!(reply, Reply::NotFound);
+        let mut conn = w.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE sessions SET state='closed' WHERE id=$1")
+            .bind(other.as_str())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        w.service.sweep_swarm_pods().await.unwrap();
+        if clear {
+            let mut conn = w.store.engine_conn().await.unwrap();
+            assert!(slots::clear_pod(&mut conn, &w.swarm, "x").await.unwrap());
+            slots::set_pod(&mut conn, &w.swarm, "acme", "x", 1, 900)
+                .await
+                .unwrap();
+        }
+        w.exec("UPDATE sessions SET state='hot' WHERE id=$1").await;
+        w.delivered("pkg/a.txt").await;
+    }
+}
+
+#[tokio::test]
+async fn unmarked_slots_and_old_binaries_report_nothing_and_save() {
+    let w = Workspace::new().await;
+    std::fs::write(w.kata.dir.path().join("old-binary"), "").unwrap();
+    w.seed(false).await;
+    assert_eq!(w.slot().await.marker_binding, None);
+    assert!(w.committed().await.is_some());
+    w.kata.empty();
+    assert_eq!(w.read("pkg/a.txt").await, Reply::NotFound);
+    assert_eq!(w.report().await, None);
 }

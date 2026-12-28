@@ -197,12 +197,21 @@ fn additive_migrations_only_add() {
         }
         checked += 1;
         let sql = std::fs::read_to_string(&path).unwrap();
+        // Reviewed: older servers rewrite slots without knowing the new
+        // expectation, so only a trigger can clear it for them. It writes
+        // nothing that they read. Only this file may add a trigger.
+        let trigger = name == "0166_additive_slot_identity.sql";
         let sql: String = sql
             .lines()
             .map(|line| line.split("--").next().unwrap_or_default())
             .collect::<Vec<_>>()
             .join(" ")
             .to_uppercase();
+        let sql = match trigger {
+            // The function body is between the dollar quotes.
+            true => sql.split("$$").step_by(2).collect(),
+            false => sql,
+        };
         for statement in sql.split(';') {
             let words = statement.split_whitespace().collect::<Vec<_>>().join(" ");
             let adds = words.is_empty()
@@ -217,7 +226,11 @@ fn additive_migrations_only_add() {
                     "ALTER TABLE ",
                 ]
                 .iter()
-                .any(|start| words.starts_with(start));
+                .any(|start| words.starts_with(start))
+                || (trigger
+                    && ["CREATE FUNCTION ", "CREATE TRIGGER "]
+                        .iter()
+                        .any(|start| words.starts_with(start)));
             let changes = words.starts_with("ALTER TABLE ")
                 && ([
                     " DROP ",
