@@ -295,7 +295,7 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
             priority_class_name: (!cfg.priority_class.is_empty())
                 .then(|| cfg.priority_class.clone()),
             // A container whose init dies comes back with a fresh root
-            // filesystem; its work volume and the pod stay.
+            // filesystem. Its volume survives container death, not necessarily a VM restart.
             restart_policy: Some("Always".to_owned()),
             automount_service_account_token: Some(false),
             active_deadline_seconds: Some(req.ttl_seconds.max(1)),

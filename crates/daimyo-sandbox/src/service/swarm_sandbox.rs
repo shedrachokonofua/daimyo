@@ -33,6 +33,7 @@ use daimyo_types::session::SessionState;
 use daimyo_types::swarm::{PushFence, SwarmSandboxSpec};
 use daimyo_types::workload::Workload;
 
+use super::swarm_sandbox_vfs::{checked, identity, log_loss};
 use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
 use crate::error::{Result, SandboxError};
 use crate::exec::Target;
@@ -512,6 +513,28 @@ impl Drop for TunnelStream {
     }
 }
 
+// Molecule 522158567a98 automatically reads parent AGENTS.md files and
+// read_agents_md turns every error into absence. Direct reads look identical.
+fn visible(req: &Request) -> bool {
+    match req {
+        Request::ReadJob { .. } | Request::StopJob { .. } => false,
+        Request::Read { path, .. } => {
+            std::path::Path::new(path).file_name() != Some(std::ffi::OsStr::new("AGENTS.md"))
+        }
+        Request::Exec { .. }
+        | Request::Start { .. }
+        | Request::Write { .. }
+        | Request::Glob { .. }
+        | Request::Grep { .. } => true,
+    }
+}
+
+fn loss_reply(outcome: &str) -> Reply {
+    Reply::failed(format!(
+        "The sandbox restarted and this workspace was emptied. {outcome} Changes since that save, the home folder, /tmp and running processes are lost."
+    ))
+}
+
 impl SandboxService {
     /// Opens a streaming `daimyo-sidecar tunnel` exec inside the calling
     /// member's swarm pod (`tunnel` container) so Deskplane can reach loopback
@@ -851,13 +874,87 @@ impl SandboxService {
         span.record("slot", slot.slot);
         span.record("queue_ms", queue_ms);
 
-        let nix = self.member_nix(&member.class);
-        let restore_started = std::time::Instant::now();
-        self.prepare(&member, &pod, &slot).await?;
-        let restore_ms = u64::try_from(restore_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        span.record("restore_ms", restore_ms);
+        self.call_in_slot(principal, member, pod, slot, req, span, queue_ms)
+            .await
+    }
 
-        let reply = match req {
+    #[allow(clippy::too_many_arguments)]
+    async fn call_in_slot(
+        &self,
+        principal: &Principal,
+        member: Member,
+        pod: SandboxRow,
+        mut slot: Slot,
+        req: Request,
+        span: tracing::Span,
+        queue_ms: u64,
+    ) -> Result<Reply> {
+        let restore_started = std::time::Instant::now();
+        // Only a checked helper that refused dispatch can repeat a request.
+        // A second interruption is surfaced rather than replayed indefinitely.
+        let mut repeat = false;
+        loop {
+            let prepared = self.prepare(&member, &pod, &slot).await;
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let report =
+                swarm_sandbox_slots::workspace_loss(&mut tx, &member.swarm, &member.session)
+                    .await?;
+            slot = match prepared {
+                Ok(s) => s,
+                Err(e) if report.is_some() && !matches!(e, SandboxError::Refused(_)) => {
+                    return Ok(loss_reply(&format!("The restore failed: {e}.")));
+                }
+                Err(e) => return Err(e),
+            };
+            if visible(&req)
+                && let Some((version, restored)) = report
+            {
+                let message = match restored {
+                    Some(true) => "Daimyo restored the last saved files.",
+                    Some(false) => "No saved version exists.",
+                    None => {
+                        "A previous server prepared the workspace. Its restore result is unknown."
+                    }
+                };
+                let reply = loss_reply(message);
+                if swarm_sandbox_slots::deliver_loss(&mut tx, &slot, &version).await? {
+                    // Never detach the acknowledgement from the caller.
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                    return Ok(reply);
+                }
+                return Err(retry(ProblemKind::Conflict, "workspace report changed", 1));
+            }
+            drop(tx);
+            let restore_ms =
+                u64::try_from(restore_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            span.record("restore_ms", restore_ms);
+            let result = self
+                .dispatch(
+                    principal, &member, &pod, &slot, &req, &span, queue_ms, restore_ms,
+                )
+                .await;
+            if !matches!(result, Err(SandboxError::SlotMissing)) || repeat {
+                return result;
+            }
+            repeat = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        &self,
+        principal: &Principal,
+        member: &Member,
+        pod: &SandboxRow,
+        slot: &Slot,
+        req: &Request,
+        span: &tracing::Span,
+        queue_ms: u64,
+        restore_ms: u64,
+    ) -> Result<Reply> {
+        let nix = self.member_nix(&member.class);
+        let check = |argv| checked(argv, identity(slot).as_ref());
+        let reply = match req.clone() {
             Request::Start {
                 id,
                 command,
@@ -921,15 +1018,15 @@ impl SandboxService {
                         detail: err.to_string(),
                     })?;
                 let argv = crate::exec::bounded_argv(
-                    start_job_argv(&member.class, nix, read_only),
+                    check(start_job_argv(&member.class, nix, read_only)),
                     OP_TIMEOUT,
                 );
                 let (argv, framed_stdin) = inline_stdin_argv(argv, input);
                 let out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
                         Vec::new(),
                         framed_stdin,
@@ -985,14 +1082,14 @@ impl SandboxService {
                 let capped_wait = wait_ms.min(30_000);
                 let capped_bytes = max_bytes.clamp(1, 4 * 1024 * 1024);
                 let argv = crate::exec::bounded_argv(
-                    read_job_argv(&id, cursor, capped_wait, capped_bytes),
+                    check(read_job_argv(&id, cursor, capped_wait, capped_bytes)),
                     Duration::from_millis(capped_wait) + SHELL_GRACE,
                 );
                 let out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
                         Vec::new(),
                         Vec::new(),
@@ -1029,18 +1126,18 @@ impl SandboxService {
                     if let Some(sig) = outcome.signal() {
                         span.record("signal", sig);
                     }
-                    self.settle_if_registered(&member, id, outcome, next_cursor)
+                    self.settle_if_registered(member, id, outcome, next_cursor)
                         .await?;
                 }
                 reply
             }
             Request::StopJob { id } => {
-                let argv = crate::exec::bounded_argv(stop_job_argv(&id), OP_TIMEOUT);
+                let argv = crate::exec::bounded_argv(check(stop_job_argv(&id)), OP_TIMEOUT);
                 let out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
                         Vec::new(),
                         Vec::new(),
@@ -1068,7 +1165,7 @@ impl SandboxService {
                     if let Some(sig) = outcome.signal() {
                         span.record("signal", sig);
                     }
-                    self.settle_if_registered(&member, id, outcome, 0).await?;
+                    self.settle_if_registered(member, id, outcome, 0).await?;
                 }
                 reply
             }
@@ -1114,15 +1211,15 @@ impl SandboxService {
                         detail: err.to_string(),
                     })?;
                 let argv = crate::exec::bounded_argv(
-                    start_job_argv(&member.class, nix, read_only),
+                    check(start_job_argv(&member.class, nix, read_only)),
                     OP_TIMEOUT,
                 );
                 let (argv, framed_stdin) = inline_stdin_argv(argv, input);
                 let start_out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
                         Vec::new(),
                         framed_stdin,
@@ -1182,14 +1279,14 @@ impl SandboxService {
                 let mut exec_ms = 0u64;
                 let outcome = loop {
                     let read_argv = crate::exec::bounded_argv(
-                        read_job_argv(&job_id, cursor, 15_000, 1024 * 1024),
+                        check(read_job_argv(&job_id, cursor, 15_000, 1024 * 1024)),
                         Duration::from_secs(30),
                     );
                     let chunk_out = self
                         .run_in(
                             principal,
-                            &pod,
-                            &slot,
+                            pod,
+                            slot,
                             read_argv,
                             Vec::new(),
                             Vec::new(),
@@ -1264,14 +1361,16 @@ impl SandboxService {
                 let input = serde_json::to_vec(&op).map_err(|err| SandboxError::Invalid {
                     detail: err.to_string(),
                 })?;
-                let argv =
-                    crate::exec::bounded_argv(op_argv(&member.class, nix, read_only), OP_TIMEOUT);
+                let argv = crate::exec::bounded_argv(
+                    check(op_argv(&member.class, nix, read_only)),
+                    OP_TIMEOUT,
+                );
                 let (argv, stdin) = inline_stdin_argv(argv, input);
                 let out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
                         Vec::new(),
                         stdin,
@@ -1341,25 +1440,13 @@ impl SandboxService {
     }
 
     /// Materializes the member's mounts in its container once per bind.
-    async fn prepare(&self, member: &Member, pod: &SandboxRow, slot: &Slot) -> Result<()> {
+    async fn prepare(&self, member: &Member, pod: &SandboxRow, slot: &Slot) -> Result<Slot> {
         if slot.sandbox_id != pod.id {
             return Err(retry(ProblemKind::Conflict, "the swarm pod changed", 1));
         }
-        let mounts = {
-            let (service, org, session) =
-                (self.clone(), member.org.clone(), member.session.clone());
-            let (pod, slot) = (pod.clone(), slot.clone());
-            detached(async move { service.prepare_mounts(&org, &session, &pod, &slot).await })
-                .await?
-        };
-        if mounts > 0 {
-            tracing::info!(
-                org = %member.org, swarm = %member.swarm, session = %member.session,
-                sandbox = %pod.id, slot = slot.slot, mounts,
-                "materialized a member's workspace in its container"
-            );
-        }
-        Ok(())
+        let (service, org, session) = (self.clone(), member.org.clone(), member.session.clone());
+        let (pod, slot) = (pod.clone(), slot.clone());
+        detached(async move { service.prepare_mounts(&org, &session, &pod, &slot).await }).await
     }
 
     /// A sync point of `principal`'s member container: commits what changed in its
@@ -1408,6 +1495,7 @@ impl SandboxService {
         if !slot.prepared {
             return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
         }
+        let slot = self.prepare(&member, &pod, &slot).await?;
         if park {
             let mut tx = self.store.org_tx(&member.org).await?;
             let busy =
@@ -1422,16 +1510,23 @@ impl SandboxService {
                 ));
             }
         }
-        self.prepare(&member, &pod, &slot).await?;
         // One save of a session at a time here: a caller that gave up waiting
         // leaves its save running, and the next one starts from its result.
         let turn = self.sync_turn(&member.session).lock_owned().await;
         let service = self.clone();
         detached(async move {
             let _turn = turn;
-            let changed = service
+            let changed = match service
                 .sync_mounts(&member.org, &member.session, &pod, &slot, false)
-                .await?;
+                .await
+            {
+                Ok(n) => n,
+                Err(_) if !service.intact(&pod, &slot).await? => {
+                    service.prepare(&member, &pod, &slot).await?;
+                    return Ok(0);
+                }
+                Err(e) => return Err(e),
+            };
             if park {
                 let mut tx = service.store.org_tx(&member.org).await?;
                 swarm_sandbox_slots::park(&mut tx, &slot).await?;
@@ -1748,6 +1843,9 @@ impl SandboxService {
                 }
             }
         }
+        if out.exit_code == Some(daimyo_exec::marker::LOST) && !self.intact(pod, slot).await? {
+            return Err(SandboxError::SlotMissing);
+        }
         Ok(out)
     }
 
@@ -1838,9 +1936,15 @@ impl SandboxService {
             // Never reset (or consume the reset budget) while the last
             // writable copy might still be in this container.
             // An interrupted restore is never a valid snapshot.
-            if fenced.prepared
-                && let Err(err) = self.save(&org, &pod, &fenced).await
-            {
+            let saved = if fenced.prepared && self.intact(&pod, &fenced).await? {
+                self.save(&org, &pod, &fenced).await
+            } else {
+                Ok(())
+            };
+            if fenced.prepared && !self.intact(&pod, &fenced).await? {
+                fenced = self.invalidate(&org, &fenced).await?;
+                log_loss(&fenced, "released");
+            } else if let Err(err) = saved {
                 let save_err = classify_save_error(&err.to_string());
                 let mut tx = self.store.org_tx(&org).await?;
                 let failed = swarm_sandbox_slots::fail_save(&mut tx, &fenced, &save_err).await?;
@@ -1961,7 +2065,7 @@ impl SandboxService {
         let pods = self.pods(org);
         let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
         let req = ExecRequest {
-            command: reset_argv(),
+            command: checked(reset_argv(), identity(slot).as_ref()),
             cwd: None,
             env: Vec::new(),
             timeout_seconds: Some(RESET_TIMEOUT.as_secs()),
@@ -2082,7 +2186,7 @@ impl SandboxService {
             };
             let req = ExecRequest {
                 command: crate::exec::bounded_argv(
-                    read_job_argv(&job_id, 0, 0, 1),
+                    checked(read_job_argv(&job_id, 0, 0, 1), identity(&slot).as_ref()),
                     Duration::from_secs(15),
                 ),
                 cwd: None,
@@ -2101,6 +2205,10 @@ impl SandboxService {
                 if let ExecEvent::Stdout { data, encoding } = event {
                     push_tail_capped(&mut stdout, &chunk(data, encoding), 64 * 1024, &mut dropped);
                 }
+            }
+            if stdout.is_empty() && slot.prepared && !self.intact(&pod, &slot).await? {
+                self.prepare_mounts(&org, &session_str, &pod, &slot).await?;
+                continue;
             }
             match serde_json::from_slice::<Reply>(&stdout) {
                 Ok(Reply::JobChunk {

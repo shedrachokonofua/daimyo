@@ -40,3 +40,18 @@ pub fn matches(path: &Path, expected: &Marker) -> io::Result<bool> {
 pub const LOST: i32 = 196;
 /// File on the volume, outside work, home and jobs.
 pub const PATH: &str = "/workspace/.daimyo-slot";
+
+/// Usage printed by pre-marker binaries on an unknown command.
+pub const LEGACY_USAGE: &str = "usage:
+  daimyo-exec install <dest>
+  daimyo-exec init
+  daimyo-exec probe
+  daimyo-exec shell --work <dir> [--rw <dir>]... [--read-only] [--home <dir>]
+                    [--cwd <rel>] [--nix-develop] [--timeout-ms <n>] -- <script>
+  daimyo-exec op --work <dir> [--rw <dir>]... [--read-only]   (JSON request on stdin)
+  daimyo-exec target --work <dir> [--rw <dir>]... [--read-only]   (JSON target request on stdin)
+  daimyo-exec start-job --jobs-dir <dir> --work <dir> [--rw <dir>]... [--read-only] [--home <dir>] [--nix-develop]   (JSON Request::Start on stdin)
+  daimyo-exec read-job --jobs-dir <dir> --id <id> --cursor <n> [--wait-ms <n>] [--max-bytes <n>]
+  daimyo-exec stop-job --jobs-dir <dir> --id <id>
+  daimyo-exec supervise --job-dir <dir>
+  daimyo-exec reset [--clean <dir>]...";

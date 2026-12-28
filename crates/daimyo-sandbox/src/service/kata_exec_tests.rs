@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
-use daimyo_exec::WORK_DIR;
+
 use daimyo_exec::proto::{TargetReply, TargetRequest};
 use daimyo_store::Store;
 use daimyo_store::sandboxes::{OwnerKind, SandboxRow, SandboxState};
@@ -38,7 +38,7 @@ const HELPER: &str = r#"
 import base64, hashlib, json, os, shutil, signal, sys, time
 work = os.environ["FAKE_WORK"]
 if sys.argv[1] == "reset":
-    shutil.rmtree(work); os.mkdir(work); sys.exit(0)
+    shutil.rmtree(work, ignore_errors=True); os.mkdir(work); sys.exit(0)
 if sys.argv[1] == "read-job":
     sys.stdout.write('{"result":"notFound"}\n'); sys.exit(0)
 if os.path.exists(work + ".stall"): time.sleep(600)
@@ -93,7 +93,7 @@ impl Kata {
 
     async fn start_on(store: Store) -> (Arc<Self>, SandboxService) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("work")).unwrap();
+        std::fs::create_dir_all(dir.path().join("volume/work")).unwrap();
         std::fs::write(dir.path().join("helper.py"), HELPER).unwrap();
         let tar_emfile = dir.path().join("tar-emfile.sh");
         std::fs::write(
@@ -129,12 +129,18 @@ impl Kata {
     }
 
     fn work(&self) -> PathBuf {
-        self.dir.path().join("work")
+        self.dir.path().join("volume/work")
+    }
+
+    fn empty(&self) {
+        let root = self.dir.path().join("volume");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
     }
 
     /// Turns a fault of the helper on or off.
     fn fault(&self, name: &str, on: bool) {
-        let flag = self.dir.path().join(format!("work.{name}"));
+        let flag = self.work().with_file_name(format!("work.{name}"));
         if on {
             std::fs::write(flag, "").unwrap();
         } else {
@@ -163,12 +169,42 @@ impl Kata {
         for (name, value) in url::Url::parse(&asked).unwrap().query_pairs() {
             match &*name {
                 "command" => {
-                    let mut mapped = value
-                        .replace(EXEC_BIN, &helper)
-                        .replace(WORK_DIR, &work.display().to_string());
-                    if work.with_file_name("work.tar-emfile").exists() {
-                        let tar_emfile = self.dir.path().join("tar-emfile.sh");
-                        mapped = mapped.replace("'tar'", &format!("'{}'", tar_emfile.display()));
+                    // Use the production helper for checked operations. Never
+                    // run its PID-namespace reset against the test host.
+                    let root = self.dir.path().join("volume");
+                    let bin = std::env::current_exe()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("daimyo-exec");
+                    let real = bin.to_str().unwrap();
+                    let mut mapped = value.replace("/workspace/", &format!("{}/", root.display()));
+                    let reset = mapped.contains("'reset'");
+                    let target = mapped.contains("'target'");
+                    let checked = mapped.contains("'check-slot'");
+                    if reset {
+                        // Reset uses kill(-1). Never run it outside a private PID namespace.
+                        mapped = mapped
+                            .replace(EXEC_BIN, &helper)
+                            .replace("'check-slot'", "'reset'");
+                    } else if target
+                        && (!checked
+                            || ["broken", "emfile", "stall"]
+                                .iter()
+                                .any(|f| work.with_file_name(format!("work.{f}")).exists()))
+                    {
+                        mapped = mapped.replace(EXEC_BIN, &helper);
+                    } else if mapped.contains("'archive'")
+                        && work.with_file_name("work.tar-emfile").exists()
+                    {
+                        mapped = mapped.replace(
+                            EXEC_BIN,
+                            self.dir.path().join("tar-emfile.sh").to_str().unwrap(),
+                        );
+                    } else {
+                        mapped = mapped.replace(EXEC_BIN, real);
                     }
                     argv.push(mapped);
                 }
@@ -262,7 +298,7 @@ fn runner(service: &SandboxService) -> Arc<ExecRunner> {
             org_id: "acme".into(),
             class: "vm".into(),
             owner_kind: OwnerKind::Principal,
-            owner: "user:test".into(),
+            owner:"user:test".into(),
             state: SandboxState::Ready,
             image: Some("image".into()),
             expires_at: Utc::now(),
@@ -273,6 +309,7 @@ fn runner(service: &SandboxService) -> Arc<ExecRunner> {
             failure_message: None,
         },
         slot: 0,
+        expected: None,
     })
 }
 
@@ -714,4 +751,153 @@ async fn poll_live_remote_jobs_settles_missing_job_as_lost_after_grace() {
         settled.summary.as_deref(),
         Some("lost: remote job not found in container")
     );
+}
+
+#[tokio::test]
+async fn emptied_volume_cannot_replace_saved_version_at_release() {
+    let (kata, service, bucket, store) = member().await;
+    kata.empty();
+    sql(&store, "UPDATE sessions SET state = 'closed'").await;
+    service.sweep_swarm_pods().await.unwrap();
+    assert_eq!(held(&store).await.state, slots::SlotState::Free);
+    assert_eq!(restored(&store, bucket).await, ["saved"]);
+}
+
+use daimyo_exec::proto::{Reply, Request as Call};
+use daimyo_types::{
+    principal::Principal, workload::Workload, ids::{ProjectName,AgentName,RevisionId},
+    swarm::SwarmIdentity,
+};
+
+struct Workspace {
+    kata: Arc<Kata>,
+    service: SandboxService,
+    principal: Principal,
+    store: Store,
+    session: String,
+    swarm: String,
+}
+
+impl Workspace {
+    async fn new() -> Self {
+        let (store, org) = member_store().await;
+        let (kata, service) = Kata::start_on(store.share()).await;
+        let service = service.with_workspace_bucket(Arc::new(InMemory::new()));
+        let session = daimyo_types::ids::SessionId::generate();
+        let swarm = daimyo_types::ids::SwarmId::generate();
+        let mut tx = store.engine_tx().await.unwrap();
+        let class = json!({"image":"registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000","resources":{"cpu":"4","memory":"8Gi","workspace":"20Gi"},"defaultTtl":"1h","maxTtl":"24h","swarm":{}});
+        daimyo_store::sandboxes::upsert_class(&mut tx, "acme", "vm", &class, 1, true)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE swarms SET id=$1,sandbox=$2")
+            .bind(swarm.as_str())
+            .bind(json!({"class":"vm","roles":["builder"]}))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET id=$1,swarm_id=$2,swarm_alias='builder'")
+            .bind(session.as_str())
+            .bind(swarm.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO sandboxes(id,org_id,class,owner_kind,owner,state,image,expires_at,labels,pod) VALUES('x','acme','vm','principal','user:test','ready','image',now()+interval '1 hour','{}','x')").execute(&mut *tx).await.unwrap();
+        slots::set_pod(&mut tx, swarm.as_str(), "acme", "x", 1, 900)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let principal = Principal::Workload {
+            org,
+            workload: Workload::Session(session.clone()),
+            trust:Default::default(),project:ProjectName::new("proj").unwrap(),agent:AgentName::new("builder").unwrap(),revision:RevisionId::new("r-1").unwrap(),act:None,
+            swarm: Some(SwarmIdentity {
+                id: swarm.clone(),
+                alias: "builder".into(),
+            }),
+        };
+        Self {
+            kata,
+            service,
+            principal,
+            store,
+            session: session.to_string(),
+            swarm: swarm.to_string(),
+        }
+    }
+    async fn call(&self, req: Call) -> Reply {
+        self.service
+            .swarm_sandbox_call(&self.principal, req)
+            .await
+            .unwrap()
+    }
+    async fn read(&self, path: &str) -> Reply {
+        self.call(Call::Read {
+            path: path.into(),
+            max_bytes: 65536,
+        })
+        .await
+    }
+    async fn report(&self) -> Option<(String, Option<bool>)> {
+        slots::workspace_loss(
+            &mut self.store.engine_conn().await.unwrap(),
+            &self.swarm,
+            &self.session,
+        )
+        .await
+        .unwrap()
+    }
+    async fn save(&self) {
+        self.service
+            .swarm_sandbox_sync(&self.principal, false)
+            .await
+            .unwrap();
+    }
+    async fn seed(&self, agents: bool) {
+        assert_eq!(self.read("pkg/a.txt").await, Reply::NotFound);
+        let pkg = self.kata.work().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("a.txt"), "saved").unwrap();
+        if agents {
+            std::fs::write(pkg.join("AGENTS.md"), "saved").unwrap();
+        }
+        self.save().await;
+        std::fs::write(pkg.join("b.txt"), "not saved").unwrap();
+        assert_eq!(self.read("pkg/a.txt").await, saved());
+    }
+    async fn delivered(&self, path: &str) {
+        let reply = self.read(path).await;
+        assert!(
+            matches!(&reply,Reply::Failed{message} if message.contains("restored the last saved files")),
+            "{reply:?}"
+        );
+        assert_eq!(self.report().await, None);
+        assert_eq!(self.read("pkg/a.txt").await, saved());
+        assert_eq!(self.read("pkg/b.txt").await, Reply::NotFound);
+    }
+}
+fn saved() -> Reply {
+    Reply::Content {
+        content: b"saved".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn instruction_reads_restore_but_never_consume_a_loss() {
+    for agents in [false, true] {
+        let w = Workspace::new().await;
+        w.seed(agents).await;
+        w.kata.empty();
+        for _ in 0..2 {
+            assert_eq!(
+                w.read("pkg/AGENTS.md").await,
+                if agents { saved() } else { Reply::NotFound }
+            );
+            assert!(w.report().await.is_some());
+        }
+        w.delivered("pkg/AGENTS.md.bak").await;
+        w.save().await;
+        w.kata.empty();
+        w.delivered("pkg/a.txt").await;
+    }
 }

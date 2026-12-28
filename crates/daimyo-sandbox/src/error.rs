@@ -8,6 +8,9 @@ use crate::service::DEFAULT_RETRY_AFTER;
 /// Every failure [`crate::SandboxService`] can report to a caller.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
+    /// A trusted check confirmed that the volume disappeared before dispatch.
+    #[error("workspace volume disappeared")]
+    SlotMissing,
     /// Cedar denied the action.
     #[error("policy denied")]
     Denied {
@@ -97,6 +100,9 @@ impl SandboxError {
     /// The problem a caller sees for this failure (§16).
     pub fn problem(&self) -> Problem {
         match self {
+            SandboxError::SlotMissing => {
+                Problem::new(ProblemKind::Conflict).with_detail(self.to_string())
+            }
             SandboxError::Denied { policies } => {
                 Problem::new(ProblemKind::PolicyDenied).with_extra("policies", json!(policies))
             }
