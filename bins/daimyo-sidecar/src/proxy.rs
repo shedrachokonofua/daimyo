@@ -542,6 +542,7 @@ pub async fn forward(
         refs,
         expected_old_sha,
         fast_forward_only,
+        allow_push_options,
         ..
     } = &route.rule
         && method == http::Method::POST
@@ -556,7 +557,7 @@ pub async fn forward(
             );
         }
         let guard = GitWriteGuard::enter(&clients.in_flight_git_writes);
-        if refs.is_some() || expected_old_sha.is_some() {
+        if refs.is_some() || expected_old_sha.is_some() || !*allow_push_options {
             return forward_scoped_git_receive_pack(
                 route,
                 target,
@@ -566,6 +567,7 @@ pub async fn forward(
                 method,
                 refs.as_deref(),
                 expected_old_sha.as_deref(),
+                *allow_push_options,
                 grants_watch,
                 guard,
                 started,
@@ -645,7 +647,7 @@ fn is_git_receive_pack_target(target: &str) -> bool {
 fn git_write_grant_still_active(
     grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     target: &str,
-    updates: Option<&[crate::git_receive::RefUpdate]>,
+    command: Option<&crate::git_receive::CommandBlock>,
 ) -> bool {
     let Some(watch) = grants_watch else {
         return true;
@@ -666,6 +668,7 @@ fn git_write_grant_still_active(
             refs,
             expected_old_sha,
             fast_forward_only,
+            allow_push_options,
             ..
         } = &route.rule
         else {
@@ -677,12 +680,13 @@ fn git_write_grant_still_active(
         if route.rule.target(target).is_none() {
             return false;
         }
-        if let Some(updates) = updates
-            && !updates.is_empty()
-            && crate::git_receive::validate_receive_pack_updates(
-                updates,
+        if let Some(command) = command
+            && (!command.updates.is_empty() || command.push_options)
+            && crate::git_receive::validate_receive_pack_command(
+                command,
                 refs.as_deref(),
                 expected_old_sha.as_deref(),
+                *allow_push_options,
             )
             .is_err()
         {
@@ -702,6 +706,7 @@ async fn forward_scoped_git_receive_pack(
     method: http::Method,
     refs: Option<&[daimyo_types::git_pattern::RefPattern]>,
     expected_old_sha: Option<&str>,
+    allow_push_options: bool,
     grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     guard: GitWriteGuard,
     started: Instant,
@@ -725,7 +730,7 @@ async fn forward_scoped_git_receive_pack(
     // and never sends another byte aborts immediately on live revocation and
     // releases `guard` for `--wait-drain` (R3 Follow-up 2).
     let mut prefix = Vec::new();
-    let updates = loop {
+    let command = loop {
         let next = tokio::select! {
             biased;
             () = wait_for_git_write_revoked(grants_watch, target, None) => {
@@ -765,8 +770,10 @@ async fn forward_scoped_git_receive_pack(
                     );
                 }
             }
-            crate::git_receive::ScanOutcome::EmptyProbe => break Vec::new(),
-            crate::git_receive::ScanOutcome::Complete(updates) => break updates,
+            crate::git_receive::ScanOutcome::EmptyProbe => {
+                break crate::git_receive::CommandBlock::empty();
+            }
+            crate::git_receive::ScanOutcome::Complete(command) => break command,
             crate::git_receive::ScanOutcome::Invalid(reason) => {
                 tracing::warn!(%target, %reason, "refused scoped git push");
                 record(&method, target, StatusCode::FORBIDDEN, 0, started);
@@ -775,9 +782,25 @@ async fn forward_scoped_git_receive_pack(
         }
     };
 
-    if !updates.is_empty()
-        && let Err(reason) =
-            crate::git_receive::validate_receive_pack_updates(&updates, refs, expected_old_sha)
+    if !allow_push_options && command.push_options {
+        tracing::warn!(
+            %target,
+            "refused git push: {}",
+            crate::git_receive::PUSH_OPTIONS_REFUSED
+        );
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(
+            StatusCode::FORBIDDEN,
+            "git push refused: push options are not allowed on this grant",
+        );
+    }
+
+    if !command.updates.is_empty()
+        && let Err(reason) = crate::git_receive::validate_receive_pack_updates(
+            &command.updates,
+            refs,
+            expected_old_sha,
+        )
     {
         tracing::warn!(%target, %reason, "refused scoped git push");
         record(&method, target, StatusCode::FORBIDDEN, 0, started);
@@ -787,7 +810,7 @@ async fn forward_scoped_git_receive_pack(
     // Re-check live grants right after reading the command block (before
     // injecting credentials or connecting upstream) so a push that stalled
     // across revocation is refused cleanly (R2 §2.3).
-    if !git_write_grant_still_active(grants_watch, target, Some(&updates)) {
+    if !git_write_grant_still_active(grants_watch, target, Some(&command)) {
         tracing::warn!(%target, "refused stalled git push: grant was revoked during command read");
         record(&method, target, StatusCode::FORBIDDEN, 0, started);
         return problem(
@@ -815,7 +838,7 @@ async fn forward_scoped_git_receive_pack(
 
     let outcome = tokio::select! {
         biased;
-        () = wait_for_git_write_revoked(grants_watch, target, Some(&updates)) => {
+        () = wait_for_git_write_revoked(grants_watch, target, Some(&command)) => {
             drop(guard);
             tracing::warn!(%target, "aborted stalled scoped git-receive-pack push on live revocation");
             record(&method, target, StatusCode::FORBIDDEN, 0, started);
@@ -922,7 +945,7 @@ async fn forward_unscoped_git_receive_pack(
 async fn wait_for_git_write_revoked(
     grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     target: &str,
-    updates: Option<&[crate::git_receive::RefUpdate]>,
+    command: Option<&crate::git_receive::CommandBlock>,
 ) {
     let Some(watch) = grants_watch else {
         std::future::pending::<()>().await;
@@ -932,7 +955,7 @@ async fn wait_for_git_write_revoked(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        if !git_write_grant_still_active(Some(watch), target, updates) {
+        if !git_write_grant_still_active(Some(watch), target, command) {
             return;
         }
     }

@@ -287,6 +287,7 @@ fn git_grant(
         refs: refs.map(|refs| refs.into_iter().map(str::to_owned).collect()),
         expected_old_sha,
         fast_forward_only: false,
+        allow_push_options: None,
     }
 }
 

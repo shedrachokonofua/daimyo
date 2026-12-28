@@ -934,6 +934,11 @@ pub struct GitGrant {
     /// Require fast-forward updates on the scoped ref.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast_forward_only: bool,
+    /// Whether Git push options (`push-options` capability on
+    /// `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+    /// `true`; set to `false` to refuse pushes requesting `push-options`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_push_options: Option<bool>,
 }
 
 impl GitGrant {
@@ -985,6 +990,9 @@ impl GitGrant {
                     "git grant expectedOldSha requires exactly one literal ref in refs".to_owned(),
                 );
             }
+        }
+        if self.allow_push_options.is_some() && self.access != GitAccess::Write {
+            return Err("git grant allowPushOptions requires write access".to_owned());
         }
         if self.fast_forward_only {
             return Err(

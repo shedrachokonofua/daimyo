@@ -666,6 +666,7 @@ impl Broker {
                             refs: git_grant.refs.clone(),
                             expected_old_sha: git_grant.expected_old_sha.clone(),
                             fast_forward_only: git_grant.fast_forward_only,
+                            allow_push_options: git_grant.allow_push_options,
                         })
                     }
                     (None, None, Some(http), None, None, None, None) => {
