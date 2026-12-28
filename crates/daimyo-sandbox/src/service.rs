@@ -1648,26 +1648,24 @@ impl SandboxService {
     ///
     /// Checked for every `ready` sandbox, and for each `creating` one older than
     /// twice a launch's start timeout (its replica died mid-create; a live launch
-    /// is never that old). Each org's pods are listed once. A swarm pod start
-    /// that waits for namespace or org quota has no pod yet, so it is never
-    /// lost, however old.
+    /// is never that old). Each org's pods are listed once. A `creating` sandbox
+    /// with a recorded swarm pod start is skipped however old it is: it may wait
+    /// with no pod, and only its launch task knows whether one was created.
     /// [`SandboxService::task_reaper`] runs this on every pass.
     pub async fn reconcile_lost(&self) -> Result<usize> {
         let creating_before =
             Utc::now() - TimeDelta::seconds(2 * self.launch_timeout.as_secs() as i64);
         let mut tx = self.store.engine_tx().await?;
         let candidates = sandboxes::list_unreconciled(&mut tx, creating_before).await?;
+        let launching = daimyo_store::workspace_queue::launching(&mut tx).await?;
+        drop(tx);
         let mut by_org: BTreeMap<String, Vec<SandboxRow>> = BTreeMap::new();
         for row in candidates {
-            if row.state == SandboxState::Creating {
-                let waiting = daimyo_store::workspace_queue::waiting(&mut tx, &row.id).await?;
-                if matches!(&waiting, Some((what, _)) if what == "quota" || what == "org") {
-                    continue;
-                }
+            if row.state == SandboxState::Creating && launching.contains(&row.id) {
+                continue;
             }
             by_org.entry(row.org_id.clone()).or_default().push(row);
         }
-        drop(tx);
         let mut lost = 0;
         for (org_id, rows) in by_org {
             let Ok(org) = OrgName::new(&org_id) else {
