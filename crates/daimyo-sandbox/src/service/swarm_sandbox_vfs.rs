@@ -454,9 +454,9 @@ impl SandboxService {
             .await?;
         match exit {
             Some(0) => Ok(()),
-            Some(daimyo_exec::EXIT_SETUP)
-                if err == format!("daimyo-exec: {}\n", marker::LEGACY_USAGE).as_bytes() =>
-            {
+            // A pod keeps the binary it started with. Any release answers an
+            // unknown command with its usage, whose text changes between releases.
+            Some(daimyo_exec::EXIT_SETUP) if err.starts_with(b"daimyo-exec: usage:") => {
                 slot.marker_binding = None;
                 Ok(())
             }
@@ -468,11 +468,11 @@ impl SandboxService {
     }
 
     /// The slot row, report, jobs and live writer epochs change together.
-    pub(super) async fn invalidate(&self, org: &OrgName, slot: &Slot) -> Result<Slot> {
+    pub(super) async fn invalidate(&self, org: &OrgName, slot: &Slot) -> Result<Option<Slot>> {
         let mut tx = self.store.org_tx(org).await?;
-        let lost = slots::lose_workspace(&mut tx, slot)
-            .await?
-            .ok_or_else(|| SandboxError::Exec("workspace binding changed during loss".into()))?;
+        let Some(lost) = slots::lose_workspace(&mut tx, slot).await? else {
+            return Ok(None);
+        };
         let session = slot.session_id.as_deref().expect("lost slot has holder");
         vfs::lock_table(&mut tx, org.as_str(), session).await?;
         for row in vfs::mounts(&mut tx, org.as_str(), session).await? {
@@ -491,7 +491,7 @@ impl SandboxService {
         }
         daimyo_store::session_jobs::lose_remote_commands(&mut tx, session).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        Ok(lost)
+        Ok(Some(lost))
     }
 
     /// Runs `argv` in the slot's container with `stdin` and no hidden
@@ -722,11 +722,25 @@ impl SandboxService {
         session: &str,
         pod: &SandboxRow,
         slot: &Slot,
+        probe: bool,
     ) -> Result<Slot> {
         let mut current = slot.clone();
-        let lost = !self.intact(pod, slot).await?;
-        if lost {
-            current = self.invalidate(org, slot).await?;
+        let mut lost = false;
+        if probe && !self.intact(pod, slot).await? {
+            match self.invalidate(org, slot).await? {
+                Some(invalidated) => {
+                    current = invalidated;
+                    lost = true;
+                }
+                // Another call recorded this loss first. Continue with its row.
+                None => {
+                    let mut tx = self.store.org_tx(org).await?;
+                    current = slots::held_by(&mut tx, &slot.swarm_id, session)
+                        .await?
+                        .filter(|s| s.sandbox_id == slot.sandbox_id && s.slot == slot.slot)
+                        .ok_or_else(|| SandboxError::Exec("workspace binding changed".into()))?;
+                }
+            }
         }
         let result = self.restore_mounts(org, session, pod, current).await;
         if lost {

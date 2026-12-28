@@ -21,7 +21,21 @@ mod linux_main {
     use daimyo_exec::proto::{Reply, Request, TargetReply, TargetRequest};
     use daimyo_exec::{EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, Outcome, Policy};
 
-    use daimyo_exec::marker::LEGACY_USAGE as USAGE;
+    const USAGE: &str = "usage:
+  daimyo-exec install <dest>
+  daimyo-exec mark-slot <marker-file> <json>
+  daimyo-exec check-slot <marker-file> <json> [<subcommand>...]
+  daimyo-exec init
+  daimyo-exec probe
+  daimyo-exec shell --work <dir> [--rw <dir>]... [--read-only] [--home <dir>]
+                    [--cwd <rel>] [--nix-develop] [--timeout-ms <n>] -- <script>
+  daimyo-exec op --work <dir> [--rw <dir>]... [--read-only]   (JSON request on stdin)
+  daimyo-exec target --work <dir> [--rw <dir>]... [--read-only]   (JSON target request on stdin)
+  daimyo-exec start-job --jobs-dir <dir> --work <dir> [--rw <dir>]... [--read-only] [--home <dir>] [--nix-develop]   (JSON Request::Start on stdin)
+  daimyo-exec read-job --jobs-dir <dir> --id <id> --cursor <n> [--wait-ms <n>] [--max-bytes <n>]
+  daimyo-exec stop-job --jobs-dir <dir> --id <id>
+  daimyo-exec supervise --job-dir <dir>
+  daimyo-exec reset [--clean <dir>]...";
 
     fn fail(message: impl std::fmt::Display) -> ! {
         eprintln!("daimyo-exec: {message}");

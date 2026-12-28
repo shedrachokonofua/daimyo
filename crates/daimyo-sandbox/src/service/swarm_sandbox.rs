@@ -894,7 +894,14 @@ impl SandboxService {
         // A second interruption is surfaced rather than replayed indefinitely.
         let mut repeat = false;
         loop {
-            let prepared = self.prepare(&member, &pod, &slot).await;
+            // A prepared slot is checked by the operation itself, so probe only
+            // after it refused, or when an open report may be delivered.
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let open = swarm_sandbox_slots::workspace_loss(&mut tx, &member.swarm, &member.session)
+                .await?
+                .is_some();
+            drop(tx);
+            let prepared = self.prepare(&member, &pod, &slot, repeat || open).await;
             let mut tx = self.store.org_tx(&member.org).await?;
             let report =
                 swarm_sandbox_slots::workspace_loss(&mut tx, &member.swarm, &member.session)
@@ -912,17 +919,15 @@ impl SandboxService {
                 let message = match restored {
                     Some(true) => "Daimyo restored the last saved files.",
                     Some(false) => "No saved version exists.",
-                    None => {
-                        "A previous server prepared the workspace. Its restore result is unknown."
-                    }
+                    // Only a release leaves this open, and it prepares nothing.
+                    None => "The restore failed: no preparation recorded a result.",
                 };
                 let reply = loss_reply(message);
-                if swarm_sandbox_slots::deliver_loss(&mut tx, &slot, &version).await? {
-                    // Never detach the acknowledgement from the caller.
-                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-                    return Ok(reply);
-                }
-                return Err(retry(ProblemKind::Conflict, "workspace report changed", 1));
+                // Acknowledge last, never detached from the caller. A newer
+                // report keeps its row and reaches the next visible call.
+                swarm_sandbox_slots::deliver_loss(&mut tx, &slot, &version).await?;
+                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                return Ok(reply);
             }
             drop(tx);
             let restore_ms =
@@ -1440,13 +1445,24 @@ impl SandboxService {
     }
 
     /// Materializes the member's mounts in its container once per bind.
-    async fn prepare(&self, member: &Member, pod: &SandboxRow, slot: &Slot) -> Result<Slot> {
+    async fn prepare(
+        &self,
+        member: &Member,
+        pod: &SandboxRow,
+        slot: &Slot,
+        probe: bool,
+    ) -> Result<Slot> {
         if slot.sandbox_id != pod.id {
             return Err(retry(ProblemKind::Conflict, "the swarm pod changed", 1));
         }
         let (service, org, session) = (self.clone(), member.org.clone(), member.session.clone());
         let (pod, slot) = (pod.clone(), slot.clone());
-        detached(async move { service.prepare_mounts(&org, &session, &pod, &slot).await }).await
+        detached(async move {
+            service
+                .prepare_mounts(&org, &session, &pod, &slot, probe)
+                .await
+        })
+        .await
     }
 
     /// A sync point of `principal`'s member container: commits what changed in its
@@ -1495,7 +1511,7 @@ impl SandboxService {
         if !slot.prepared {
             return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
         }
-        let slot = self.prepare(&member, &pod, &slot).await?;
+        let slot = self.prepare(&member, &pod, &slot, true).await?;
         if park {
             let mut tx = self.store.org_tx(&member.org).await?;
             let busy =
@@ -1521,8 +1537,8 @@ impl SandboxService {
                 .await
             {
                 Ok(n) => n,
-                Err(_) if !service.intact(&pod, &slot).await? => {
-                    service.prepare(&member, &pod, &slot).await?;
+                Err(_) if matches!(service.intact(&pod, &slot).await, Ok(false)) => {
+                    service.prepare(&member, &pod, &slot, true).await?;
                     return Ok(0);
                 }
                 Err(e) => return Err(e),
@@ -1936,13 +1952,19 @@ impl SandboxService {
             // Never reset (or consume the reset budget) while the last
             // writable copy might still be in this container.
             // An interrupted restore is never a valid snapshot.
-            let saved = if fenced.prepared && self.intact(&pod, &fenced).await? {
-                self.save(&org, &pod, &fenced).await
-            } else {
-                Ok(())
+            let saved = match fenced.prepared {
+                true => match self.intact(&pod, &fenced).await {
+                    Ok(true) => self.save(&org, &pod, &fenced).await,
+                    Ok(false) => Ok(()),
+                    Err(err) => Err(err),
+                },
+                false => Ok(()),
             };
-            if fenced.prepared && !self.intact(&pod, &fenced).await? {
-                fenced = self.invalidate(&org, &fenced).await?;
+            if fenced.prepared
+                && matches!(self.intact(&pod, &fenced).await, Ok(false))
+                && let Some(lost) = self.invalidate(&org, &fenced).await?
+            {
+                fenced = lost;
                 log_loss(&fenced, "released");
             } else if let Err(err) = saved {
                 let save_err = classify_save_error(&err.to_string());
@@ -2006,7 +2028,7 @@ impl SandboxService {
                 return Ok(());
             };
             fenced = current;
-            let reset =
+            let mut reset =
                 tokio::time::timeout(RESET_TIMEOUT, self.reset_container(&org, &pod, &fenced))
                     .await
                     .unwrap_or_else(|_| {
@@ -2014,6 +2036,15 @@ impl SandboxService {
                             "member container reset timed out".into(),
                         ))
                     });
+            // Lost after the save: record it, then reset without the old identity.
+            if reset.is_err()
+                && matches!(self.intact(&pod, &fenced).await, Ok(false))
+                && let Some(lost) = self.invalidate(&org, &fenced).await?
+            {
+                fenced = lost;
+                log_loss(&fenced, "released");
+                reset = self.reset_container(&org, &pod, &fenced).await;
+            }
             if let Err(err) = reset {
                 let mut tx = self.store.org_tx(&org).await?;
                 let failures = swarm_sandbox_slots::fail_reset(&mut tx, &fenced).await?;
@@ -2206,8 +2237,18 @@ impl SandboxService {
                     push_tail_capped(&mut stdout, &chunk(data, encoding), 64 * 1024, &mut dropped);
                 }
             }
-            if stdout.is_empty() && slot.prepared && !self.intact(&pod, &slot).await? {
-                self.prepare_mounts(&org, &session_str, &pod, &slot).await?;
+            if stdout.is_empty()
+                && slot.prepared
+                && matches!(self.intact(&pod, &slot).await, Ok(false))
+            {
+                // One member's failed restore must not stop the other polls.
+                if let Err(err) = self
+                    .prepare_mounts(&org, &session_str, &pod, &slot, true)
+                    .await
+                {
+                    tracing::warn!(%org, session = %session_str, error = %err,
+                        "could not restore a lost slot found by a job poll");
+                }
                 continue;
             }
             match serde_json::from_slice::<Reply>(&stdout) {

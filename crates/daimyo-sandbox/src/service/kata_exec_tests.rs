@@ -298,7 +298,7 @@ fn runner(service: &SandboxService) -> Arc<ExecRunner> {
             org_id: "acme".into(),
             class: "vm".into(),
             owner_kind: OwnerKind::Principal,
-            owner:"user:test".into(),
+            owner: "user:test".into(),
             state: SandboxState::Ready,
             image: Some("image".into()),
             expires_at: Utc::now(),
@@ -435,7 +435,7 @@ async fn member() -> (Arc<Kata>, SandboxService, Arc<InMemory>, Store) {
         .unwrap();
     let pod = pod(&store).await;
     service
-        .prepare_mounts(&org, "s1", &pod, &slot)
+        .prepare_mounts(&org, "s1", &pod, &slot, true)
         .await
         .unwrap();
     let slot = held(&store).await;
@@ -765,8 +765,10 @@ async fn emptied_volume_cannot_replace_saved_version_at_release() {
 
 use daimyo_exec::proto::{Reply, Request as Call};
 use daimyo_types::{
-    principal::Principal, workload::Workload, ids::{ProjectName,AgentName,RevisionId},
+    ids::{AgentName, ProjectName, RevisionId},
+    principal::Principal,
     swarm::SwarmIdentity,
+    workload::Workload,
 };
 
 struct Workspace {
@@ -810,7 +812,11 @@ impl Workspace {
         let principal = Principal::Workload {
             org,
             workload: Workload::Session(session.clone()),
-            trust:Default::default(),project:ProjectName::new("proj").unwrap(),agent:AgentName::new("builder").unwrap(),revision:RevisionId::new("r-1").unwrap(),act:None,
+            trust: Default::default(),
+            project: ProjectName::new("proj").unwrap(),
+            agent: AgentName::new("builder").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            act: None,
             swarm: Some(SwarmIdentity {
                 id: swarm.clone(),
                 alias: "builder".into(),

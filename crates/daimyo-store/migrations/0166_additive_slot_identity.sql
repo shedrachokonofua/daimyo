@@ -7,6 +7,15 @@ BEGIN
     IF NOT NEW.prepared OR NEW.session_id IS DISTINCT FROM OLD.session_id OR NEW.state = 'free' THEN
         NEW.marker_binding := NULL;
     END IF;
+    -- An old server publishes readiness without saying what it restored. It
+    -- restores the saved version if there is one. A new server then writes
+    -- its own result over this value in the same transaction.
+    IF NEW.prepared AND NOT OLD.prepared THEN
+        UPDATE swarm_workspace_losses SET restored = (
+            SELECT count(*) > 0 FROM vfs_mounts
+            WHERE session_id = NEW.session_id AND path = '/work' AND version IS NOT NULL)
+        WHERE swarm_id = NEW.swarm_id AND session_id = NEW.session_id;
+    END IF;
     RETURN NEW;
 END $$;
 CREATE TRIGGER clear_slot_identity BEFORE UPDATE ON swarm_sandbox_slots
