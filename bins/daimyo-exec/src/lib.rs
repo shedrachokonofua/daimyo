@@ -25,6 +25,7 @@
 //! without Landlock is refused, never silently unconfined.
 #![warn(missing_docs)]
 
+pub mod marker;
 pub mod proto;
 
 #[cfg(target_os = "linux")]
