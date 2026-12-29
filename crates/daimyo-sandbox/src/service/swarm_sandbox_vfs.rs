@@ -13,8 +13,7 @@
 //! in one container: `daimyo-exec target` scans, puts, removes and pulls
 //! files there under the member's own Landlock policy.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,7 +32,7 @@ use daimyo_store::vfs::{self, Decided, MountRow};
 use daimyo_types::ids::OrgName;
 use daimyo_vfs::backends::journal::{DEFAULT_PREFIX, JournalBackend};
 use daimyo_vfs::rows::{mount_row, new_version, table_from_rows};
-use daimyo_vfs::tarball::{TarFile, TarWriter, read_tar};
+use daimyo_vfs::tarball::TarFile;
 use daimyo_vfs::{
     Exclusions, FileKind, FileMeta, Filter, MaterializationTarget, TargetTree, VersionId, VfsError,
     WorkspaceBackend,
@@ -48,9 +47,6 @@ use crate::manifest::{self, EXEC_BIN};
 
 /// The agent's view of the work root, where member mounts live.
 const WORK_MOUNT: &str = "/work";
-/// The most bytes of file bodies one `put` or `pull` carries, past which only
-/// a single larger file takes it.
-pub(super) const BODY_BATCH: usize = 16 * 1024 * 1024;
 /// The most JSON bytes of paths one `pull` or `remove` names, so that the
 /// request fits [`super::swarm_sandbox::INLINE_STDIN_MAX`].
 const PATH_BATCH: usize = 24 * 1024;
@@ -185,6 +181,27 @@ fn sandbox_err(err: VfsError) -> SandboxError {
     SandboxError::Exec(format!("workspace: {err}"))
 }
 
+/// Cuts `paths` into requests of at most [`PATH_BATCH`]. The backend already
+/// bounds the bodies behind them.
+fn batches(paths: Vec<String>) -> Vec<Vec<String>> {
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut named = 0;
+    for path in paths {
+        let name = serde_json::to_string(&path).map_or(path.len(), |json| json.len()) + 1;
+        match batches.last_mut() {
+            Some(batch) if named + name <= PATH_BATCH => {
+                named += name;
+                batch.push(path);
+            }
+            _ => {
+                named = name;
+                batches.push(vec![path]);
+            }
+        }
+    }
+    batches
+}
+
 /// Runs `daimyo-exec target` requests in one container.
 #[async_trait]
 pub trait TargetRunner: Send + Sync {
@@ -197,8 +214,6 @@ pub struct MemberTarget {
     runner: Arc<dyn TargetRunner>,
     root: String,
     location: String,
-    /// File sizes of the last scan, by which `read` cuts its batches.
-    sizes: Mutex<HashMap<String, u64>>,
 }
 
 impl MemberTarget {
@@ -208,35 +223,7 @@ impl MemberTarget {
             runner,
             root,
             location,
-            sizes: Mutex::default(),
         }
-    }
-
-    /// Cuts `paths` into requests of bounded path and body bytes.
-    fn batches(&self, paths: Vec<String>) -> Vec<Vec<String>> {
-        let sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let (mut named, mut body) = (0, 0);
-        for path in paths {
-            let name = serde_json::to_string(&path).map_or(path.len(), |json| json.len()) + 1;
-            let size = sizes
-                .get(&path)
-                .map_or(0, |size| usize::try_from(*size).unwrap_or(usize::MAX));
-            if !batch.is_empty()
-                && (named + name > PATH_BATCH || size.saturating_add(body) > BODY_BATCH)
-            {
-                batches.push(std::mem::take(&mut batch));
-                (named, body) = (0, 0);
-            }
-            named += name;
-            body = size.saturating_add(body);
-            batch.push(path);
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
-        }
-        batches
     }
 
     async fn call(&self, req: TargetRequest) -> daimyo_vfs::Result<TargetReply> {
@@ -266,8 +253,6 @@ impl MaterializationTarget for MemberTarget {
         let TargetReply::Tree { entries } = reply else {
             return Err(vfs_err(&self.location, "a scan answered no tree"));
         };
-        *self.sizes.lock().unwrap_or_else(PoisonError::into_inner) =
-            entries.iter().map(|e| (e.path.clone(), e.size)).collect();
         Ok(entries
             .into_iter()
             .filter(|e| filter.covers_file(&e.path))
@@ -288,39 +273,25 @@ impl MaterializationTarget for MemberTarget {
             .collect())
     }
 
-    async fn write(&self, tar: Vec<u8>) -> daimyo_vfs::Result<()> {
-        let files = read_tar(tar.as_slice(), |_| true)?;
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        for file in files {
-            bytes += file.body.len();
-            batch.push(Entry {
-                path: file.path,
-                executable: file.meta.executable,
-                link: file.meta.link,
-                content: file.body,
-            });
-            if bytes >= BODY_BATCH {
-                self.call(TargetRequest::Put {
-                    root: self.root.clone(),
-                    entries: std::mem::take(&mut batch),
+    async fn write(&self, files: Vec<TarFile>) -> daimyo_vfs::Result<()> {
+        self.call(TargetRequest::Put {
+            root: self.root.clone(),
+            entries: files
+                .into_iter()
+                .map(|file| Entry {
+                    path: file.path,
+                    executable: file.meta.executable,
+                    link: file.meta.link,
+                    content: file.body,
                 })
-                .await?;
-                bytes = 0;
-            }
-        }
-        if !batch.is_empty() {
-            self.call(TargetRequest::Put {
-                root: self.root.clone(),
-                entries: batch,
-            })
-            .await?;
-        }
+                .collect(),
+        })
+        .await?;
         Ok(())
     }
 
     async fn remove(&self, paths: Vec<String>) -> daimyo_vfs::Result<()> {
-        for paths in self.batches(paths) {
+        for paths in batches(paths) {
             self.call(TargetRequest::Remove {
                 root: self.root.clone(),
                 paths,
@@ -330,9 +301,9 @@ impl MaterializationTarget for MemberTarget {
         Ok(())
     }
 
-    async fn read(&self, paths: Vec<String>) -> daimyo_vfs::Result<Vec<u8>> {
-        let mut tar = TarWriter::new();
-        for paths in self.batches(paths) {
+    async fn read(&self, paths: Vec<String>) -> daimyo_vfs::Result<Vec<TarFile>> {
+        let mut files = Vec::new();
+        for paths in batches(paths) {
             let reply = self
                 .call(TargetRequest::Pull {
                     root: self.root.clone(),
@@ -342,20 +313,17 @@ impl MaterializationTarget for MemberTarget {
             let TargetReply::Entries { entries } = reply else {
                 return Err(vfs_err(&self.location, "a pull answered no entries"));
             };
-            for entry in entries {
-                let meta = match &entry.link {
+            files.extend(entries.into_iter().map(|entry| TarFile {
+                meta: match &entry.link {
                     Some(target) => FileMeta::symlink(target),
                     None => FileMeta::file(&entry.content, entry.executable),
-                };
-                tar.append(&TarFile {
-                    path: entry.path,
-                    meta,
-                    body: entry.content,
-                    mtime: 0,
-                })?;
-            }
+                },
+                path: entry.path,
+                body: entry.content,
+                mtime: 0,
+            }));
         }
-        tar.finish()
+        Ok(files)
     }
 }
 
@@ -401,6 +369,7 @@ pub(super) struct ExecRunner {
 impl TargetRunner for ExecRunner {
     async fn run(&self, req: TargetRequest) -> std::result::Result<TargetReply, String> {
         let input = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        drop(req);
         let mut argv = vec![EXEC_BIN.to_owned(), "target".to_owned()];
         argv.extend(["--work".to_owned(), WORK_DIR.to_owned()]);
         let argv = crate::exec::bounded_argv(checked(argv, self.expected.as_ref()), TARGET_TIMEOUT);
@@ -1239,24 +1208,20 @@ pub(super) mod tests {
         // A change there becomes a new version a local sync reproduces;
         // build outputs in the container stay out of it.
         member
-            .write({
-                let mut tar = TarWriter::new();
-                tar.append(&TarFile {
+            .write(vec![
+                TarFile {
                     path: "app/lib.rs".into(),
                     meta: FileMeta::file(b"pub fn f() {}\n", false),
                     body: b"pub fn f() {}\n".to_vec(),
                     mtime: 0,
-                })
-                .unwrap();
-                tar.append(&TarFile {
+                },
+                TarFile {
                     path: "app/target/x".into(),
                     meta: FileMeta::file(b"junk", false),
                     body: b"junk".to_vec(),
                     mtime: 0,
-                })
-                .unwrap();
-                tar.finish().unwrap()
-            })
+                },
+            ])
             .await
             .unwrap();
         member.remove(vec!["run.sh".into()]).await.unwrap();

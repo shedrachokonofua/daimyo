@@ -7,11 +7,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use daimyo_vfs::backends::journal::JournalBackend;
-use daimyo_vfs::tarball::read_tar;
+use daimyo_vfs::backends::journal::{ARCHIVE_BYTES, JournalBackend};
+use daimyo_vfs::tarball::{TarFile, read_tar};
 use daimyo_vfs::{
     Exclusions, FileKind, Filter, LocalDir, MaterializationTarget, MountCeiling, MountMode,
-    MountSource, MountSpec, VersionId, VfsError, Workspace, WorkspaceBackend,
+    MountSource, MountSpec, TargetTree, VersionId, VfsError, Workspace, WorkspaceBackend,
 };
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
@@ -63,7 +63,9 @@ async fn replay(store: &InMemory, backend: &JournalBackend, version: &VersionId,
             .await
             .unwrap();
         let tar = zstd::decode_all(&bytes[..]).unwrap();
-        into.write(tar).await.unwrap();
+        into.write(read_tar(tar.as_slice(), |_| true).unwrap())
+            .await
+            .unwrap();
         into.remove(object.deleted.clone()).await.unwrap();
     }
 }
@@ -640,4 +642,130 @@ async fn a_long_chain_compacts_into_a_fresh_base() {
     assert!(record.chain.increments.is_empty());
     assert_eq!(compacted.diff.modified, ["counter"]);
     assert_eq!(record.files.len(), 2);
+}
+
+/// A local target that records the most file bytes one call carried.
+struct Metered {
+    dir: LocalDir,
+    most: std::sync::atomic::AtomicU64,
+}
+
+impl Metered {
+    fn new(root: &Path, location: &str) -> Metered {
+        Metered {
+            dir: LocalDir::new(root, location).unwrap(),
+            most: 0.into(),
+        }
+    }
+
+    fn saw(&self, files: &[TarFile]) {
+        let bytes = files.iter().map(|f| f.body.len() as u64).sum();
+        self.most
+            .fetch_max(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn most(&self) -> u64 {
+        self.most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl MaterializationTarget for Metered {
+    fn location(&self) -> &str {
+        self.dir.location()
+    }
+    async fn scan(&self, filter: &Filter) -> daimyo_vfs::Result<TargetTree> {
+        self.dir.scan(filter).await
+    }
+    async fn write(&self, files: Vec<TarFile>) -> daimyo_vfs::Result<()> {
+        self.saw(&files);
+        self.dir.write(files).await
+    }
+    async fn remove(&self, paths: Vec<String>) -> daimyo_vfs::Result<()> {
+        self.dir.remove(paths).await
+    }
+    async fn read(&self, paths: Vec<String>) -> daimyo_vfs::Result<Vec<TarFile>> {
+        let files = self.dir.read(paths).await?;
+        self.saw(&files);
+        Ok(files)
+    }
+}
+
+/// What a transfer holds does not grow with the workspace, saving or
+/// restoring; the version still replays as one chain.
+#[tokio::test]
+async fn a_large_workspace_moves_in_bounded_archives() {
+    let (store, backend) = backend();
+    let src = tempfile::tempdir().unwrap();
+    let part = "x".repeat(usize::try_from(ARCHIVE_BYTES).unwrap() / 4);
+    for i in 0..10 {
+        write(src.path(), &format!("part-{i}"), &format!("{i}{part}"));
+    }
+    write(src.path(), "old/x", "gone later");
+    let source = Metered::new(src.path(), "src");
+    let v1 = backend.snapshot(None, &source, &filter()).await.unwrap();
+    let chain = backend.record(&v1.version).await.unwrap().chain.clone();
+    assert_eq!(1 + chain.increments.len(), 4, "three parts an archive");
+
+    // A large change on top: one deletion nests with a written path, one not.
+    for i in 0..10 {
+        write(src.path(), &format!("part-{i}"), &format!("{i}+{part}"));
+    }
+    std::fs::remove_file(src.path().join("part-9")).unwrap();
+    std::fs::remove_dir_all(src.path().join("old")).unwrap();
+    write(src.path(), "old", "now a file");
+    let v2 = backend
+        .snapshot(Some(&v1.version), &source, &filter())
+        .await
+        .unwrap();
+    assert_eq!(v2.diff.removed, ["old/x", "part-9"]);
+    assert!(source.most() <= ARCHIVE_BYTES, "{}", source.most());
+
+    let out = tempfile::tempdir().unwrap();
+    let copy = Metered::new(out.path(), "copy");
+    for version in [&v1.version, &v2.version] {
+        backend.sync(&copy, Some(version), &filter()).await.unwrap();
+    }
+    assert!(copy.most() <= ARCHIVE_BYTES, "{}", copy.most());
+    assert_eq!(files_of(&copy.dir).await, files_of(&source.dir).await);
+    let pod = tempfile::tempdir().unwrap();
+    let pod = LocalDir::new(pod.path(), "pod").unwrap();
+    replay(&store, &backend, &v2.version, &pod).await;
+    assert_eq!(files_of(&pod).await, files_of(&source.dir).await);
+}
+
+/// A tagged cache is left out whatever it is called, on both sides; a file
+/// that only has the tag's name hides nothing.
+#[tokio::test]
+async fn a_tagged_cache_is_never_saved_or_touched() {
+    let (_store, backend) = backend();
+    let src = tempfile::tempdir().unwrap();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# cargo\n";
+    write(src.path(), "src/main.rs", "fn main() {}");
+    write(src.path(), "scratch/target-sim/CACHEDIR.TAG", tag);
+    write(src.path(), "scratch/target-sim/debug/app", "binary");
+    write(src.path(), "scratch/target-sim.md", "notes");
+    write(src.path(), "docs/CACHEDIR.TAG", "about cache tags");
+    write(src.path(), "docs/a.md", "a");
+    let source = LocalDir::new(src.path(), "src").unwrap();
+    let v1 = backend.snapshot(None, &source, &filter()).await.unwrap();
+    assert_eq!(
+        v1.diff.added,
+        [
+            "docs/CACHEDIR.TAG",
+            "docs/a.md",
+            "scratch/target-sim.md",
+            "src/main.rs"
+        ]
+    );
+    let report = backend
+        .sync(&source, Some(&v1.version), &filter())
+        .await
+        .unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(src.path().join("scratch/target-sim/debug/app").exists());
+
+    let all = Filter::new(Exclusions::None);
+    let every = backend.snapshot(None, &source, &all).await.unwrap();
+    assert_eq!(every.diff.added.len(), 6);
 }

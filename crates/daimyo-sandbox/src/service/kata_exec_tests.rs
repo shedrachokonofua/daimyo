@@ -18,7 +18,7 @@ use daimyo_store::Store;
 use daimyo_store::sandboxes::{OwnerKind, SandboxRow, SandboxState};
 use daimyo_store::swarm_sandbox_slots as slots;
 use daimyo_types::ids::OrgName;
-use daimyo_vfs::backends::journal::JournalBackend;
+use daimyo_vfs::backends::journal::{ARCHIVE_BYTES, JournalBackend};
 use daimyo_vfs::{Exclusions, Filter, WorkspaceBackend};
 use futures::{SinkExt, StreamExt};
 use object_store::ObjectStoreExt;
@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
 use super::swarm_sandbox_vfs::tests::member_store;
-use super::swarm_sandbox_vfs::{BODY_BATCH, ExecRunner, MemberTarget, TargetRunner};
+use super::swarm_sandbox_vfs::{ExecRunner, MemberTarget, TargetRunner};
 use super::{SandboxConfig, SandboxService};
 use crate::manifest::EXEC_BIN;
 
@@ -359,7 +359,11 @@ async fn a_save_of_two_thousand_new_files_completes_without_an_exec_stdin() {
         )
         .unwrap();
     }
-    std::fs::write(kata.work().join("big.bin"), vec![7u8; 3 * BODY_BATCH / 2]).unwrap();
+    std::fs::write(
+        kata.work().join("big.bin"),
+        vec![7u8; 3 * ARCHIVE_BYTES as usize / 2],
+    )
+    .unwrap();
     let backend = backend();
     let saved = within(backend.snapshot(None, &target(&service), &filter))
         .await
