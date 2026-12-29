@@ -828,3 +828,85 @@ async fn legacy_releases_clear_partial_failures_but_cannot_touch_exhausted_slots
     }
     assert!(slots::clear_pod(&mut conn, &swarm, &sandbox).await.unwrap());
 }
+
+#[tokio::test]
+async fn old_binding_writes_and_stale_acknowledgements_cannot_erase_a_loss() {
+    use swarm_sandbox_slots as slots;
+    let (_db, url) = fresh().await;
+    let mut c = PgConnection::connect(&url).await.unwrap();
+    let sw = swarm(&mut c).await;
+    let sandbox = pod(&mut c, &sw, 1).await;
+    let a = member(&mut c, &sw, "a").await;
+    let b = member(&mut c, &sw, "b").await;
+    let mut slot = bound(slots::bind(&mut c, &sw, &sandbox, &a, "a").await.unwrap());
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        slot.marker_binding = Some(slot.generation);
+        assert!(
+            slots::prepared_workspace(&mut c, &slot, true)
+                .await
+                .unwrap()
+        );
+        slot = slots::lose_workspace(&mut c, &slot).await.unwrap().unwrap();
+        assert!(!slot.prepared && slot.marker_binding.is_none());
+        versions.push(
+            slots::workspace_loss(&mut c, &sw, &a)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+        );
+    }
+    slot.marker_binding = Some(slot.generation);
+    assert!(
+        slots::prepared_workspace(&mut c, &slot, false)
+            .await
+            .unwrap()
+    );
+    assert_ne!(versions[0], versions[1]);
+    assert!(
+        !slots::deliver_loss(&mut c, &slot, &versions[0])
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "UPDATE swarm_sandbox_slots SET prepared=false,generation=generation+1 WHERE sandbox_id=$1",
+    )
+    .bind(&sandbox)
+    .execute(&mut c)
+    .await
+    .unwrap();
+    let mut held = slots::held_by(&mut c, &sw, &a).await.unwrap().unwrap();
+    assert!(held.marker_binding.is_none());
+    held.marker_binding = Some(held.generation);
+    assert!(
+        slots::prepared_workspace(&mut c, &held, true)
+            .await
+            .unwrap()
+    );
+    let release = slots::begin_release(&mut c, &held).await.unwrap().unwrap();
+    assert_eq!(release.marker_binding, held.marker_binding);
+    assert_ne!(release.generation, held.generation);
+    sqlx::query("UPDATE swarm_sandbox_slots SET state='free',session_id=NULL,alias=NULL WHERE sandbox_id=$1").bind(&sandbox).execute(&mut c).await.unwrap();
+    assert!(
+        slots::slots(&mut c, &sandbox).await.unwrap()[0]
+            .marker_binding
+            .is_none()
+    );
+    bound(slots::bind(&mut c, &sw, &sandbox, &b, "b").await.unwrap());
+    assert!(
+        slots::workspace_loss(&mut c, &sw, &b)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(slots::clear_pod(&mut c, &sw, &sandbox).await.unwrap());
+    assert_eq!(
+        slots::workspace_loss(&mut c, &sw, &a)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        versions[1]
+    );
+}

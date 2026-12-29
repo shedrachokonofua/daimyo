@@ -29,6 +29,14 @@ kubectl -n org-<org> get agent <name> -o jsonpath='{.metadata.generation} {.stat
 An older server leaves the field out or behind, so after a rollback a newer
 generation does not read as compiled. The CRDs can stay.
 
+## Emptied sandbox slots (migration 0168)
+
+The migration adds one column, one table and one trigger on
+`swarm_sandbox_slots`. Older servers run beside it. The trigger clears the new
+column when such a server restarts or ends a binding. Slots prepared before the
+rollout have no marker and behave as before. A pod that started with an older
+`daimyo-exec` also gets no marker.
+
 ## Lease groups (migration 0151)
 
 Checklist: `docs/ops/lease-groups-rollout.md`; design:

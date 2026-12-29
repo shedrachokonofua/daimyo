@@ -1713,3 +1713,26 @@ pub async fn live_remote_commands(
     .fetch_all(conn)
     .await?)
 }
+
+/// Finish all supervised commands that lost their volume, including their logs.
+pub async fn lose_remote_commands(conn: &mut PgConnection, session: &str) -> Result<()> {
+    let ids:Vec<String>=sqlx::query_scalar("SELECT native_id FROM session_jobs WHERE session_id=$1 AND generation='engine' AND kind='command' AND state IN ('running','stopping')")
+    .bind(session).fetch_all(&mut *conn).await?;
+    if !ids.is_empty() {
+        let session = SessionId::new(session)
+            .map_err(|e| crate::StoreError::invalid_id("session", session.to_owned(), e))?;
+        for id in ids {
+            settle_remote_command(
+                conn,
+                &session,
+                &id,
+                JobState::Lost,
+                None,
+                "lost: sandbox restarted",
+                None,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}

@@ -23,6 +23,8 @@ mod linux_main {
 
     const USAGE: &str = "usage:
   daimyo-exec install <dest>
+  daimyo-exec mark-slot <marker-file> <json>
+  daimyo-exec check-slot <marker-file> <json> [<subcommand>...]
   daimyo-exec init
   daimyo-exec probe
   daimyo-exec shell --work <dir> [--rw <dir>]... [--read-only] [--home <dir>]
@@ -122,7 +124,38 @@ mod linux_main {
 
     pub fn main() {
         let mut args = std::env::args_os().skip(1);
-        let mode = args.next().and_then(|m| m.into_string().ok());
+        let mut mode = args.next().and_then(|m| m.into_string().ok());
+        // Before require_work, job access, or any member code. Only the
+        // server supplies this prefix. The write mode never dispatches code.
+        if matches!(mode.as_deref(), Some("mark-slot" | "check-slot")) {
+            use daimyo_exec::marker;
+            let path = PathBuf::from(args.next().unwrap_or_else(|| fail(USAGE)));
+            let json = args.next().unwrap_or_else(|| fail(USAGE));
+            let expected =
+                serde_json::from_slice(json.as_encoded_bytes()).unwrap_or_else(|e| fail(e));
+            if mode.as_deref() == Some("mark-slot") {
+                if args.next().is_some() {
+                    fail(USAGE)
+                }
+                marker::install(&path, &expected).unwrap_or_else(|e| fail(e));
+                return;
+            }
+            if !marker::matches(&path, &expected).unwrap_or_else(|e| fail(e)) {
+                std::process::exit(marker::LOST);
+            }
+            mode = args.next().and_then(|m| m.into_string().ok());
+            match mode.as_deref() {
+                None => {
+                    println!("present");
+                    return;
+                }
+                Some("archive") => {
+                    use std::os::unix::process::CommandExt;
+                    fail(std::process::Command::new("tar").args(args).exec());
+                }
+                _ => {}
+            }
+        }
         match mode.as_deref() {
             Some("install") => {
                 let dest: PathBuf = args.next().unwrap_or_else(|| fail(USAGE)).into();

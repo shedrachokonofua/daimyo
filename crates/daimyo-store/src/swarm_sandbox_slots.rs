@@ -154,6 +154,8 @@ pub struct Slot {
     pub generation: i64,
     /// The holder's mounts are materialized in the container.
     pub prepared: bool,
+    /// Binding checked on the volume. None for a legacy slot.
+    pub marker_binding: Option<i64>,
     /// Failed saves of the current release.
     pub save_failures: i32,
     /// Why the last of them failed.
@@ -199,7 +201,7 @@ pub struct Rescue {
 
 macro_rules! slot_columns {
     () => {
-        "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, prepared, \
+        "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, prepared, marker_binding, \
          save_failures, save_error, reset_failures, parked_at, calls, updated_at"
     };
 }
@@ -215,6 +217,7 @@ fn slot(row: sqlx::postgres::PgRow) -> Result<Slot> {
         alias: row.try_get("alias")?,
         generation: row.try_get("generation")?,
         prepared: row.try_get("prepared")?,
+        marker_binding: row.try_get("marker_binding")?,
         save_failures: row.try_get("save_failures")?,
         save_error: row.try_get("save_error")?,
         reset_failures: row.try_get("reset_failures")?,
@@ -855,7 +858,7 @@ pub async fn to_release(
 ) -> Result<Vec<Slot>> {
     sqlx::query(concat!(
         "SELECT h.sandbox_id, h.slot, h.swarm_id, h.org_id, h.state, h.session_id, h.alias, \
-                h.generation, h.prepared, h.save_failures, h.save_error, h.reset_failures, h.parked_at, h.calls, h.updated_at \
+                h.generation, h.prepared, h.marker_binding, h.save_failures, h.save_error, h.reset_failures, h.parked_at, h.calls, h.updated_at \
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
          WHERE ((h.state = 'bound' AND NOT ",
@@ -911,6 +914,27 @@ pub async fn retry_release(
     .bind(sandbox)
     .bind(slot_no)
     .bind(generation)
+    .bind(RESET_FAILURE_LIMIT)
+    .fetch_optional(conn)
+    .await?
+    .map(slot)
+    .transpose()
+}
+
+/// Records that a releasing slot's container holds nothing left to keep: its
+/// work is saved, archived or already reported lost. Call it before the reset,
+/// which deletes the slot marker: a retry then neither saves what is left nor
+/// reads the missing marker as a loss. Renews the fence like [`retry_release`].
+pub async fn discard_workspace(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
+    sqlx::query(concat!(
+        "UPDATE swarm_sandbox_slots SET prepared = false, generation = generation + 1, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' AND reset_failures < $4 \
+         RETURNING ",
+        slot_columns!()
+    ))
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
     .bind(RESET_FAILURE_LIMIT)
     .fetch_optional(conn)
     .await?
@@ -977,4 +1001,65 @@ pub async fn to_retire(
     .bind(RESET_FAILURE_LIMIT)
     .fetch_all(conn)
     .await?)
+}
+
+/// Invalidate this incarnation and replace any older report. The caller
+/// revokes the live mount epochs and settles jobs in the same transaction.
+pub async fn lose_workspace(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
+    let lost=sqlx::query(concat!("UPDATE swarm_sandbox_slots SET prepared=false, generation=generation+1, updated_at=now()
+       WHERE sandbox_id=$1 AND slot=$2 AND generation=$3 AND session_id=$4 AND marker_binding=$5 AND prepared RETURNING ",slot_columns!()))
+       .bind(&held.sandbox_id).bind(held.slot).bind(held.generation).bind(&held.session_id).bind(held.marker_binding)
+       .fetch_optional(&mut *conn).await?.map(slot).transpose()?;
+    if lost.is_some() {
+        sqlx::query(
+            "INSERT INTO swarm_workspace_losses(swarm_id,session_id,org_id) VALUES ($1,$2,$3)
+            ON CONFLICT(swarm_id,session_id) DO UPDATE SET version=DEFAULT, restored=NULL",
+        )
+        .bind(&held.swarm_id)
+        .bind(&held.session_id)
+        .bind(&held.org_id)
+        .execute(conn)
+        .await?;
+    }
+    Ok(lost)
+}
+
+/// Publish readiness, the checked identity and the actual restore outcome together.
+pub async fn prepared_workspace(
+    conn: &mut PgConnection,
+    held: &Slot,
+    restored: bool,
+) -> Result<bool> {
+    let updated=sqlx::query("UPDATE swarm_sandbox_slots SET prepared=true,marker_binding=$5,updated_at=now()
+        WHERE sandbox_id=$1 AND slot=$2 AND generation=$3 AND session_id=$4 AND state='bound' AND NOT prepared")
+        .bind(&held.sandbox_id).bind(held.slot).bind(held.generation).bind(&held.session_id).bind(held.marker_binding)
+        .execute(&mut *conn).await?.rows_affected()==1;
+    if updated {
+        sqlx::query(
+            "UPDATE swarm_workspace_losses SET restored=$3 WHERE swarm_id=$1 AND session_id=$2",
+        )
+        .bind(&held.swarm_id)
+        .bind(&held.session_id)
+        .bind(restored)
+        .execute(conn)
+        .await?;
+    }
+    Ok(updated)
+}
+
+/// Pending report and whether the preparation restored a saved version.
+pub async fn workspace_loss(
+    conn: &mut PgConnection,
+    swarm: &str,
+    session: &str,
+) -> Result<Option<(String, Option<bool>)>> {
+    Ok(sqlx::query_as("SELECT version::text,restored FROM swarm_workspace_losses WHERE swarm_id=$1 AND session_id=$2")
+       .bind(swarm).bind(session).fetch_optional(conn).await?)
+}
+
+/// Consume only this report, while the same prepared binding still serves it.
+pub async fn deliver_loss(conn: &mut PgConnection, held: &Slot, version: &str) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM swarm_workspace_losses WHERE swarm_id=$1 AND session_id=$2 AND version=$3::text::uuid
+      AND EXISTS (SELECT FROM swarm_sandbox_slots WHERE swarm_id=$1 AND session_id=$2 AND sandbox_id=$4 AND slot=$5 AND generation=$6 AND prepared AND state='bound')")
+       .bind(&held.swarm_id).bind(&held.session_id).bind(version).bind(&held.sandbox_id).bind(held.slot).bind(held.generation).execute(conn).await?.rows_affected()==1)
 }
