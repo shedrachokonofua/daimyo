@@ -176,10 +176,12 @@ fn record(
     hasher.update(format!("commit {}\0", data.len()));
     hasher.update(&data);
     let id = hex(&hasher.finalize());
+    // Git reads parents only from the lines directly after `tree`. A
+    // `parent` line anywhere else names no parent to the forge either.
     let named = data
         .split(|byte| *byte == b'\n')
-        // The header ends at the first empty line; the message is free text.
-        .take_while(|line| !line.is_empty())
+        .skip(1)
+        .take_while(|line| line.starts_with(b"parent "))
         .filter_map(|line| line.strip_prefix(b"parent "))
         .filter_map(|id| std::str::from_utf8(id).ok())
         .map(str::to_owned)

@@ -2412,6 +2412,32 @@ impl GitRemote for GrantGit {
     }
 }
 
+/// Checks a held push against `rule`; `Ok(false)` while the command block is
+/// still incomplete.
+fn check_push(rule: &GitGrantRule, held: &[u8], eof: bool) -> anyhow::Result<bool> {
+    let block = match scan_command_block(held, eof) {
+        ScanOutcome::NeedMore if eof => {
+            anyhow::bail!("git push refused: git-receive-pack command list incomplete")
+        }
+        ScanOutcome::NeedMore if held.len() > MAX_GIT_COMMAND_BLOCK_BYTES => {
+            anyhow::bail!("git push refused: command block exceeds validation limit")
+        }
+        ScanOutcome::NeedMore => return Ok(false),
+        ScanOutcome::EmptyProbe => CommandBlock::empty(),
+        ScanOutcome::Complete(block) => block,
+        ScanOutcome::Invalid(reason) => anyhow::bail!("git push refused: {reason}"),
+    };
+    let verdict = if rule.fast_forward_only {
+        PushedCommits::from_request(held, block.push_options).and_then(|commits| {
+            rule.check_fast_forward(&block, |old, new| commits.descends(old, new))
+        })
+    } else {
+        rule.check_command(&block)
+    };
+    verdict.map_err(|reason| anyhow::anyhow!("git push refused: {reason}"))?;
+    Ok(true)
+}
+
 /// The most a `fastForwardOnly` push may send: its proof needs the whole
 /// request before the first byte leaves.
 const MAX_FAST_FORWARD_PUSH_BYTES: usize = 128 * 1024 * 1024;
@@ -2442,30 +2468,27 @@ impl ScopedPush {
         }
     }
 
-    /// Scans what is held; `Ok(true)` once the block is complete and allowed.
+    /// Scans what is held; `Ok(true)` once the push is complete and allowed.
     fn scan(&self, eof: bool) -> anyhow::Result<bool> {
-        let block = match scan_command_block(&self.held, eof) {
-            ScanOutcome::NeedMore if eof => {
-                anyhow::bail!("git push refused: git-receive-pack command list incomplete")
-            }
-            ScanOutcome::NeedMore if self.held.len() > MAX_GIT_COMMAND_BLOCK_BYTES => {
-                anyhow::bail!("git push refused: command block exceeds validation limit")
-            }
-            ScanOutcome::NeedMore => return Ok(false),
-            ScanOutcome::EmptyProbe => CommandBlock::empty(),
-            ScanOutcome::Complete(block) => block,
-            ScanOutcome::Invalid(reason) => anyhow::bail!("git push refused: {reason}"),
-        };
-        let verdict = if self.rule.fast_forward_only {
-            PushedCommits::from_request(&self.held, block.push_options).and_then(|commits| {
-                self.rule
-                    .check_fast_forward(&block, |old, new| commits.descends(old, new))
-            })
-        } else {
-            self.rule.check_command(&block)
-        };
-        verdict.map_err(|reason| anyhow::anyhow!("git push refused: {reason}"))?;
-        Ok(true)
+        check_push(&self.rule, &self.held, eof)
+    }
+
+    /// The whole-request check. A fast-forward proof inflates the pack, so it
+    /// runs off the async workers.
+    async fn check_whole(&mut self) -> anyhow::Result<()> {
+        if !self.rule.fast_forward_only {
+            self.scan(true)?;
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        let rule = self.rule.clone();
+        let (held, verdict) = tokio::task::spawn_blocking(move || {
+            let verdict = check_push(&rule, &held, true);
+            (held, verdict)
+        })
+        .await?;
+        self.held = held;
+        verdict.map(drop)
     }
 
     async fn release(&mut self) -> anyhow::Result<()> {
@@ -2497,7 +2520,7 @@ impl GitConnection for ScopedPush {
         // A read before any write is the ref advertisement; a read after
         // writes ends the request, so what is held must be whole by now.
         if !self.checked && !self.held.is_empty() {
-            self.scan(true)?;
+            self.check_whole().await?;
             self.release().await?;
         }
         self.inner.read().await
