@@ -1,10 +1,21 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT iteration, passed, criteria, grader_task, created_at\n        FROM task_grades\n        WHERE task_id = $1\n        ORDER BY iteration\n        ",
+  "query": "\n        SELECT task_id, iteration, passed, criteria, grader_task, created_at\n        FROM task_grades\n        WHERE task_id = ANY($1)\n        ORDER BY task_id, iteration\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task_grades",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
         "name": "iteration",
         "type_info": "Int4",
         "origin": {
@@ -15,7 +26,7 @@
         }
       },
       {
-        "ordinal": 1,
+        "ordinal": 2,
         "name": "passed",
         "type_info": "Bool",
         "origin": {
@@ -26,7 +37,7 @@
         }
       },
       {
-        "ordinal": 2,
+        "ordinal": 3,
         "name": "criteria",
         "type_info": "Jsonb",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "grader_task",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -61,7 +72,7 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "TextArray"
       ]
     },
     "nullable": [
@@ -69,8 +80,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "98228afbc124890072848cd8580a11e40916d6f64b0e365e8a6c96ce60eb58a8"
+  "hash": "41cb063f1ab02245f321d95a042f290b7632a2de3212e247a9a96bb5ecca4c94"
 }

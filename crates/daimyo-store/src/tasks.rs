@@ -4,6 +4,7 @@
 //! `UPDATE` that also appends the task event and the outbox row in the caller's
 //! transaction (§8.1).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -386,13 +387,14 @@ pub async fn list_children(
     .bind(filter.ids)
     .fetch_all(&mut *conn)
     .await?;
-    let mut rows = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(row) = get(&mut *conn, &parse_id("task", id)?).await? {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
+    list(
+        conn,
+        &TaskFilter {
+            ids: Some(&ids),
+            ..*filter
+        },
+    )
+    .await
 }
 
 /// Inserts a task row.
@@ -478,6 +480,54 @@ pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Op
     .fetch_optional(conn)
     .await?;
     row.map(|row| task_row!(row)).transpose()
+}
+
+/// Extra fields for the task API, outside the engine's normal working set.
+pub struct TaskDetails {
+    id: String,
+    /// Direct caller.
+    pub parent_task_id: Option<String>,
+    /// Digest of the effective grants.
+    pub effective_grant_digest: Option<String>,
+    /// Version of the effective grants.
+    pub grant_epoch: i64,
+    /// Budget charged by the task.
+    pub budget_id: Option<String>,
+    /// Label in that budget.
+    pub accounting_label: Option<String>,
+    /// Operation in that budget.
+    pub accounting_operation: Option<String>,
+    /// Bound assignment.
+    pub assignment_id: Option<String>,
+    /// Digest of the pinned inputs.
+    pub assignment_digest: Option<String>,
+    /// Execution mode.
+    pub task_mode: String,
+    /// Frozen command, if present.
+    pub command_spec: Option<sqlx::types::Json<daimyo_types::command_task::CommandTaskSpec>>,
+}
+
+/// Read just the visible page, without fetching grant bodies or pinned files.
+pub async fn details(
+    conn: &mut PgConnection,
+    ids: &[String],
+) -> Result<HashMap<String, TaskDetails>> {
+    let rows = sqlx::query_as!(
+        TaskDetails,
+        r#"
+        SELECT t.id AS "id!", t.parent_task_id, t.effective_grant_digest, t.grant_epoch AS "grant_epoch!",
+               t.budget_id, t.accounting_label, t.accounting_operation, t.assignment_id,
+               t.task_mode AS "task_mode!", t.command_spec AS "command_spec?: _",
+               p.assignment_digest AS "assignment_digest?"
+        FROM tasks t
+        LEFT JOIN task_pinned_inputs p ON p.org_id = t.org_id AND p.task_id = t.id
+        WHERE t.id = ANY($1)
+        "#,
+        ids,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.id.clone(), row)).collect())
 }
 
 /// Lists tasks newest first, filtered and paginated by keyset on the task id.

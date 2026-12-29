@@ -552,6 +552,43 @@ fn start(deps: Arc<EngineDeps>) -> (tokio::task::JoinHandle<()>, CancellationTok
     (handle, shutdown)
 }
 
+#[tokio::test]
+async fn task_pages_refill_past_hidden_sessions_and_keep_the_visible_cursor() {
+    use daimyo_engine::{Admission, ListTasks};
+
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let owner = h.principal();
+    let other = Principal::User {
+        org: h.org.clone(),
+        id: "other".to_owned(),
+        groups: Vec::new(),
+    };
+    let sessions = h.sessions();
+    let tasks = Admission::new(h.deps.clone());
+    let mut visible = Vec::new();
+    for user in [&owner, &owner, &other, &owner, &other] {
+        let turn = sessions
+            .bind(user, &SessionId::generate(), &h.create(Some(json!({}))))
+            .await
+            .unwrap();
+        if user == &owner {
+            visible.push(tasks.get(&owner, &turn.task.id).await.unwrap());
+        }
+    }
+    visible.sort_by(|a, b| b.id.as_str().cmp(a.id.as_str()));
+    let mut query = ListTasks {
+        limit: 2,
+        ..Default::default()
+    };
+    let first = tasks.list(&owner, &query).await.unwrap();
+    assert_eq!(first.items, visible[..2]);
+    assert_eq!(first.next_cursor.as_deref(), Some(visible[1].id.as_str()));
+    query.cursor = first.next_cursor;
+    let last = tasks.list(&owner, &query).await.unwrap();
+    assert_eq!(last.items, visible[2..]);
+    assert!(last.next_cursor.is_none());
+}
+
 /// A slow board sweep must not hold up a newly runnable session.
 #[tokio::test]
 async fn session_claim_runs_while_board_maintenance_is_blocked() {

@@ -1332,13 +1332,13 @@ impl Admission {
             .ids
             .as_ref()
             .map(|ids| ids.iter().map(|id| id.as_str().to_owned()).collect());
+        let authorizer = self.deps.authz.authorizer(principal.org()).await?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let limit = query.limit.max(1) as usize;
         let mut items = Vec::with_capacity(limit);
         let mut readable: HashMap<String, bool> = HashMap::new();
         let mut cursor = query.cursor.clone();
         let mut next_cursor = None;
-        let mut _withheld = 0;
         'pages: loop {
             let filter = tasks::TaskFilter {
                 org: Some(&org),
@@ -1354,53 +1354,46 @@ impl Admission {
                 None => tasks::list(&mut tx, &filter).await,
             }
             .map_err(unavailable)?;
-            for row in &rows {
-                if let Some(session) = &row.session_id {
-                    let allowed = match readable.get(session) {
-                        Some(allowed) => *allowed,
-                        None => {
-                            let id = stored::<daimyo_types::ids::SessionId>("session", session)?;
-                            let session_row = daimyo_store::sessions::get(&mut tx, &id)
-                                .await
-                                .map_err(unavailable)?
-                                .ok_or_else(|| {
-                                    Problem::new(ProblemKind::NotFound)
-                                        .with_detail(format!("session {id} not found"))
-                                })?;
-                            let session_id = stored("session", &session_row.id)?;
-                            let session_org = stored("org", &session_row.org_id)?;
-                            let project = stored("project", &session_row.project)?;
-                            let agent = stored::<AgentName>("agent", &session_row.agent)?;
-                            let operation =
-                                stored::<OperationName>("operation", &session_row.turn_operation)?;
-                            let _: RevisionId = stored("revision", &session_row.revision)?;
-                            let authorizer = self.deps.authz.authorizer(principal.org()).await?;
-                            let allowed = authorizer
-                                .evaluate(&AuthzRequest {
-                                    principal: principal.clone(),
-                                    action: Action::SessionRead,
-                                    resource: Resource::Session {
-                                        org: session_org,
-                                        project,
-                                        agent: agent.clone(),
-                                        session: session_id,
-                                        owner: session_row.owner,
-                                        call: format!("{agent}.{operation}"),
-                                    },
-                                    context: caller.clone(),
-                                })
-                                .allowed;
-                            readable.insert(session.clone(), allowed);
-                            allowed
-                        }
-                    };
+            let session_ids: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row.session_id.as_ref())
+                .filter(|id| !readable.contains_key(*id))
+                .cloned()
+                .collect();
+            let sessions = daimyo_store::sessions::list(
+                &mut tx,
+                &daimyo_store::sessions::SessionFilter {
+                    ids: Some(&session_ids),
+                    limit: session_ids.len() as i64,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(unavailable)?;
+            for row in sessions {
+                let session = crate::session::SessionView::from_row(&row)?;
+                let decision = authorizer.evaluate(&AuthzRequest {
+                    principal: principal.clone(),
+                    action: Action::SessionRead,
+                    resource: session.resource(),
+                    context: caller.clone(),
+                });
+                readable.insert(row.id, decision.allowed);
+            }
+
+            let more = rows.len() == limit;
+            cursor = rows.last().map(|row| row.id.clone());
+            for row in rows {
+                if let Some(id) = &row.session_id {
+                    let allowed = readable.get(id).ok_or_else(|| {
+                        Problem::new(ProblemKind::NotFound)
+                            .with_detail(format!("session {id} not found"))
+                    })?;
                     if !allowed {
-                        _withheld += 1;
                         continue;
                     }
                 }
                 if daimyo_config::is_memory_agent(&row.agent) {
-                    let authorizer = self.deps.authz.authorizer(principal.org()).await?;
                     let allowed = authorizer
                         .evaluate(&AuthzRequest {
                             principal: principal.clone(),
@@ -1416,33 +1409,20 @@ impl Admission {
                         })
                         .allowed;
                     if !allowed {
-                        _withheld += 1;
                         continue;
                     }
                 }
-                items.push(view_of_without_cost(row, &mut tx).await?);
+                items.push(row);
                 if items.len() == limit {
-                    next_cursor = Some(row.id.clone());
+                    next_cursor = items.last().map(|row| row.id.clone());
                     break 'pages;
                 }
             }
-            if rows.len() < limit {
+            if !more {
                 break;
             }
-            cursor = rows.last().map(|row| row.id.clone());
         }
-        if !items.is_empty() {
-            let task_ids: Vec<String> = items
-                .iter()
-                .map(|item| item.id.as_str().to_owned())
-                .collect();
-            let costs = daimyo_store::ledger::costs_usd(&mut tx, &task_ids)
-                .await
-                .map_err(unavailable)?;
-            for item in &mut items {
-                item.cost_usd = costs.get(item.id.as_str()).copied();
-            }
-        }
+        let items = views_of(&items, &mut tx).await?;
         Ok(Page { items, next_cursor })
     }
 }
@@ -2648,76 +2628,74 @@ fn task_grant_state_view(
     }
 }
 
-/// The task view with its grades once ended (§6.4), without querying the ledger.
-///
-/// [`Admission::list`] uses this and then populates `cost_usd` in one batched
-/// [`daimyo_store::ledger::costs_usd`] query for the whole page.
-async fn view_of_without_cost(
-    row: &tasks::TaskRow,
+/// Both GET and list read the same fields, once per visible page. Only
+/// completed tasks with an outcome expose grades (§6.4).
+async fn views_of(
+    rows: &[tasks::TaskRow],
     conn: &mut PgConnection,
-) -> Result<TaskView, Problem> {
-    let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
-    view.parent_task_id = tasks::parent(conn, &view.id).await.map_err(unavailable)?;
-    if let Some(grant_state) = daimyo_store::grant_state::get_task(conn, &view.id)
-        .await
-        .map_err(unavailable)?
-    {
-        view.effective_grant_digest = grant_state.effective_grant_digest;
-        view.grant_epoch = Some(grant_state.grant_epoch);
+) -> Result<Vec<TaskView>, Problem> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
-    if let Some(acct) = daimyo_store::budgets::get_task_accounting(conn, &view.id)
-        .await
-        .map_err(unavailable)?
-    {
-        view.assignment = acct.assignment_id;
-        if let Some(budget_id) = acct.budget_id {
-            view.accounting = Some(daimyo_types::budget::AccountingBinding {
-                budget_id,
-                budget_org: None,
-                label: acct.label,
-                operation: acct.operation,
-            });
-        }
-    }
-    if let Some((mode, spec)) = daimyo_store::command_tasks::get_command_spec(conn, &view.id)
-        .await
-        .map_err(unavailable)?
-        && mode == "command"
-    {
-        view.mode = Some(mode);
-        if let Some(spec) = spec {
-            view.command_class = Some(spec.class);
-            view.command_image = Some(spec.image);
-        }
-    }
-    if let Some(pinned) =
-        daimyo_store::file_sets::get_task_pinned_inputs(conn, &row.org_id, &row.id)
-            .await
-            .map_err(unavailable)?
-    {
-        view.assignment_digest = Some(pinned.assignment_digest);
-    }
-    if row.state.is_terminal()
-        && row.outcome.is_some()
-        && let Ok(task) = row.task_id()
-    {
-        view.grades = daimyo_store::grades::list(conn, &task)
-            .await
-            .map_err(unavailable)?
-            .into_iter()
-            .map(|grade| grade.grade())
-            .collect();
-    }
-    Ok(view)
-}
-
-/// The task view, with its grades once ended (§6.4) and recorded ledger spend.
-async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskView, Problem> {
-    let mut view = view_of_without_cost(row, conn).await?;
-    view.cost_usd = daimyo_store::ledger::cost_usd(conn, &row.id)
+    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+    let graded: Vec<_> = rows
+        .iter()
+        .filter(|row| row.state.is_terminal() && row.outcome.is_some())
+        .map(|row| row.id.clone())
+        .collect();
+    let mut details = tasks::details(conn, &ids).await.map_err(unavailable)?;
+    let costs = daimyo_store::ledger::costs_usd(conn, &ids)
         .await
         .map_err(unavailable)?;
-    Ok(view)
+    let grades = daimyo_store::grades::by_task(conn, &graded)
+        .await
+        .map_err(unavailable)?;
+
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
+        let detail = details.remove(&row.id).ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!("task {} not found", row.id))
+        })?;
+        view.parent_task_id = detail
+            .parent_task_id
+            .as_deref()
+            .map(parse_task_id)
+            .transpose()?;
+        view.effective_grant_digest = detail.effective_grant_digest;
+        view.grant_epoch = Some(detail.grant_epoch);
+        view.assignment = detail.assignment_id;
+        view.accounting =
+            detail
+                .budget_id
+                .map(|budget_id| daimyo_types::budget::AccountingBinding {
+                    budget_id,
+                    budget_org: None,
+                    label: detail.accounting_label,
+                    operation: detail.accounting_operation,
+                });
+        if detail.task_mode == "command" {
+            view.mode = Some(detail.task_mode);
+            if let Some(sqlx::types::Json(spec)) = detail.command_spec {
+                view.command_class = Some(spec.class);
+                view.command_image = Some(spec.image);
+            }
+        }
+        view.assignment_digest = detail.assignment_digest;
+        view.cost_usd = costs.get(&row.id).copied();
+        if let Some(grades) = grades.get(&row.id) {
+            view.grades = grades.iter().map(|grade| grade.grade()).collect();
+        }
+        items.push(view);
+    }
+    Ok(items)
+}
+
+async fn view_of(row: &tasks::TaskRow, conn: &mut PgConnection) -> Result<TaskView, Problem> {
+    views_of(std::slice::from_ref(row), conn)
+        .await?
+        .pop()
+        .ok_or_else(|| Problem::new(ProblemKind::NotFound))
 }
 
 fn parse_task_id(value: &str) -> Result<TaskId, Problem> {
