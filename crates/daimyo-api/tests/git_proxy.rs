@@ -1516,8 +1516,8 @@ async fn direct_origin_urls_route_through_the_proxy_and_keep_denials_intact() {
     // Ungranted repos (sibling repo, sibling namespace, suffix collision) are
     // not rewritten, never receive the proxy bearer token, and fail without
     // prompting because GIT_TERMINAL_PROMPT=0 is set.
-    let before_seen = h.backend.seen.lock().unwrap().len();
     for ungranted in ["other/app", "group2/app", "so/app-other"] {
+        let before = h.backend.seen.lock().unwrap().len();
         let out = git_in_raw_env(
             &work,
             &fresh_env,
@@ -1530,14 +1530,16 @@ async fn direct_origin_urls_route_through_the_proxy_and_keep_denials_intact() {
             stderr.contains("terminal prompts disabled"),
             "{ungranted}: {stderr}"
         );
-        assert!(!stderr.contains("403"), "{ungranted} hit proxy: {stderr}");
-    }
-    let seen_after = h.backend.seen.lock().unwrap()[before_seen..].to_vec();
-    for headers in &seen_after {
-        assert!(
-            headers.get(axum::http::header::AUTHORIZATION).is_none(),
-            "proxy bearer leaked to ungranted direct upstream request"
-        );
+        // Git prints the random port in its error, which can contain "403".
+        // Prove each request reached the origin without any credentials.
+        let seen = h.backend.seen.lock().unwrap();
+        assert!(seen.len() > before, "{ungranted} did not reach the origin");
+        for headers in &seen[before..] {
+            assert!(
+                !headers.contains_key(axum::http::header::AUTHORIZATION),
+                "authorization leaked to ungranted upstream {ungranted}"
+            );
+        }
     }
 
     // Revoked grants omit rewrites and fail immediately without prompting.
