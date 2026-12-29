@@ -127,19 +127,29 @@ pub fn push_tail_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, dropped: &m
 /// Bytes as standard base64 in JSON.
 pub mod b64 {
     use base64::Engine as _;
+    use base64::display::Base64Display;
+    use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    /// Serializes bytes as base64.
+    /// Serializes bytes as base64, straight into the output: a body may be
+    /// hundreds of megabytes.
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
+        s.collect_str(&Base64Display::new(bytes, &STANDARD))
     }
 
-    /// Deserializes base64 into bytes.
+    /// Deserializes base64 into bytes, straight from the input.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(d)?;
-        base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .map_err(serde::de::Error::custom)
+        struct Decode;
+        impl serde::de::Visitor<'_> for Decode {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("base64")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+                STANDARD.decode(text).map_err(E::custom)
+            }
+        }
+        d.deserialize_str(Decode)
     }
 
     /// The same for an optional value.
