@@ -77,6 +77,9 @@ pub(crate) struct FakeRunner {
     boot_id: String,
     /// Capabilities advertised in `RunInfo` (empty simulates a legacy runner).
     capabilities: Vec<String>,
+    /// What `/healthz` reports as `gitRestrictions`; `None` is a runner
+    /// that predates the report.
+    git_restrictions: Arc<Mutex<Option<Vec<&'static str>>>>,
     /// When true, `POST /v1/runs` answers 503.
     full: bool,
     /// When set, `POST /v1/runs` answers 422 with this restore container.
@@ -114,6 +117,7 @@ impl Default for FakeRunner {
         Self {
             boot_id: BOOT.to_owned(),
             capabilities: Vec::new(),
+            git_restrictions: Arc::default(),
             full: false,
             missing: false,
             restore: None,
@@ -164,9 +168,25 @@ impl FakeRunner {
     async fn spawn_with(configure: impl FnOnce(&mut Self)) -> (Self, SocketAddr) {
         let mut fake = Self::default();
         configure(&mut fake);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fake.serve("127.0.0.1:0".parse().unwrap()).await
+    }
+
+    /// Makes the runner report every Git write restriction and advertise the
+    /// `scoped-git-writes` capability, as a current runner does.
+    pub(crate) fn modern(&mut self) {
+        self.capabilities = vec![SCOPED_GIT_WRITES_CAPABILITY.to_owned()];
+        *self.git_restrictions.lock().unwrap() = Some(
+            daimyo_types::git_route::GitRestriction::ALL
+                .map(daimyo_types::git_route::GitRestriction::as_str)
+                .to_vec(),
+        );
+    }
+
+    async fn serve(self, bind: SocketAddr) -> (Self, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = axum::Router::new()
+            .route("/healthz", get(healthz))
             .route("/v1/runs", post(start_run))
             .route("/v1/runs/{workload}", get(get_run).delete(delete_run))
             .route(
@@ -175,11 +195,11 @@ impl FakeRunner {
             )
             .route("/v1/runs/{workload}/exec", post(exec))
             .route("/v1/runs/{workload}/inputs", post(inputs))
-            .with_state(fake.clone());
+            .with_state(self.clone());
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        (fake, addr)
+        (self, addr)
     }
 
     /// A backend over a pool resolving only to this fake.
@@ -232,6 +252,14 @@ impl FakeRunner {
         self.auth.lock().unwrap().push(value.clone());
         value == format!("Bearer {TOKEN}")
     }
+}
+
+async fn healthz(State(fake): State<FakeRunner>) -> axum::Json<Value> {
+    let mut health = json!({"bootId": fake.boot_id, "agents": []});
+    if let Some(reported) = fake.git_restrictions.lock().unwrap().as_ref() {
+        health["gitRestrictions"] = json!(reported);
+    }
+    axum::Json(health)
 }
 
 async fn start_run(
@@ -1199,10 +1227,7 @@ async fn scoped_git_capability_is_probed_fail_closed_and_gates_replace_grants() 
     assert!(other.grants_puts().is_empty());
 
     // 3. Capable runner advertises scoped-git-writes: probe returns true and replace_grants succeeds.
-    let (capable, capable_addr) = FakeRunner::spawn_with(|fake| {
-        fake.capabilities = vec![SCOPED_GIT_WRITES_CAPABILITY.to_owned()]
-    })
-    .await;
+    let (capable, capable_addr) = FakeRunner::spawn_with(FakeRunner::modern).await;
     let capable_backend = FakeRunner::backend(capable_addr);
     let (capable_handle, _) = capable_backend
         .start(&spec(Runtime::Molecule))
@@ -1257,4 +1282,93 @@ async fn scoped_git_capability_is_probed_fail_closed_and_gates_replace_grants() 
         .expect_err("missing run must refuse scoped git write grant");
     assert!(err.to_string().contains("is gone from its runner"), "{err}");
     assert_eq!(capable.grants_puts().len(), 1);
+}
+
+/// The launch grants of the deployed shape: write access without push
+/// options.
+fn restricted_spec(task: &str) -> LaunchSpec {
+    let mut spec = spec(Runtime::Molecule);
+    let task = TaskId::new(task).unwrap();
+    spec.target.workload = Workload::Task(task.clone());
+    spec.grants = GrantsFile::new(
+        Workload::Task(task),
+        vec![daimyo_types::grants::IssuedGrant::Git {
+            name: "repo".to_owned(),
+            upstream: Url::parse("http://forge.example/").unwrap(),
+            repo: "so/daimyo".to_owned(),
+            access: daimyo_types::crd::GitAccess::Write,
+            token: daimyo_types::grants::SecretString::new("bot-token"),
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+            allow_push_options: Some(false),
+        }],
+    );
+    spec
+}
+
+#[tokio::test]
+async fn restricted_grants_are_never_sent_to_a_runner_without_the_report() {
+    let (fake, addr) = FakeRunner::spawn_with(|fake| {
+        fake.capabilities = vec![SCOPED_GIT_WRITES_CAPABILITY.to_owned()];
+    })
+    .await;
+    let backend = FakeRunner::backend(addr);
+    // A runner from before the report, then one that enforces only refs.
+    for reported in [None, Some(vec!["refs"])] {
+        *fake.git_restrictions.lock().unwrap() = reported;
+        let error = backend.start(&restricted_spec(TASK)).await.unwrap_err();
+        assert!(
+            matches!(&error, LaunchError::GitRestrictionsUnsupported(detail)
+                if detail.ends_with("allowPushOptions")),
+            "{error}"
+        );
+        assert!(fake.starts().is_empty());
+    }
+
+    *fake.git_restrictions.lock().unwrap() = Some(vec!["allowPushOptions", "somethingNew"]);
+    let (handle, _) = backend.start(&restricted_spec(TASK)).await.unwrap();
+    assert_eq!(fake.starts().len(), 1);
+    backend
+        .replace_grants(&handle, &restricted_spec(TASK).grants)
+        .await
+        .unwrap();
+    assert_eq!(fake.grants_puts().len(), 1);
+
+    *fake.git_restrictions.lock().unwrap() = None;
+    let error = backend
+        .replace_grants(&handle, &restricted_spec(TASK).grants)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, LaunchError::GitRestrictionsUnsupported(_)),
+        "{error}"
+    );
+    assert_eq!(fake.grants_puts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_mixed_pool_launches_restricted_grants_only_on_the_reporting_runner() {
+    let (old, v4) = FakeRunner::spawn().await;
+    let mut new = FakeRunner::default();
+    new.modern();
+    *new.git_restrictions.lock().unwrap() = Some(vec!["allowPushOptions"]);
+    let (new, _) = new
+        .serve(SocketAddr::new(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            v4.port(),
+        ))
+        .await;
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1,::1".to_owned(),
+        v4.port(),
+        TOKEN.to_owned(),
+    ));
+    // Several workloads, so rendezvous order puts each runner first.
+    for n in 0..8 {
+        let task = format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{n}");
+        backend.start(&restricted_spec(&task)).await.unwrap();
+    }
+    assert!(old.starts().is_empty());
+    assert_eq!(new.starts().len(), 8);
 }
