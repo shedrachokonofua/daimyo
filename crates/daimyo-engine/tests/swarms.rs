@@ -10391,6 +10391,58 @@ async fn removed_workflow_member_is_skipped_unless_named_on_upgrade() {
 }
 
 #[tokio::test]
+async fn one_pump_consumes_its_wake_but_keeps_a_delivery_from_an_earlier_decision() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec = serde_json::from_value(json!({"machine":{"initial":"ready","states":{
+        "ready":{"on":[{"event":{"kind":"signal","name":"go"},"to":"next",
+            "actions":[{"acquireLease":{"name":"deploy","resource":"env/staging","scope":"swarm","releaseOn":"run"}}]}]},
+        "next":{"on":[{"event":{"kind":"signal","name":"again"},"to":"waiting"}]},
+        "waiting":{"on":[{"event":{"kind":"lease","name":"granted"},"to":"ready"}]}
+    }}})).unwrap();
+    let id = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap()
+        .instance_id;
+    // Settle both signals in one pump. The grant is delivered by applying
+    // the first decision, after the pump has read its inbox.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    for name in ["go", "again"] {
+        daimyo_store::machines::deliver(
+            &mut tx,
+            &id,
+            ORG,
+            &daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: "signal".into(),
+                name: Some(name.into()),
+                payload: json!({}),
+                author_kind: "engine".into(),
+                trust: "private".into(),
+                sender: None,
+                hop: 0,
+                dedupe_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    for (state, awake) in [("waiting", true), ("ready", false)] {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        let machine = daimyo_store::machines::get(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state, state);
+        assert_eq!(machine.needs_pump, awake, "{state}");
+    }
+}
+
+#[tokio::test]
 async fn parked_events_past_pending_limit_never_starve_or_livelock() {
     let h = SwarmHarness::new().await;
     let swarm = board_swarm(&h, false).await;

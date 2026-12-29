@@ -569,8 +569,8 @@ pub struct Commit {
     pub trace_dropped: i32,
     /// Whether work remains (more pending items, or a further step). A
     /// commit only raises the flag: an item an earlier decision of the same
-    /// pump delivered must not be stranded by a later commit. A pump that
-    /// finds nothing to do clears it.
+    /// pump delivered must not be stranded by a later commit. The pump
+    /// consumes its original wake before applying the decisions.
     pub needs_pump: bool,
 }
 
@@ -703,7 +703,7 @@ pub async fn pin_call_fence(
     Ok(())
 }
 
-/// Marks an instance's pending flag without a decision (nothing to do).
+/// Consumes the current wake under the instance lock.
 pub async fn clear_pump(conn: &mut PgConnection, id: &str) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET needs_pump = false WHERE id = $1")
         .bind(id)

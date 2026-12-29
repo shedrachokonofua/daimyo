@@ -166,7 +166,18 @@ pub(super) async fn pump_locked(
         skipped_prefix = true;
         after_seq = next;
     };
-    let saturated = decisions.len() >= MAX_STEPS;
+    // Consume this wake under the instance lock, before applying any decisions.
+    // A grant or other delivery during apply sets a fresh wake. No later
+    // decision may erase it. Only a bounded pass needs a follow-up on its own.
+    if !decisions.is_empty() && (skipped_prefix || full || decisions.len() >= MAX_STEPS) {
+        machines::flag(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+    } else {
+        machines::clear_pump(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+    }
     for decision in &decisions {
         if def.supervised() {
             // A local refusal must not leave a half-applied journal, a turn
@@ -220,15 +231,6 @@ pub(super) async fn pump_locked(
             &mut out,
         )
         .await?;
-    }
-    if decisions.is_empty() {
-        machines::clear_pump(conn, &instance.id)
-            .await
-            .map_err(unavailable)?;
-    } else if skipped_prefix || full || saturated {
-        machines::flag(conn, &instance.id)
-            .await
-            .map_err(unavailable)?;
     }
     Ok(out)
 }
