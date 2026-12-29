@@ -27,6 +27,9 @@ use crate::harness::{self, HarnessImages};
 pub mod reason {
     /// The image reference is not pinned to a digest.
     pub const IMAGE_NOT_DIGEST: &str = "ImageNotDigest";
+    /// No molecule runner enforces a restriction the agent's Git write
+    /// grants set.
+    pub const GIT_RESTRICTION_UNSUPPORTED: &str = "GitRestrictionUnsupported";
     /// A JSON Schema does not compile.
     pub const SCHEMA_INVALID: &str = "SchemaInvalid";
     /// The pinned config bundle version does not exist.

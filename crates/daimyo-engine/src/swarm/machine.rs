@@ -40,6 +40,7 @@ use super::{
 };
 use crate::EngineDeps;
 use crate::machine_host::{self, MachineView};
+use crate::swarm::{BoardRefusal, refuse_item};
 
 /// `host_kind` of a swarm machine.
 pub const HOST: &str = "swarm";
@@ -725,6 +726,27 @@ fn text(value: &Value) -> String {
         .map_or_else(|| value.to_string(), str::to_owned)
 }
 
+/// Why an outboxed effect did not apply.
+#[derive(Debug)]
+pub(crate) enum EffectError {
+    /// Retried up to the attempt cap.
+    Failed(String),
+    /// The request itself is invalid: no retry can apply it.
+    Refused(BoardRefusal),
+}
+
+impl From<String> for EffectError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for EffectError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.to_owned())
+    }
+}
+
 /// Applies one outboxed swarm effect, as the principal that attached the
 /// machine. Idempotent under retry: every effect carries a key derived
 /// from its journal position.
@@ -733,7 +755,7 @@ pub(crate) async fn apply_effect(
     conn: &mut PgConnection,
     instance: &InstanceRow,
     effect: &machines::EffectRow,
-) -> Result<Value, String> {
+) -> Result<Value, EffectError> {
     let body = &effect.effect;
     let kind = body.get("effect").and_then(Value::as_str).unwrap_or("?");
     let key = effect.effect_key();
@@ -816,26 +838,22 @@ pub(crate) async fn apply_effect(
                         })
                         .collect::<Result<Vec<_>, String>>()?;
                     let role = assignee.and_then(|a| a.strip_prefix("role:"));
+                    let request = CreateSwarmItem {
+                        title: text(&body["title"]),
+                        description: text(&body["input"]),
+                        assignee: assignee.filter(|_| role.is_none()).map(str::to_owned),
+                        blocked_by,
+                        wake_on_unblock: None,
+                        metadata: Some(json!({"machineEffect": key, "role": role})),
+                        input: Some(body["input"].clone()),
+                        result_schema: body.get("resultSchema").filter(|s| !s.is_null()).cloned(),
+                        ..Default::default()
+                    };
+                    if let Some(refusal) = refuse_item(&request, body["key"].as_str()) {
+                        return Err(EffectError::Refused(refusal));
+                    }
                     let item = swarms_api
-                        .create_item_in(
-                            conn,
-                            &principal,
-                            &swarm,
-                            &CreateSwarmItem {
-                                title: text(&body["title"]),
-                                description: text(&body["input"]),
-                                assignee: assignee.filter(|_| role.is_none()).map(str::to_owned),
-                                blocked_by,
-                                wake_on_unblock: None,
-                                metadata: Some(json!({"machineEffect": key, "role": role})),
-                                input: Some(body["input"].clone()),
-                                result_schema: body
-                                    .get("resultSchema")
-                                    .filter(|s| !s.is_null())
-                                    .cloned(),
-                                ..Default::default()
-                            },
-                        )
+                        .create_item_in(conn, &principal, &swarm, &request)
                         .await
                         .map_err(problem)?;
                     item.id.to_string()
@@ -875,6 +893,12 @@ pub(crate) async fn apply_effect(
                     (item, i.blocked_by)
                 })
                 .collect();
+            if let Some(refusal) = items
+                .iter()
+                .find_map(|(item, _)| refuse_item(item, item.key.as_deref()))
+            {
+                return Err(EffectError::Refused(refusal));
+            }
             // One transaction (a savepoint of the effect's): all or none;
             // keys the swarm already holds are skipped, so a retry or a
             // repeated fan-out creates nothing twice (INV-BOARD-10).
@@ -949,7 +973,7 @@ pub(crate) async fn apply_effect(
                 // Only the swarm's own machine rules on members' work; a
                 // member's machine accepting would be self-acceptance.
                 if instance.host_kind != HOST {
-                    return Err("only the swarm's machine accepts board items".to_owned());
+                    return Err("only the swarm's machine accepts board items".into());
                 }
                 let acceptor = format!("machine:{}", instance.id);
                 let view = swarms_api
@@ -1041,6 +1065,7 @@ pub(crate) async fn apply_effect(
             )
             .await
             .map_err(problem)
+            .map_err(EffectError::from)
         }
         "retire" => {
             let swarm = host_swarm(conn, instance).await?;
@@ -1048,10 +1073,10 @@ pub(crate) async fn apply_effect(
             match swarms_api.remove_member(&principal, &swarm, alias).await {
                 Ok(_) => Ok(json!({"retired": alias})),
                 Err(p) if p.kind == ProblemKind::NotFound => Ok(json!({"already": alias})),
-                Err(p) => Err(problem(p)),
+                Err(p) => Err(problem(p).into()),
             }
         }
-        other => Err(format!("{other} is not a swarm effect")),
+        other => Err(format!("{other} is not a swarm effect").into()),
     }
 }
 

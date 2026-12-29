@@ -17,6 +17,8 @@ use daimyo_types::git_receive::{
     CommandBlock, MAX_GIT_COMMAND_BLOCK_BYTES, ScanOutcome, scan_command_block,
 };
 use daimyo_types::git_route::{GitEndpoint, GitGrantRule, GitRequest};
+
+use crate::ancestry::PushedCommits;
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::tool_files::{FILE_KEY, McpFileRule, OUT_KEY};
 use daimyo_types::tool_policy::ToolDecision;
@@ -2410,12 +2412,17 @@ impl GitRemote for GrantGit {
     }
 }
 
+/// The most a `fastForwardOnly` push may send: its proof needs the whole
+/// request before the first byte leaves.
+const MAX_FAST_FORWARD_PUSH_BYTES: usize = 128 * 1024 * 1024;
+
 /// A `git-receive-pack` connection under a scoped write grant: the command
 /// block (the pkt-lines up to the first flush) is held back until it has
 /// been parsed and checked against the grant's refs and `expectedOldSha`,
 /// exactly as the sidecar and the server git route check it, then passed on
-/// with the pack that follows. Any disallowed, malformed or truncated block
-/// fails the push before a byte reaches the forge.
+/// with the pack that follows. A `fastForwardOnly` grant holds the whole
+/// request until the pushed commits prove ancestry. Any disallowed, malformed
+/// or truncated push fails before a byte reaches the forge.
 pub struct ScopedPush {
     inner: Box<dyn GitConnection>,
     rule: GitGrantRule,
@@ -2449,9 +2456,15 @@ impl ScopedPush {
             ScanOutcome::Complete(block) => block,
             ScanOutcome::Invalid(reason) => anyhow::bail!("git push refused: {reason}"),
         };
-        self.rule
-            .check_command(&block)
-            .map_err(|reason| anyhow::anyhow!("git push refused: {reason}"))?;
+        let verdict = if self.rule.fast_forward_only {
+            PushedCommits::from_request(&self.held, block.push_options).and_then(|commits| {
+                self.rule
+                    .check_fast_forward(&block, |old, new| commits.descends(old, new))
+            })
+        } else {
+            self.rule.check_command(&block)
+        };
+        verdict.map_err(|reason| anyhow::anyhow!("git push refused: {reason}"))?;
         Ok(true)
     }
 
@@ -2469,7 +2482,12 @@ impl GitConnection for ScopedPush {
             return self.inner.write(data).await;
         }
         self.held.extend_from_slice(&data);
-        if self.scan(false)? {
+        if self.rule.fast_forward_only {
+            anyhow::ensure!(
+                self.held.len() <= MAX_FAST_FORWARD_PUSH_BYTES,
+                "git push refused: push exceeds the fast-forward check limit"
+            );
+        } else if self.scan(false)? {
             self.release().await?;
         }
         Ok(())

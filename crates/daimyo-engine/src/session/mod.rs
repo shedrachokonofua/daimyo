@@ -600,6 +600,8 @@ impl Sessions {
                 )));
             }
         }
+        // Read before the transaction: no database lock is held across it.
+        let runner_git_support = self.deps.backend.molecule_git_support().await;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
         let sub = principal.sub();
@@ -763,6 +765,14 @@ impl Sessions {
             }
             None => None,
         };
+        if runtime_class(&compiled) == "molecule" {
+            crate::admission::refuse_unsupported_git(
+                &runner_git_support,
+                narrowed_grants
+                    .as_deref()
+                    .unwrap_or(compiled.grants.as_slice()),
+            )?;
+        }
         if runtime_class(&compiled) == "molecule" && req.files.iter().any(|f| f.file_set.is_some())
         {
             return Err(Problem::new(ProblemKind::PolicyDenied)

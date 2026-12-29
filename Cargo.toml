@@ -201,6 +201,8 @@ prometheus = "0.14.0"
 thiserror = "2.0.21"
 anyhow = "1.0.104"
 bytes = "1.12.1"
+sha1 = "0.11.0"
+flate2 = "1.1"
 sha2 = "0.11.0"
 # Directory-relative file operations for the sidecar's tool files (§9.6):
 # a path is opened component by component without following symlinks.

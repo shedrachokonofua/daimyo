@@ -727,6 +727,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     instance: config.controller.instance.clone(),
                     object_stores: Some(Arc::new(daimyo_archive::ObjectStores::new(&storage))),
                     org_cleanup: Some(Arc::new(SearchOrgCleanup(deps.search.clone()))),
+                    molecule_git: match &molecule {
+                        Some(runners) => Arc::new(MoleculePoolSupport(runners.clone())),
+                        None => Arc::new(daimyo_config::NoMoleculeRunners),
+                    },
                     ..daimyo_config::ControllerConfig::default()
                 };
                 spawn_supervised(
@@ -921,6 +925,17 @@ async fn signer(
 /// describes; `None` when the section is absent (SPEC-0003 §13). The token
 /// file is read here, at startup, so a missing or empty one fails the boot
 /// with a usage error.
+/// The controller's view of the molecule pool's support report.
+#[derive(Debug)]
+struct MoleculePoolSupport(MoleculeRunners);
+
+#[async_trait::async_trait]
+impl daimyo_config::MoleculeGitSupport for MoleculePoolSupport {
+    async fn git_support(&self) -> daimyo_types::git_route::RunnerGitSupport {
+        self.0.git_support().await
+    }
+}
+
 fn molecule_runners(config: &Config) -> Result<Option<MoleculeRunners>, Error> {
     config
         .molecule

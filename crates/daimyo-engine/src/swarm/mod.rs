@@ -2163,6 +2163,51 @@ impl Swarms {
     }
 }
 
+/// Why the board refuses an item whatever its state. Carries sizes and the
+/// item's key only: never its content or an error message.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BoardRefusal {
+    pub category: BoardRefusalCategory,
+    pub item_key: Option<String>,
+    pub actual_bytes: Option<usize>,
+    pub limit_bytes: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BoardRefusalCategory {
+    ItemTooLarge,
+    InvalidItem,
+}
+
+impl BoardRefusalCategory {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ItemTooLarge => "item_too_large",
+            Self::InvalidItem => "invalid_item",
+        }
+    }
+}
+
+/// Runs a new item's request-only checks and names what they refuse.
+pub(crate) fn refuse_item(req: &CreateSwarmItem, key: Option<&str>) -> Option<BoardRefusal> {
+    let too_large = req.description.len() > MAX_ITEM_DESC_BYTES;
+    if !too_large && validate_item_request(req).is_ok() {
+        return None;
+    }
+    Some(BoardRefusal {
+        category: if too_large {
+            BoardRefusalCategory::ItemTooLarge
+        } else {
+            BoardRefusalCategory::InvalidItem
+        },
+        item_key: key.map(str::to_owned),
+        actual_bytes: too_large.then_some(req.description.len()),
+        limit_bytes: too_large.then_some(MAX_ITEM_DESC_BYTES),
+    })
+}
+
 /// The request-only checks of a new item.
 fn validate_item_request(req: &CreateSwarmItem) -> Result<(), Problem> {
     validate_item_text(&req.title, &req.description)?;

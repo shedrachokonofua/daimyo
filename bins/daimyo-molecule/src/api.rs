@@ -2,6 +2,7 @@
 //! `/v1`, bearer-authenticated, and each run's A2A agent under
 //! `/a2a/{workload}/{secret}`, where the secret is the capability.
 
+use daimyo_types::git_route::GitRestriction;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -97,8 +98,15 @@ fn problem(status: StatusCode, error: impl std::fmt::Display) -> Response {
     (status, Json(json!({ "error": error.to_string() }))).into_response()
 }
 
+/// Also this runner's support report: the Git write restrictions its
+/// `GrantGit` enforces. The server sends a restricted grant only to a runner
+/// that names every restriction the grant sets.
 async fn healthz(State(app): State<App>) -> Json<Value> {
-    Json(json!({ "bootId": app.pool.boot_id, "agents": app.pool.agent_digests() }))
+    Json(json!({
+        "bootId": app.pool.boot_id,
+        "agents": app.pool.agent_digests(),
+        "gitRestrictions": GitRestriction::ALL.map(GitRestriction::as_str),
+    }))
 }
 
 /// Readiness probe: `200 OK` while accepting new runs, `503 Service Unavailable`

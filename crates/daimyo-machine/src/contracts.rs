@@ -64,7 +64,7 @@ pub fn envelope(kind: &str, name: Option<&str>) -> Option<Value> {
         "lease" => object("name resource token:integer reason mode error status"),
         "store" => object("store collection id error version:integer key record:any"),
         "board" if name == Some("effectFailed") => object(
-            "effectId:integer effectKey effect itemId item attempts:integer reason sourceVisit:integer",
+            "effectId:integer effectKey effect itemId item attempts:integer reason refusal sourceVisit:integer",
         ),
         "board" if name == Some("group_settled") => {
             let mut group = object(

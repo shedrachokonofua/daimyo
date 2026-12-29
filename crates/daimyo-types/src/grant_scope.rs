@@ -16,19 +16,39 @@ use crate::crd::{
     S3Grant, TunnelGrant,
 };
 use crate::git_pattern::RefPattern;
+use crate::git_route::GitRestriction;
 
-/// Whether any grant in `grants` is a ref-scoped Git write grant that requires
-/// a sidecar advertising `scoped-git-writes` enforcement (§8.6, 1.5).
+/// The restrictions the write grants in `grants` set: what a runtime must
+/// enforce before it may hold them.
+pub fn git_restrictions_spec(grants: &[GrantSpec]) -> BTreeSet<GitRestriction> {
+    let mut found = BTreeSet::new();
+    for git in grants.iter().filter_map(|grant| grant.git.as_ref()) {
+        if git.access != GitAccess::Write {
+            continue;
+        }
+        found.extend(
+            [
+                (git.refs.is_some(), GitRestriction::Refs),
+                (
+                    git.expected_old_sha.is_some(),
+                    GitRestriction::ExpectedOldSha,
+                ),
+                (git.fast_forward_only, GitRestriction::FastForwardOnly),
+                (
+                    git.allow_push_options == Some(false),
+                    GitRestriction::PushOptions,
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(set, restriction)| set.then_some(restriction)),
+        );
+    }
+    found
+}
+
+/// Whether any write grant in `grants` is restricted.
 pub fn has_scoped_git_write_spec(grants: &[GrantSpec]) -> bool {
-    grants.iter().any(|grant| {
-        grant.git.as_ref().is_some_and(|git| {
-            git.access == GitAccess::Write
-                && (git.refs.is_some()
-                    || git.expected_old_sha.is_some()
-                    || git.fast_forward_only
-                    || git.allow_push_options == Some(false))
-        })
-    })
+    !git_restrictions_spec(grants).is_empty()
 }
 
 /// Validates `requested` as a narrow-only projection of `ceiling`.
