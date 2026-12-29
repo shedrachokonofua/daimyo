@@ -686,7 +686,6 @@ pub async fn fill_reporting(
         .await?;
         for task in turns {
             notify_task(conn, &task).await?;
-            notify_work(conn, "sessions").await?;
         }
         return Ok((waited, Vec::new()));
     };
@@ -772,9 +771,7 @@ pub async fn fill_reporting(
         let row = crate::leases::grant(conn, &waiting[i].id).await?;
         note_grant(conn, &row, &waiting[i].fairness_key).await?;
         if let Some(task) = row.holder_instance.strip_prefix("task:") {
-            // Its supervisor listens to the task, or to all sessions.
             notify_task(conn, task).await?;
-            notify_work(conn, "sessions").await?;
         } else {
             event(conn, &waiting[i].id, "granted", None).await?;
             notify_work(conn, GRANTS_TOPIC).await?;

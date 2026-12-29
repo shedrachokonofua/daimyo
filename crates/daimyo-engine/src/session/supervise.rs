@@ -861,9 +861,7 @@ impl Guard {
             return Ok(SuperviseExit::Clean);
         }
         self.recover_steers().await?;
-        // Subscribe before the first reload/pending-turn scan.
-        let mut wake = LogWake::work(&self.deps.store, "sessions");
-        match self.place_before_pod(&mut wake, shutdown).await? {
+        match self.place_before_pod(shutdown).await? {
             PlaceOutcome::Ready => {}
             PlaceOutcome::Done => return Ok(SuperviseExit::Clean),
             PlaceOutcome::CapacityWait(backoff) => {
@@ -877,6 +875,8 @@ impl Guard {
                 return Ok(SuperviseExit::CapacityWait(backoff));
             }
         };
+        // Subscribe before the first reload/pending-turn scan.
+        let mut wake = LogWake::work(&self.deps.store, "sessions");
         loop {
             if shutdown.is_cancelled() {
                 self.release_lease().await;
@@ -920,6 +920,7 @@ impl Guard {
             match next {
                 Some((mut turn, delivery)) => {
                     if delivery == Delivery::Fresh {
+                        let mut place = LogWake::task(&self.deps.store, &turn.id);
                         if self.cancel_pending_if_requested(&mut turn).await? {
                             continue;
                         }
@@ -936,7 +937,7 @@ impl Guard {
                                     continue;
                                 }
                                 if self.release_slot_while_waiting(&turn).await? {
-                                    match self.place_before_pod(&mut wake, shutdown).await? {
+                                    match self.place_before_pod(shutdown).await? {
                                         PlaceOutcome::Ready => {}
                                         PlaceOutcome::Done => return Ok(SuperviseExit::Clean),
                                         PlaceOutcome::CapacityWait(backoff) => {
@@ -952,7 +953,7 @@ impl Guard {
                                     };
                                     continue;
                                 }
-                                self.pause(&mut wake, shutdown).await;
+                                self.pause(&mut place, shutdown).await;
                                 continue;
                             }
                         }
@@ -1226,7 +1227,8 @@ impl Guard {
         Ok(standing)
     }
 
-    /// Waits for news of the session, of its lease or of a place.
+    /// A grant or cancellation wakes this turn. Subscribe before checking both
+    /// so an unrelated session never sends the whole queue back to Postgres.
     async fn pause(&self, wake: &mut LogWake, shutdown: &CancellationToken) {
         tokio::select! {
             _ = shutdown.cancelled() => {}
@@ -1513,7 +1515,6 @@ impl Guard {
     /// one has its place.
     async fn place_before_pod(
         &mut self,
-        wake: &mut LogWake,
         shutdown: &CancellationToken,
     ) -> Result<PlaceOutcome, String> {
         let mut settled_any = false;
@@ -1543,6 +1544,7 @@ impl Guard {
                 }
                 break;
             };
+            let mut place = LogWake::task(&self.deps.store, &turn.id);
             if self.cancel_pending_if_requested(&mut turn).await? {
                 settled_any = true;
                 continue;
@@ -1563,13 +1565,12 @@ impl Guard {
                     }
                 }
             }
-            self.pause(wake, shutdown).await;
+            self.pause(&mut place, shutdown).await;
             if shutdown.is_cancelled() {
                 self.release_lease().await;
                 return Ok(PlaceOutcome::Done);
             }
             self.check_lease()?;
-            wake.drain();
             self.reload().await?;
             match self.row.state {
                 SessionState::Hot => {}
