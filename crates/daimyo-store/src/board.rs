@@ -203,7 +203,7 @@ pub async fn sweep(c: &mut PgConnection) -> Result<Vec<(String, String)>> {
            SELECT j.result->>'itemId' AS item_id, max(d.created_at) AS refused_at
            FROM session_job_deliveries d
            JOIN session_jobs j ON j.id=d.job_id
-           WHERE d.state='refused' AND j.result->>'itemId' IS NOT NULL
+           WHERE d.state='refused' AND j.kind='swarm_item'
            GROUP BY 1
        ) r
        WHERE b.id=r.item_id

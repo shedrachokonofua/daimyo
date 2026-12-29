@@ -123,19 +123,29 @@ async fn board_sweep_delivery_failed_handles_multiple_refusals_and_updated_at() 
         .await
         .unwrap();
     }
-    for (job_id, item_id, deliv_id, offset) in [
-        ("job-1", "item-fail", "deliv-1", "-5 seconds"),
-        ("job-2", "item-fail", "deliv-2", "-1 second"),
-        ("job-3", "item-fresh", "deliv-3", "-5 seconds"),
+    use daimyo_types::jobs::JobKind::{SwarmItem, SwarmMessage};
+    for (job_id, item_id, deliv_id, offset, kind) in [
+        ("job-1", "item-fail", "deliv-1", "-5 seconds", SwarmItem),
+        ("job-2", "item-fail", "deliv-2", "-1 second", SwarmItem),
+        ("job-3", "item-fresh", "deliv-3", "-5 seconds", SwarmItem),
+        // A refusal for a different job must not fail even a matching itemId.
+        (
+            "job-4",
+            "item-fresh",
+            "deliv-4",
+            "+15 seconds",
+            SwarmMessage,
+        ),
     ] {
         sqlx::query(
             "INSERT INTO session_jobs (id, org_id, session_id, generation, native_id, revision, \
              kind, origin_task, origin_turn, parent_tool_call_id, label, state, created_at, result) \
-             VALUES ($1, 'acme', 'sess-deliv', 'g1', $1, 1, 'swarmItem', 't1', 1, 'c1', 'l', \
+             VALUES ($1, 'acme', 'sess-deliv', 'g1', $1, 1, $3, 't1', 1, 'c1', 'l', \
              'succeeded', now(), jsonb_build_object('itemId', $2::text))",
         )
         .bind(job_id)
         .bind(item_id)
+        .bind(kind.as_str())
         .execute(&mut conn)
         .await
         .unwrap();
