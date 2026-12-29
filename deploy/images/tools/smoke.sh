@@ -6,6 +6,18 @@ cd "$(mktemp -d)"
 
 test "$(id -u)" = 10001
 test "$(node -p '6 * 7')" = 42
+test "$(command -v bun)" = /usr/local/bin/bun
+test -x /usr/local/bin/bunx
+expected_bun="$(cat /opt/bun/default-version)"
+test "$(bun --version)" = "$expected_bun"
+mkdir -p bun-ok bun-bad
+printf '{"packageManager":"bun@%s"}\n' "$expected_bun" > bun-ok/package.json
+test "$(cd bun-ok && bun --version)" = "$expected_bun"
+printf '{"packageManager":"bun@9.9.9"}\n' > bun-bad/package.json
+if (cd bun-bad && bun --version >/dev/null 2>&1); then
+  echo "expected bun version guard mismatch refusal" >&2
+  exit 1
+fi
 test "$(bun -e 'console.log(6 * 7)')" = 42
 test "$(python3 -c 'print(6 * 7)')" = 42
 npm --version

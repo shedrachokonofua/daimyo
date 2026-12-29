@@ -310,7 +310,7 @@ include:
       image: daimyo-harness-agy
       digest_var: HARNESS_AGY_IMAGE
       dockerfile: harness/agy/Dockerfile
-      paths: [sdk/typescript/**/*, harness/agy/**/*]
+      paths: [sdk/typescript/**/*, harness/agy/**/*, scripts/bun-version-guard.sh]
   - local: .gitlab/ci/image.yml
     inputs:
       ci_templates: *ci-templates
@@ -345,9 +345,9 @@ include:
       name: sandbox-tools
       image: sandbox-tools
       digest_var: SANDBOX_TOOLS_IMAGE
-      context: deploy/images/tools
+      context: .
       dockerfile: deploy/images/tools/Dockerfile
-      paths: [deploy/images/tools/**/*]
+      paths: [deploy/images/tools/**/*, scripts/bun-version-guard.sh]
   - local: .gitlab/ci/image.yml
     inputs:
       ci_templates: *ci-templates

@@ -148,6 +148,7 @@ scripts-test:
     - bash scripts/tests/ci-libtest-threads-test.sh
     - python3 -B scripts/tests/ci_rust_test.py
     - sh scripts/tests/buildctl-publish-test.sh
+    - bash scripts/tests/bun-version-guard-test.sh
     - bash scripts/check-ci-image.sh
 
 python-test:
