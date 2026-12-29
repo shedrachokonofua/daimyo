@@ -874,6 +874,18 @@ async fn order_key_follows_the_swarm_through_wait_rerank_and_grant() {
             .remove(0)
             .places
     };
+    // Asking where an already-ranked waiter stands is a read. It takes no
+    // task lock, leaving a concurrent promotion free to commit.
+    let mut check = db.conn.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *check)
+        .await
+        .unwrap();
+    assert_eq!(
+        groups::stand(&mut check, &older).await.unwrap(),
+        groups::Standing::Wait
+    );
+    check.commit().await.unwrap();
     let initial = line(&mut db).await;
     assert_eq!(initial[0].task.as_deref(), Some(older.as_str()));
     assert_eq!(initial[0].order_key.as_deref(), Some("2026-12-21"));

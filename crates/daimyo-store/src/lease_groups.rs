@@ -85,6 +85,7 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
         Option<String>,
         Option<String>,
         Option<bool>,
+        Option<bool>,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT t.org_id, t.task_mode = 'command',
@@ -92,14 +93,19 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                  WHERE o.org_id = t.org_id AND g.value->>'lifetime' = 'turn'
                    AND g.value->'projects' ? t.project
                  ORDER BY g.key LIMIT 1),
-                l.scope_id, l.status, l.begun_at IS NOT NULL
+                l.scope_id, l.status, l.begun_at IS NOT NULL,
+                (l.priority, l.fairness_key, l.order_key) = (
+                    coalesce(t.priority, s.priority),
+                    coalesce(nullif(t.fairness_key, ''), nullif(s.fairness_key, '')),
+                    coalesce(t.order_key, s.order_key))
          FROM tasks t LEFT JOIN leases l ON l.holder_task_id = t.id
+         LEFT JOIN swarms s ON s.id = t.swarm_id
          WHERE t.id = $1 AND t.ended_at IS NULL",
     )
     .bind(task.as_str())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((org, command, group, stands_in, status, begun)) = row else {
+    let Some((org, command, group, stands_in, status, begun, current)) = row else {
         return Ok(Standing::Go);
     };
     if command || begun == Some(true) {
@@ -110,6 +116,11 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
         (_, Some(_), Some("held")) | (None, Some(_), _) => begin(conn, task).await,
         (Some(group), None, _) => {
             join(conn, &org, &group, task).await?;
+            Ok(Standing::Wait)
+        }
+        // Only a complete task/swarm rank can compare equal. SQL NULL keeps
+        // inherited fields on the locked path, including late workflow links.
+        (Some(group), Some(prior), Some("waiting")) if group == prior && current == Some(true) => {
             Ok(Standing::Wait)
         }
         (Some(group), Some(_), _) => {
