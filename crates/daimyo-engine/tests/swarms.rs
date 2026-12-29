@@ -6591,7 +6591,7 @@ async fn calls_due_now(h: &SwarmHarness) {
 // `callEnded`; a machine that stopped meanwhile discards it unmade.
 #[tokio::test]
 async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
-    let h = SwarmHarness::new().await;
+    let mut h = SwarmHarness::new().await;
     give_call_grants(&h, "recon").await;
     let machine = |grants_from: Option<&str>| -> daimyo_engine::swarm::machine::SwarmMachineSpec {
         let mut spec = json!({"machine": {"initial": "calling",
@@ -6650,6 +6650,29 @@ async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
         .expect("attached");
     daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
 
+    // Leave one of the ten engine connections free. Dispatch must return it
+    // before both the host check and the per-operation grant checks.
+    struct CheckPool(Store);
+    #[async_trait::async_trait]
+    impl AuthzSource for CheckPool {
+        async fn authorizer(
+            &self,
+            org: &OrgName,
+        ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+            let _other =
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.0.engine_conn())
+                    .await
+                    .expect("an unrelated turn can still use the engine pool during authorization")
+                    .unwrap();
+            BaselineAuthz.authorizer(org).await
+        }
+    }
+    let mut busy = Vec::new();
+    for _ in 0..9 {
+        busy.push(h.deps.store.engine_conn().await.unwrap());
+    }
+    let probe = Arc::new(CheckPool(h.deps.store.share()));
+    Arc::get_mut(&mut h.deps).unwrap().authz = probe;
     let fake = FakeCalls {
         fail: 1.into(),
         seen: Default::default(),
@@ -6659,6 +6682,8 @@ async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
             .await
             .unwrap()
     );
+    Arc::get_mut(&mut h.deps).unwrap().authz = Arc::new(BaselineAuthz);
+    drop(busy);
     // The failed attempt backs off: nothing is due yet.
     assert!(
         !daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
