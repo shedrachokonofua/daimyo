@@ -88,12 +88,29 @@ fn peak_resident_bytes() -> u64 {
     kib * 1024
 }
 
+async fn analyze(owner: &mut PgConnection) {
+    sqlx::query("ANALYZE audit")
+        .execute(owner)
+        .await
+        .expect("analyze");
+}
+
 /// Seeds the day, links it with the real linker, and returns what its archive
 /// must hold.
 async fn seed(owner: &mut PgConnection, org: &OrgName, start: DateTime<Utc>) -> Contents {
+    // Autovacuum would compete with one bulk load; the explicit ANALYZE calls
+    // below give the planner its statistics.
+    sqlx::raw_sql("ALTER TABLE audit SET (autovacuum_enabled = false)")
+        .execute(&mut *owner)
+        .await
+        .expect("autovacuum off");
+    // Each batch is linked as it lands, as production links a small backlog.
+    // Linking one 1.2 million row backlog afterwards slowed to many seconds a
+    // batch and did not fit the run.
     // A non-empty `hash` on an unlinked row says its event is already in the
     // outbox, so the linker does not build 1.2 million of them.
     for first in (0..RECORDS).step_by(SEED_BATCH as usize) {
+        let end = (first + SEED_BATCH).min(RECORDS);
         sqlx::query(
             "INSERT INTO audit (org_id, ts, principal, action, resource, decision, \
              policy_ids, request_id, detail, prev_hash, hash, chain_version) \
@@ -106,23 +123,22 @@ async fn seed(owner: &mut PgConnection, org: &OrgName, start: DateTime<Utc>) -> 
         .bind(org.as_str())
         .bind(start)
         .bind(first)
-        .bind((first + SEED_BATCH).min(RECORDS) - 1)
+        .bind(end - 1)
         .execute(&mut *owner)
         .await
         .expect("seed");
+        let mut tx = owner.begin().await.expect("begin");
+        let linked = audit::link_org_batch(&mut tx, org, SEED_BATCH)
+            .await
+            .expect("link");
+        tx.commit().await.expect("commit");
+        assert_eq!(linked as i64, end - first);
+        // The first batch is analyzed once it is linked, the whole day below.
+        if first == 0 {
+            analyze(owner).await;
+        }
     }
-    // Without statistics for the rows just inserted, the linker's batch query
-    // can scan the whole table for every batch.
-    sqlx::query("ANALYZE audit")
-        .execute(&mut *owner)
-        .await
-        .expect("analyze");
-    let linked = audit::link_all_on(owner).await.expect("link");
-    assert_eq!(linked as i64, RECORDS);
-    sqlx::query("ANALYZE audit")
-        .execute(&mut *owner)
-        .await
-        .expect("analyze");
+    analyze(owner).await;
 
     let mut measure = Measure::default();
     let mut after = 0_i64;
@@ -281,8 +297,12 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
         .execute(&mut owner)
         .await
         .expect("drop trigger");
-    // Only the rerun may supply the archive.
-    client.delete(&key).await.expect("delete");
+    // What the interrupted run left stays in the way, cut short, so only a
+    // rerun that replaces it can pass.
+    client
+        .put(&key, "cut short".into())
+        .await
+        .expect("damage the leftover");
 
     let (one, two) = tokio::join!(
         exporter.export_day(&first, &org, day),

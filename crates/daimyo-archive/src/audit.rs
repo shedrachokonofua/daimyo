@@ -216,6 +216,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_day_is_a_valid_empty_archive() {
+        let payload = DayArchive::new(MAX_ARCHIVE_BYTES)
+            .expect("encoder")
+            .finish()
+            .expect("finish");
+        let compressed: Vec<u8> = payload.iter().flatten().copied().collect();
+        assert!(!compressed.is_empty());
+        let text = zstd::decode_all(compressed.as_slice()).expect("zstd stream");
+        assert!(text.is_empty(), "{text:?}");
+    }
+
+    #[test]
     fn an_archive_past_its_limit_fails() {
         let mut archive = DayArchive::new(4).expect("encoder");
         let row = AuditRow {
