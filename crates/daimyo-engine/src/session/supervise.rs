@@ -521,7 +521,7 @@ impl SessionEngine {
         else {
             return Vec::new();
         };
-        let Ok(rows) = sessions::claim_hot(
+        let Ok(hot) = sessions::claim_hot(
             &mut tx,
             &self.deps.cfg.replica_id,
             expires,
@@ -537,8 +537,8 @@ impl SessionEngine {
         }
         retiring
             .into_iter()
+            .chain(hot)
             .filter_map(|id| SessionId::new(id).ok())
-            .chain(rows.into_iter().filter_map(|row| row.session_id().ok()))
             .collect()
     }
 

@@ -913,14 +913,16 @@ pub async fn release_lease(conn: &mut PgConnection, id: &SessionId, owner: &str)
 /// lease for `owner` until `expires_at` (`FOR UPDATE SKIP LOCKED`, so two
 /// replicas never claim the same session) (X3).
 /// Sessions in `excluded` remain untouched even when their leases expired.
+/// Pick the oldest eligible sessions by creation time. Ordering only by ID
+/// makes a small LIMIT favor scanning the entire session history in key order.
 pub async fn claim_hot(
     conn: &mut PgConnection,
     owner: &str,
     expires_at: DateTime<Utc>,
     limit: i64,
     excluded: &[&str],
-) -> Result<Vec<SessionRow>> {
-    let rows = sqlx::query!(
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar!(
         "UPDATE sessions \
          SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
          WHERE id IN ( \
@@ -928,24 +930,15 @@ pub async fn claim_hot(
              WHERE state = 'hot' AND retiring_pod_handle IS NULL \
                AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
                AND NOT (id = ANY($4::text[])) \
-             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 \
-         ) \
-         RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, \
-                   idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, \
-                workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, \
-                   snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
-                   evict_requested_at, warmed_at, warm_trigger, \
-                   lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
-                   forked_from, forked_at_turn, parent_session, runtime, \
-                   swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key",
+             ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT $3 \
+         ) RETURNING id",
         owner,
         expires_at,
         limit,
         excluded as _
     )
     .fetch_all(conn)
-    .await?;
-    rows.into_iter().map(|row| session_row!(row)).collect()
+    .await?)
 }
 
 /// Lists hot sessions whose idle window passed before `now` and that have

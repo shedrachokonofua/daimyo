@@ -6967,7 +6967,7 @@ impl Backend for SendDuring {
                 .await
                 .unwrap();
                 assert!(
-                    claimed.iter().all(|row| row.id != id.as_str()),
+                    claimed.iter().all(|claimed| claimed != id.as_str()),
                     "cleanup lease blocks relaunch"
                 );
                 tx.commit().await.unwrap();
