@@ -3204,6 +3204,8 @@ mod tests {
         connect_delay: std::time::Duration,
         /// Answer `initialize` with a 500 while set.
         failing: std::sync::atomic::AtomicBool,
+        /// Tests can hold the write guard to keep list requests in flight.
+        list_gate: tokio::sync::RwLock<()>,
         /// Answer `tools/list` with a 500 while set.
         failing_lists: std::sync::atomic::AtomicBool,
         /// Answer `tools/call` with a 500 while set.
@@ -3267,6 +3269,7 @@ mod tests {
             }
             Some("tools/list") => {
                 fake.lists.fetch_add(1, SeqCst);
+                let _guard = fake.list_gate.read().await;
                 if fake.failing_lists.load(SeqCst) {
                     return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
@@ -3435,21 +3438,25 @@ mod tests {
     #[tokio::test]
     async fn mcp_servers_are_listed_concurrently_in_grant_order() {
         bounded(async {
-            let delay = std::time::Duration::from_millis(400);
-            let (slow_a, url_a) = fake_mcp("a_tool", delay).await;
-            let (slow_b, url_b) = fake_mcp("b_tool", delay).await;
+            let (slow_a, url_a) = fake_mcp("a_tool", std::time::Duration::ZERO).await;
+            let (slow_b, url_b) = fake_mcp("b_tool", std::time::Duration::ZERO).await;
             let (fast, url_c) = fake_mcp("c_tool", std::time::Duration::ZERO).await;
+            let gate_a = slow_a.list_gate.write().await;
+            let gate_b = slow_b.list_gate.write().await;
             let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
                 mcp_grant("a", &url_a, None),
                 mcp_grant("b", &url_b, None),
                 mcp_grant("c", &url_c, None),
             ])));
             let mcp = mcp_tools(grants);
-            let started = std::time::Instant::now();
-            let specs = mcp.granted().await;
-            let elapsed = started.elapsed();
-            assert!(elapsed >= delay, "{elapsed:?}");
-            assert!(elapsed < delay * 2, "serial listing: {elapsed:?}");
+            // Neither of the first two servers answers until all three receive a list.
+            let mut listing = std::pin::pin!(mcp.granted());
+            tokio::select! {
+                _ = &mut listing => panic!("listing returned before both servers answered"),
+                () = eventually(|| [&slow_a, &slow_b, &fast].iter().all(|f| FakeMcp::count(&f.lists) == 1)) => {}
+            }
+            drop((gate_a, gate_b));
+            let specs = listing.await;
             assert_eq!(
                 names(&specs),
                 ["mcp__a__a_tool", "mcp__b__b_tool", "mcp__c__c_tool"]
@@ -4723,25 +4730,32 @@ mod tests {
     #[tokio::test]
     async fn a_stale_entry_is_served_and_refreshed_once_in_the_background() {
         bounded(async {
-            let (fake, url) = fake_mcp("search", std::time::Duration::from_millis(150)).await;
+            let (fake, url) = fake_mcp("search", std::time::Duration::ZERO).await;
             let cache = Arc::new(McpToolCache::new(std::time::Duration::ZERO, 8));
             let scope = test_scope("acme", "web", "bot");
             let first = session(&url, "first", scope.clone(), &cache);
             first.list().await.unwrap();
             assert_eq!(FakeMcp::count(&fake.lists), 1);
 
+            let key = crate::mcp_cache::McpCacheKey::new(scope.clone(), "web", &url);
+            let gate = fake.list_gate.write().await;
             let second = Arc::new(session(&url, "second", scope, &cache));
             // Concurrent lists all serve the stale entry at once.
-            let started = std::time::Instant::now();
             let listed = futures::future::join_all((0..5).map(|_| second.granted())).await;
-            assert!(started.elapsed() < std::time::Duration::from_millis(100));
             for specs in listed {
                 assert_eq!(names(&specs), ["mcp__web__search"]);
             }
             // Lists while the refresh is in flight do not start another.
-            second.list().await.unwrap();
             eventually(|| FakeMcp::count(&fake.lists) == 2).await;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(names(&second.granted().await), ["mcp__web__search"]);
+            let molecule_mcp::CacheLookup::Stale { tools: original, refresh: false } = cache.get(&key) else {
+                panic!("the first caller must own the pending refresh");
+            };
+            drop(gate);
+            // Observe the replacement without requesting another zero-TTL refresh.
+            eventually(|| matches!(cache.get(&key),
+                molecule_mcp::CacheLookup::Stale { tools, refresh: true } if !Arc::ptr_eq(&original, &tools)
+            )).await;
             assert_eq!(FakeMcp::count(&fake.lists), 2);
             assert_eq!(FakeMcp::count(&fake.initializes), 2);
         })

@@ -397,39 +397,36 @@ fn gone() -> Response {
 /// with its own answer. The v4 runner refuses every start with 409 and
 /// holds nothing; the v6 runner creates and holds runs.
 async fn fleet() -> (u16, SocketAddr) {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    bind_runner(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        StubMode::Missing,
-    )
-    .await;
-    assert!(
-        bind_runner(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            port,
-            StubMode::Good
-        )
-        .await,
-        "v6 runner binds"
-    );
+    let (port, v4, v6) = runner_listeners().await;
+    serve_runner(v4, stub_app(StubMode::Missing));
+    serve_runner(v6, stub_app(StubMode::Good));
     (
         port,
         SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
     )
 }
 
-/// Binds one stub runner on `host`:`port`; false when the stack refuses.
-async fn bind_runner(ip: std::net::IpAddr, port: u16, mode: StubMode) -> bool {
-    let Ok(listener) = tokio::net::TcpListener::bind((ip, port)).await else {
-        return false;
-    };
+/// The v4 and v6 `localhost` listeners of a two-runner fleet at one port. They
+/// stay open from the bind on, so no other test can take the port; a port that
+/// is already taken on v6 is given up for another.
+async fn runner_listeners() -> (u16, tokio::net::TcpListener, tokio::net::TcpListener) {
+    loop {
+        let v4 = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            v6 => return (port, v4, v6.expect("v6 runner binds")),
+        }
+    }
+}
+
+/// Serves one stub runner on `listener`.
+fn serve_runner(listener: tokio::net::TcpListener, app: axum::Router) {
     tokio::spawn(async move {
-        axum::serve(listener, stub_app(mode)).await.ok();
+        axum::serve(listener, app).await.ok();
     });
-    true
 }
 
 /// What a stub runner does with a start.
@@ -689,24 +686,9 @@ async fn start_is_start_not_capacity_when_every_runner_misses_the_component() {
 async fn start_is_capacity_when_a_missing_refusal_mixes_with_a_full_runner() {
     // One runner is full, another lacks the component: capacity wins, it
     // is the signal the supervisors retry (§4.2).
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    bind_runner(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        StubMode::Missing,
-    )
-    .await;
-    assert!(
-        bind_runner(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            port,
-            StubMode::Full
-        )
-        .await,
-        "v6 runner binds"
-    );
+    let (port, v4, v6) = runner_listeners().await;
+    serve_runner(v4, stub_app(StubMode::Missing));
+    serve_runner(v6, stub_app(StubMode::Full));
     let backend = MoleculeBackend::new(MoleculeRunners::new(
         "localhost".to_owned(),
         port,
@@ -1113,31 +1095,24 @@ fn rendezvous_order_runners_stays_stable_across_ip_changes_when_named() {
 
 #[tokio::test]
 async fn discard_unrecorded_fans_out_across_runners_in_parallel() {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
-    async fn slow_delete() -> StatusCode {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        StatusCode::NO_CONTENT
+    let (port, v4, v6) = runner_listeners().await;
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    for (runner, listener) in [("v4", v4), ("v6", v6)] {
+        let arrivals = arrivals.clone();
+        let delete = axum::routing::delete(move || {
+            let arrivals = arrivals.clone();
+            async move {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                arrivals.send((runner, release)).unwrap();
+                wait.await.unwrap();
+                StatusCode::NO_CONTENT
+            }
+        });
+        serve_runner(
+            listener,
+            axum::Router::new().route("/v1/runs/{workload}", delete),
+        );
     }
-
-    let app_v4 =
-        axum::Router::new().route("/v1/runs/{workload}", axum::routing::delete(slow_delete));
-    let app_v6 =
-        axum::Router::new().route("/v1/runs/{workload}", axum::routing::delete(slow_delete));
-    let l4 = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        axum::serve(l4, app_v4).await.ok();
-    });
-    let Ok(l6) = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await else {
-        return;
-    };
-    tokio::spawn(async move {
-        axum::serve(l6, app_v6).await.ok();
-    });
 
     let backend = MoleculeBackend::new(MoleculeRunners::new(
         "localhost".to_owned(),
@@ -1145,16 +1120,23 @@ async fn discard_unrecorded_fans_out_across_runners_in_parallel() {
         TOKEN.to_owned(),
     ));
     let workload = Workload::Task(TaskId::new(TASK).unwrap());
-    let started = std::time::Instant::now();
-    backend
-        .discard_unrecorded("seven30-tasks", &workload)
-        .await
-        .unwrap();
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(260),
-        "expected parallel discard across 2 runners (<260ms), took {elapsed:?}"
-    );
+    // Discard tolerates transport failures. Require both requests before either
+    // responds and before the client's own timeout can permit a serial call.
+    let mut discard = std::pin::pin!(backend.discard_unrecorded("seven30-tasks", &workload));
+    let pair = async {
+        (
+            requests.recv().await.unwrap(),
+            requests.recv().await.unwrap(),
+        )
+    };
+    let ((first, a), (second, b)) = tokio::select! {
+        _ = &mut discard => panic!("discard returned before both deletes"),
+        result = tokio::time::timeout(STATUS_TIMEOUT / 2, pair) => result.expect("both deletes in flight"),
+    };
+    assert_ne!(first, second);
+    a.send(()).unwrap();
+    b.send(()).unwrap();
+    discard.await.unwrap();
 }
 
 #[tokio::test]

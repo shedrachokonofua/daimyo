@@ -11,7 +11,6 @@ use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
-use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 
 use daimyo_types::events::AUDIT_V1;
@@ -307,8 +306,9 @@ async fn concurrent_appends_produce_one_linear_chain() {
 }
 
 /// Concurrent appends from many connections in one org must NEVER block each
-/// other even when COMMIT is artificially slow (deferred constraint trigger
-/// with `pg_sleep`), proving no per-org advisory lock is held on the request path.
+/// other even when COMMIT does not return. A deferred constraint trigger holds
+/// every commit at a gate that opens only once all of them are inside it, which
+/// they never are if a per-org lock is held on the request path.
 #[tokio::test]
 async fn concurrent_appends_never_block_on_slow_commit() {
     let (_db, owner_url) = fresh_database().await;
@@ -316,9 +316,9 @@ async fn concurrent_appends_never_block_on_slow_commit() {
 
     sqlx::query(
         r#"
-        CREATE FUNCTION test_slow_commit_delay() RETURNS trigger LANGUAGE plpgsql AS $$
+        CREATE FUNCTION test_commit_gate() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
-            PERFORM pg_sleep(0.15);
+            PERFORM pg_advisory_xact_lock_shared(7, 7);
             RETURN NULL;
         END;
         $$;
@@ -329,32 +329,27 @@ async fn concurrent_appends_never_block_on_slow_commit() {
     .expect("create trigger fn");
     sqlx::query(
         r#"
-        CREATE CONSTRAINT TRIGGER audit_test_slow_commit
+        CREATE CONSTRAINT TRIGGER audit_test_commit_gate
             AFTER INSERT ON audit
             DEFERRABLE INITIALLY DEFERRED
             FOR EACH ROW
-            EXECUTE FUNCTION test_slow_commit_delay();
+            EXECUTE FUNCTION test_commit_gate();
         "#,
     )
     .execute(&mut admin)
     .await
     .expect("create deferred trigger");
 
-    let n = 16_usize;
-    // Open all connections before starting the timer so connection setup does
-    // not count against the commit-concurrency window.
-    let mut conns = Vec::with_capacity(n);
-    for _ in 0..n {
-        conns.push(PgConnection::connect(&owner_url).await.expect("connect"));
-    }
+    sqlx::query("SELECT pg_advisory_lock(7, 7)")
+        .execute(&mut admin)
+        .await
+        .expect("close the gate");
 
-    let barrier = Arc::new(Barrier::new(n));
-    let start = Instant::now();
+    let n = 16_usize;
     let mut handles = Vec::with_capacity(n);
-    for (i, mut conn) in conns.into_iter().enumerate() {
-        let barrier = Arc::clone(&barrier);
+    for i in 0..n {
+        let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
         handles.push(tokio::spawn(async move {
-            barrier.wait().await;
             let mut tx = conn.begin().await.expect("begin");
             audit::append_in(&mut tx, &record("seven30", &format!("concurrent-{i}")))
                 .await
@@ -363,17 +358,33 @@ async fn concurrent_appends_never_block_on_slow_commit() {
         }));
     }
 
+    let all_committing = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND classid = 7 AND objid = 7 AND database = \
+                 (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(&mut admin)
+            .await
+            .expect("count waiting commits");
+            if waiting == n as i64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), all_committing)
+        .await
+        .expect("all 16 commits are in flight together; appends are serialized");
+    sqlx::query("SELECT pg_advisory_unlock(7, 7)")
+        .execute(&mut admin)
+        .await
+        .expect("open the gate");
+
     for handle in handles {
         handle.await.expect("join");
     }
-    let elapsed = start.elapsed();
-
-    // Serialized behind an org lock this would take >= 16 * 150ms = 2400ms.
-    // Without any org lock all 16 commit in parallel in ~150-400ms.
-    assert!(
-        elapsed < Duration::from_millis(1200),
-        "16 concurrent appends with 150ms commit delay took {elapsed:?}; appends serialized!"
-    );
 
     let org = OrgName::new("seven30").unwrap();
     let linked = audit::link_org_on(&mut admin, &org).await.expect("link");
