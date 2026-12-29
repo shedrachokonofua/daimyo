@@ -15695,6 +15695,8 @@ async fn turns_in_a_lease_group_run_one_at_a_time() {
     filler.await.unwrap();
 }
 
+use support::log::LogCapture;
+
 async fn gateway_broker(harness: &Harness) -> Arc<Broker> {
     let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
     let issuer = Arc::new(TaskTokenIssuer::new(
@@ -16597,7 +16599,6 @@ async fn gateway_turn_scope_with_kubernetes_grant_uses_secret_binding() {
     engine.await.expect("stops");
     api_server.abort();
 }
-use support::log::LogCapture;
 
 async fn set_turn_group(harness: &Harness, capacity: u32, overdue_after: Option<&str>) {
     let mut group = json!({"capacity": capacity, "projects": [PROJECT], "lifetime": "turn"});

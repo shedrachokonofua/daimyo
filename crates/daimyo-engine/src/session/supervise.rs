@@ -742,6 +742,12 @@ struct Guard {
     /// Root session ID resolved across `forked_from` / `parent_session` for
     /// prompt-cache affinity; `None` for original root sessions.
     cache_affinity: Option<String>,
+    /// Task ID of the turn currently executing on the pod, so mid-turn grant
+    /// renewals preserve the turn's effective grant restrictions (INV-CAPS-4).
+    active_turn: Option<TaskId>,
+    /// True while the live pod holds a turn-scoped grant set narrower than the
+    /// session's grant set.
+    turn_scoped_grants: bool,
     /// Set when [`Self::ensure_pod_inner`] defers on Molecule pool capacity.
     capacity_wait: Option<Duration>,
     /// Consecutive unstarted deliveries refused with `CODE_RUNNER_DRAINING`.
@@ -749,12 +755,6 @@ struct Guard {
     /// Earliest retry after a failed snapshot prevented releasing an idle
     /// waiting Molecule runner slot.
     slot_release_retry_after: Option<Instant>,
-    /// Task ID of the turn currently executing on the pod, so mid-turn grant
-    /// renewals preserve the turn's effective grant restrictions (INV-CAPS-4).
-    active_turn: Option<TaskId>,
-    /// True while the live pod holds a turn-scoped grant set narrower than the
-    /// session's grant set.
-    turn_scoped_grants: bool,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -855,11 +855,11 @@ impl Guard {
             cold_resume: None,
             retiring_pod,
             cache_affinity,
+            active_turn: None,
+            turn_scoped_grants: false,
             capacity_wait: None,
             draining_handoffs: 0,
             slot_release_retry_after: None,
-            active_turn: None,
-            turn_scoped_grants: false,
             archive_tx,
         })
     }
@@ -2518,6 +2518,8 @@ impl Guard {
         let mut reattach = delivery == Delivery::Adopt;
         // Track the active turn while it runs so mid-turn grant renewals never
         // restore gateway authority removed by the turn's scope (INV-CAPS-4).
+        // An outcome retry (§6.4) keeps the turn running on the same pod: the
+        // feedback is now the turn's input, and the next message carries it.
         self.active_turn = Some(task.clone());
         let loop_res = loop {
             let turn_resumed = std::mem::take(&mut resumed);
@@ -2526,7 +2528,7 @@ impl Guard {
                 Some(a2a_task_id) if adopted => {
                     match self.reattach(&client, &mut turn, &a2a_task_id).await {
                         Ok(s) => s,
-                        Err(e) => break Err(e),
+                        Err(e) => break Err(e.into()),
                     }
                 }
                 _ => match self.send(&client, &turn, turn_resumed).await {
@@ -2539,7 +2541,7 @@ impl Guard {
                 .await
             {
                 Ok(f) => f,
-                Err(e) => break Err(e),
+                Err(e) => break Err(e.into()),
             };
             if flow == TurnFlow::Ended {
                 break Ok(());
@@ -2547,15 +2549,15 @@ impl Guard {
             self.maintain_grants().await;
             let mut tx = match self.deps.store.engine_tx().await {
                 Ok(tx) => tx,
-                Err(e) => break Err(e.to_string()),
+                Err(e) => break Err(e.to_string().into()),
             };
             turn = match tasks::get(&mut tx, &task).await {
                 Ok(Some(t)) => t,
-                Ok(None) => break Err(format!("turn {task} disappeared")),
-                Err(e) => break Err(e.to_string()),
+                Ok(None) => break Err(format!("turn {task} disappeared").into()),
+                Err(e) => break Err(e.to_string().into()),
             };
             if let Err(e) = tx.commit().await {
-                break Err(e.to_string());
+                break Err(e.to_string().into());
             }
         };
         self.active_turn = None;
