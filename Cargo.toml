@@ -17,6 +17,17 @@ publish = false
 incremental = false
 debug = false
 
+# The large-day audit export test links, hashes and compresses over 1 GiB of
+# records. Unoptimized, the crates on that path take most of its run.
+[profile.dev.package]
+daimyo-archive = { opt-level = 3 }
+daimyo-store = { opt-level = 3 }
+serde_json = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+sqlx-core = { opt-level = 3 }
+sqlx-postgres = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+
 # Panics must unwind: the server catches them at its isolation boundaries
 # (CEL parsing, axum handlers, supervised background loops) and keeps
 # serving. `panic = "abort"` would turn each of those into a process exit.

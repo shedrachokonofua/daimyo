@@ -600,6 +600,28 @@ async fn read_jsonl_falls_back_to_an_archive_written_before_compression() {
 }
 
 #[tokio::test]
+async fn export_of_a_day_without_records_writes_an_empty_archive() {
+    let store = store().await;
+    let org = OrgName::new("seven30").unwrap();
+    let day = Utc::now().date_naive() - chrono::Duration::days(1);
+
+    let _serialized = export_lock().await;
+    let report = exporter()
+        .export_day(&store, &org, day)
+        .await
+        .expect("export")
+        .expect("the only exporter exports the day");
+    assert_eq!(report.records, 0);
+    assert_eq!(report.broken, None);
+
+    let records = read_jsonl(&ObjectStores::new(&storage()), BUCKET, &report.key)
+        .await
+        .expect("read")
+        .expect("the archive exists");
+    assert!(records.is_empty(), "{records:?}");
+}
+
+#[tokio::test]
 async fn export_reports_the_first_broken_record_of_a_tampered_chain() {
     let store = store().await;
     let org = OrgName::new("seven30").unwrap();

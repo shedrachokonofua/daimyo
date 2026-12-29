@@ -1592,7 +1592,7 @@ The table is append-only: the application roles hold only `SELECT` and `INSERT` 
 
 The `resource` of an audit row is the audited resource's path in the form `orgs/<org>/<kind>/<id>`, the form Cedar sees. File and memory rows are written in that form, and every file and memory write or delete names its operation in `detail.op`.
 
-A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm>/<dd>.jsonl.zst` (JSON Lines compressed with zstd; days exported before 2026-12-01 are plain `.jsonl`) and verifies the day's segment against the last hash before it. Every replica runs the job; each (org, day) export holds a transaction-scoped advisory lock and records itself in `audit_exports`, so exactly one replica writes each day and the others skip it.
+A daily job at 00:15 UTC exports the previous day's records to `audit/<yyyy>/<mm>/<dd>.jsonl.zst` (JSON Lines compressed with zstd; days exported before 2026-12-01 are plain `.jsonl`) and verifies the day's segment against the last hash before it. Every replica runs the job; each (org, day) export holds a transaction-scoped advisory lock and records itself in `audit_exports`, so exactly one replica writes each day and the others skip it. An export holds one page of rows at a time, verifies and compresses it, then reads the next page, so only the compressed archive grows with the day. A compressed archive over 512 MiB fails the export before the upload, and the day stays unexported.
 
 ### 15.3 Quality loop (v1 subset)
 

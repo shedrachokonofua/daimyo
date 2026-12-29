@@ -671,31 +671,79 @@ pub async fn list_day(
     Ok(rows)
 }
 
-/// Lists one UTC day's **linked** records for an org in chain (`seq`) order.
+/// One UTC day's **linked** records of an org, read in chain (`seq`) order a
+/// [`VERIFY_PAGE`] at a time, so a reader holds one page whatever the day's
+/// size.
 ///
-/// Daily export uses this after [`claim_export`] has confirmed no unlinked rows
-/// exist on or before `day`.
-pub async fn list_linked_day(
-    conn: &mut PgConnection,
-    org: &OrgName,
-    day: NaiveDate,
-) -> Result<Vec<AuditRow>> {
-    let (start, end) = day_bounds(day);
-    let rows: Vec<AuditRow> = sqlx::query_as(
-        r#"
-        SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
-               policy_ids, request_id, detail, prev_hash, hash
-        FROM audit
-        WHERE org_id = $1 AND seq IS NOT NULL AND ts >= $2 AND ts < $3
-        ORDER BY seq ASC
-        "#,
-    )
-    .bind(org.as_str())
-    .bind(start)
-    .bind(end)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows)
+/// [`Self::open`] fixes the day's `seq` range. Linked rows never change, and a
+/// later link takes a higher `seq`, so the pages are one consistent set.
+pub struct LinkedDay {
+    org: OrgName,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    /// `seq` of the last row already returned.
+    after: i64,
+    /// The day's highest `seq`.
+    last: i64,
+}
+
+impl LinkedDay {
+    /// Opens `org`'s `day`. Daily export uses this after [`claim_export`] has
+    /// confirmed no unlinked rows exist on or before `day`.
+    pub async fn open(conn: &mut PgConnection, org: &OrgName, day: NaiveDate) -> Result<Self> {
+        let (start, end) = day_bounds(day);
+        // `seq + 0` keeps the planner on the (org_id, ts) index, which reads
+        // only this day. Plain min(seq) walks the org's whole history in seq
+        // order until it reaches the day.
+        let (first, last): (Option<i64>, Option<i64>) = sqlx::query_as(
+            r#"
+            SELECT min(seq + 0), max(seq + 0) FROM audit
+            WHERE org_id = $1 AND seq IS NOT NULL AND ts >= $2 AND ts < $3
+            "#,
+        )
+        .bind(org.as_str())
+        .bind(start)
+        .bind(end)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(Self {
+            org: org.clone(),
+            start,
+            end,
+            after: first.map_or(0, |seq| seq - 1),
+            last: last.unwrap_or(0),
+        })
+    }
+
+    /// The next records of the day, or an empty page after the last one.
+    pub async fn next_page(&mut self, conn: &mut PgConnection) -> Result<Vec<AuditRow>> {
+        // A page seeks `audit_org_seq_idx` to where the previous one ended.
+        // The `ts` filter drops the rows of a neighbouring day that were
+        // linked inside this day's `seq` range.
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            r#"
+            SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
+                   policy_ids, request_id, detail, prev_hash, hash
+            FROM audit
+            WHERE org_id = $1 AND seq IS NOT NULL AND seq > $2 AND seq <= $3
+              AND ts >= $4 AND ts < $5
+            ORDER BY seq ASC
+            LIMIT $6
+            "#,
+        )
+        .bind(self.org.as_str())
+        .bind(self.after)
+        .bind(self.last)
+        .bind(self.start)
+        .bind(self.end)
+        .bind(VERIFY_PAGE)
+        .fetch_all(&mut *conn)
+        .await?;
+        if let Some(seq) = rows.last().and_then(|row| row.seq) {
+            self.after = seq;
+        }
+        Ok(rows)
+    }
 }
 
 /// Counts unlinked audit rows (`seq IS NULL`) for `org`.
@@ -740,75 +788,66 @@ pub fn verify(rows: &[AuditRow]) -> std::result::Result<(), ChainBreak> {
 /// at the org's first record. Reports the first record that does not link, as
 /// its index in `rows` and its `audit.id`.
 pub fn verify_from(rows: &[AuditRow], prev_hash: &str) -> std::result::Result<(), ChainBreak> {
-    verify_segment(rows, prev_hash, None).map(|_| ())
+    ChainVerifier::new(prev_hash).verify(rows)
 }
 
-/// Verifies a slice of rows anchored on `prev_hash`, optionally enforcing the
-/// starting `seq` (`expected_seq`). Returns `(linked_checked, next_prev_hash, next_seq)`.
-fn verify_segment(
-    rows: &[AuditRow],
-    prev_hash: &str,
-    mut expected_seq: Option<i64>,
-) -> std::result::Result<(usize, String, Option<i64>), ChainBreak> {
-    let mut prev_hash = prev_hash.to_owned();
-    let mut seen_unlinked = false;
-    let mut linked = 0_usize;
+/// Verifies a chain segment handed over in consecutive pages, so the whole
+/// segment never has to be in memory.
+pub struct ChainVerifier {
+    /// The `hash` the next linked record must name.
+    prev_hash: String,
+    /// The `seq` the next linked record must hold, once known.
+    next_seq: Option<i64>,
+    seen_unlinked: bool,
+    /// Rows of the pages already verified.
+    seen: usize,
+}
 
-    for (index, row) in rows.iter().enumerate() {
-        match (row.seq, row.prev_hash.as_deref(), row.hash.as_deref()) {
-            (None, None, None) => {
-                seen_unlinked = true;
-                continue;
-            }
-            (Some(seq), Some(row_prev), Some(row_hash)) => {
-                if seen_unlinked {
-                    return Err(ChainBreak::Broken {
-                        index,
-                        id: row.id,
-                        reason: "linked record appears after an unlinked record",
-                    });
-                }
-                if let Some(exp) = expected_seq {
-                    if seq != exp {
-                        return Err(ChainBreak::Broken {
-                            index,
-                            id: row.id,
-                            reason: "seq is not contiguous",
-                        });
-                    }
-                    expected_seq = Some(exp + 1);
-                } else {
-                    expected_seq = Some(seq + 1);
-                }
-                if row_prev != prev_hash {
-                    return Err(ChainBreak::Broken {
-                        index,
-                        id: row.id,
-                        reason: "prev_hash does not match the previous record",
-                    });
-                }
-                let expected = chain_hash(row_prev, &canonical_record(&row_shape_of(row)));
-                if row_hash != expected {
-                    return Err(ChainBreak::Broken {
-                        index,
-                        id: row.id,
-                        reason: "hash does not match the record",
-                    });
-                }
-                prev_hash = row_hash.to_owned();
-                linked += 1;
-            }
-            _ => {
-                return Err(ChainBreak::Broken {
-                    index,
-                    id: row.id,
-                    reason: "record has incomplete chain link metadata",
-                });
-            }
+impl ChainVerifier {
+    /// A verifier for a segment anchored on `prev_hash`, as [`verify_from`].
+    pub fn new(prev_hash: &str) -> Self {
+        Self {
+            prev_hash: prev_hash.to_owned(),
+            next_seq: None,
+            seen_unlinked: false,
+            seen: 0,
         }
     }
 
-    Ok((linked, prev_hash, expected_seq))
+    /// Checks the next page. A break's index counts from the segment's first
+    /// row, whichever page it falls in. Stop at the first break.
+    pub fn verify(&mut self, rows: &[AuditRow]) -> std::result::Result<(), ChainBreak> {
+        for (index, row) in rows.iter().enumerate() {
+            let broken = |reason| ChainBreak::Broken {
+                index: self.seen + index,
+                id: row.id,
+                reason,
+            };
+            match (row.seq, row.prev_hash.as_deref(), row.hash.as_deref()) {
+                (None, None, None) => self.seen_unlinked = true,
+                (Some(seq), Some(row_prev), Some(row_hash)) => {
+                    if self.seen_unlinked {
+                        return Err(broken("linked record appears after an unlinked record"));
+                    }
+                    if self.next_seq.is_some_and(|expected| seq != expected) {
+                        return Err(broken("seq is not contiguous"));
+                    }
+                    self.next_seq = Some(seq + 1);
+                    if row_prev != self.prev_hash {
+                        return Err(broken("prev_hash does not match the previous record"));
+                    }
+                    let expected = chain_hash(row_prev, &canonical_record(&row_shape_of(row)));
+                    if row_hash != expected {
+                        return Err(broken("hash does not match the record"));
+                    }
+                    row_hash.clone_into(&mut self.prev_hash);
+                }
+                _ => return Err(broken("record has incomplete chain link metadata")),
+            }
+        }
+        self.seen += rows.len();
+        Ok(())
+    }
 }
 
 /// The `hash` of the org's linked record at exact chain sequence `seq`.
@@ -865,10 +904,12 @@ pub async fn last_hash_before(
 /// names the same position whichever page the break falls in.
 pub async fn verify_org(conn: &mut PgConnection, org: &OrgName) -> Result<ChainReport> {
     let unlinked = count_unlinked(conn, org).await?;
-    let mut prev_hash = GENESIS_PREV_HASH.to_owned();
+    // The org's chain starts at `seq = 1`, so a missing first record breaks it.
+    let mut chain = ChainVerifier {
+        next_seq: Some(1),
+        ..ChainVerifier::new(GENESIS_PREV_HASH)
+    };
     let mut after_seq = 0_i64;
-    let mut expected_seq = 1_i64;
-    let mut seen = 0_usize;
     loop {
         let rows: Vec<AuditRow> = sqlx::query_as(
             r#"
@@ -887,30 +928,20 @@ pub async fn verify_org(conn: &mut PgConnection, org: &OrgName) -> Result<ChainR
         .await?;
         let Some(last) = rows.last() else {
             return Ok(ChainReport {
-                records: seen as u64,
+                records: chain.seen as u64,
                 unlinked,
                 broken: None,
             });
         };
-        match verify_segment(&rows, &prev_hash, Some(expected_seq)) {
-            Ok((checked, next_hash, next_seq)) => {
-                seen += checked;
-                after_seq = last.seq.expect("query filters seq IS NOT NULL");
-                expected_seq = next_seq.unwrap_or(after_seq + 1);
-                prev_hash = next_hash;
-            }
-            Err(ChainBreak::Broken { index, id, reason }) => {
-                return Ok(ChainReport {
-                    records: (seen + index + 1) as u64,
-                    unlinked,
-                    broken: Some(ChainBreak::Broken {
-                        index: seen + index,
-                        id,
-                        reason,
-                    }),
-                });
-            }
+        if let Err(broken) = chain.verify(&rows) {
+            let ChainBreak::Broken { index, .. } = &broken;
+            return Ok(ChainReport {
+                records: *index as u64 + 1,
+                unlinked,
+                broken: Some(broken),
+            });
         }
+        after_seq = last.seq.expect("query filters seq IS NOT NULL");
     }
 }
 

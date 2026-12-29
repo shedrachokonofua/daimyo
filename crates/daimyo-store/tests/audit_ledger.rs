@@ -82,6 +82,25 @@ fn record(org: &str, action: &str) -> AuditRecord {
     }
 }
 
+/// Every page of `org`'s linked records on `day`.
+async fn linked_day(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    day: chrono::NaiveDate,
+) -> Vec<audit::AuditRow> {
+    let mut cursor = audit::LinkedDay::open(conn, org, day)
+        .await
+        .expect("open day");
+    let mut rows = Vec::new();
+    loop {
+        let page = cursor.next_page(conn).await.expect("page");
+        if page.is_empty() {
+            return rows;
+        }
+        rows.extend(page);
+    }
+}
+
 #[tokio::test]
 async fn chain_links_across_appends() {
     let (_db, owner_url) = fresh_database().await;
@@ -200,9 +219,7 @@ async fn an_orgs_chain_and_anchor_ignore_the_other_orgs_records() {
     audit::link_all_on(&mut conn).await.expect("link second");
 
     let org = OrgName::new("middle").unwrap();
-    let rows = audit::list_linked_day(&mut conn, &org, Utc::now().date_naive())
-        .await
-        .expect("list linked");
+    let rows = linked_day(&mut conn, &org, Utc::now().date_naive()).await;
     assert_eq!(rows.len(), 2);
     let first = &rows[0];
     let second = &rows[1];
@@ -211,6 +228,16 @@ async fn an_orgs_chain_and_anchor_ignore_the_other_orgs_records() {
         Some(audit::GENESIS_PREV_HASH),
         "an org's first record starts its own chain"
     );
+    let mut tampered = second.clone();
+    tampered.action = "task::forged".to_owned();
+    let mut chain = audit::ChainVerifier::new(audit::GENESIS_PREV_HASH);
+    chain
+        .verify(std::slice::from_ref(first))
+        .expect("first page");
+    let audit::ChainBreak::Broken { index, .. } = chain
+        .verify(std::slice::from_ref(&tampered))
+        .expect_err("second page breaks");
+    assert_eq!(index, 1);
     assert_eq!(
         second.prev_hash, first.hash,
         "the next record follows the org's own newest one"
@@ -391,9 +418,7 @@ async fn rollback_leaves_no_row_and_no_seq_gap() {
 
     audit::link_org_on(&mut conn, &org).await.expect("link");
 
-    let rows = audit::list_linked_day(&mut conn, &org, Utc::now().date_naive())
-        .await
-        .expect("list linked");
+    let rows = linked_day(&mut conn, &org, Utc::now().date_naive()).await;
     assert_eq!(rows.len(), 2, "rolled-back rows left nothing behind");
     assert_eq!(rows[0].id, first.id);
     assert_eq!(rows[0].seq, Some(1));
@@ -466,9 +491,7 @@ async fn late_commit_smaller_id_links_with_higher_seq() {
         .expect("link batch 2");
     assert_eq!(linked_2, 1);
 
-    let rows = audit::list_linked_day(&mut linker, &org, Utc::now().date_naive())
-        .await
-        .expect("list linked");
+    let rows = linked_day(&mut linker, &org, Utc::now().date_naive()).await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, row_b.id);
     assert_eq!(rows[0].seq, Some(1));
@@ -1166,9 +1189,7 @@ async fn migration_preserves_v1_rehashed_and_v2_chains_and_byte_identical_export
         );
 
         // Verify v2 hashes are completely unchanged and export JSONL is byte-identical.
-        let rows = audit::list_linked_day(&mut conn, &v2org, day)
-            .await
-            .expect("list linked day");
+        let rows = linked_day(&mut conn, &v2org, day).await;
         assert_eq!(rows.len(), 3);
         let mut actual_jsonl = String::new();
         for (idx, (row, (exp_id, exp_prev, exp_hash))) in

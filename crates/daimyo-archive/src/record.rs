@@ -228,7 +228,7 @@ pub const JSONL_ZST: &str = "jsonl.zst";
 
 /// The zstd level archived JSON Lines are written at: most of level 19's
 /// ratio on event text at a fraction of its CPU.
-const JSONL_ZSTD_LEVEL: i32 = 9;
+pub(crate) const JSONL_ZSTD_LEVEL: i32 = 9;
 
 /// `text`, JSON Lines, compressed as the archive stores it.
 pub(crate) fn compress_jsonl(text: &str) -> std::io::Result<bytes::Bytes> {
