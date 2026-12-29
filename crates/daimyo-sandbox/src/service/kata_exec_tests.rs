@@ -1134,6 +1134,61 @@ async fn unmarked_slots_and_old_binaries_report_nothing_and_save() {
     assert_eq!(w.report().await, None);
 }
 
+impl Workspace {
+    /// Releases the closed member's slot, then lets the member come back.
+    async fn release_and_return(&self) {
+        self.exec("UPDATE sessions SET state='closed' WHERE id=$1")
+            .await;
+        self.service.sweep_swarm_pods().await.unwrap();
+        let slot = held(&self.store).await;
+        assert_eq!(slot.state, slots::SlotState::Free);
+        assert_eq!(slot.save_failures, 0);
+        self.exec("UPDATE sessions SET state='hot' WHERE id=$1")
+            .await;
+    }
+}
+
+/// The control for `emptied_volume_cannot_replace_saved_version_at_release` and
+/// `a_loss_found_at_release_reaches_the_member_and_nobody_else`: the same steps
+/// on a slot without a marker. Nothing checks that slot, so the save of the
+/// emptied volume replaces the version and the saved file is gone.
+#[tokio::test]
+async fn control_without_a_marker_a_save_after_emptying_loses_the_saved_file() {
+    for release in [false, true] {
+        let w = Workspace::new().await;
+        std::fs::write(w.kata.dir.path().join("old-binary"), "").unwrap();
+        w.seed(false).await;
+        assert_eq!(w.slot().await.marker_binding, None);
+        let before = w.committed().await;
+        assert!(before.is_some());
+        w.kata.empty();
+        if release {
+            w.release_and_return().await;
+        } else {
+            w.save().await;
+        }
+        let after = w.committed().await;
+        assert!(after.is_some());
+        assert_ne!(after, before, "release: {release}");
+        assert_eq!(w.report().await, None, "release: {release}");
+        if !release {
+            w.release_and_return().await;
+            assert_eq!(w.committed().await, after);
+        }
+        // The new binding restores the committed version into a reset folder.
+        assert_eq!(w.read("pkg/a.txt").await, Reply::NotFound);
+        assert_eq!(w.read("pkg/b.txt").await, Reply::NotFound);
+        assert_eq!(w.report().await, None, "release: {release}");
+        // That restore does bring back what a version holds.
+        let pkg = w.kata.work().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("a.txt"), "saved").unwrap();
+        w.release_and_return().await;
+        w.kata.empty();
+        assert_eq!(w.read("pkg/a.txt").await, saved());
+    }
+}
+
 #[tokio::test]
 async fn a_job_poll_finds_the_loss_and_settles_the_job_as_lost() {
     let w = Workspace::new().await;

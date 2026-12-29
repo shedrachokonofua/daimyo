@@ -258,7 +258,13 @@ A VM restart can empty a slot volume. A container restart keeps it.
   A failed or interrupted reset is retried without a save or a marker check,
   so it reports no loss.
 - **No marker.** Slots prepared before the rollout, and pods with an older
-  `daimyo-exec`, behave as before.
+  `daimyo-exec`, behave as before. An emptied slot without a marker therefore
+  loses saved files. The next turn-end sync or release saves the emptied folder
+  as a new committed version and records no loss. A restore of that version
+  does not bring the saved file back. This also applies to slots prepared
+  before the rollout, until they are prepared again with a marker. The test
+  `control_without_a_marker_a_save_after_emptying_loses_the_saved_file` shows
+  it on a slot without a marker on the current code.
 
 ## Calls
 
