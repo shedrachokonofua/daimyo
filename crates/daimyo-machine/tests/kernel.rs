@@ -1611,7 +1611,7 @@ fn a_strict_handler_reads_the_fields_of_a_board_refusal() {
     let errors = |field: &str| {
         let def: MachineDef = serde_json::from_value(json!({
             "version": 2, "maxLifetime": "1h", "initial": "watch",
-            "states": {"watch": {"on": [{
+            "states": {"watch": {"timeout": {"after":"1m", "to":"watch"}, "on": [{
                 "event": {"kind": "board", "name": "effectFailed"},
                 "assign": {"last": format!("event.payload.refusal.{field}")}
             }]}}
