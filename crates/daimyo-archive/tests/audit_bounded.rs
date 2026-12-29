@@ -91,6 +91,8 @@ fn peak_resident_bytes() -> u64 {
 /// Seeds the day, links it with the real linker, and returns what its archive
 /// must hold.
 async fn seed(owner: &mut PgConnection, org: &OrgName, start: DateTime<Utc>) -> Contents {
+    // A non-empty `hash` on an unlinked row says its event is already in the
+    // outbox, so the linker does not build 1.2 million of them.
     for first in (0..RECORDS).step_by(SEED_BATCH as usize) {
         sqlx::query(
             "INSERT INTO audit (org_id, ts, principal, action, resource, decision, \
@@ -98,7 +100,7 @@ async fn seed(owner: &mut PgConnection, org: &OrgName, start: DateTime<Utc>) -> 
              SELECT $1, $2 + n * interval '1 microsecond', 'user:shdrch', 'tool::invoke', \
              'agents/marrow/tasks/' || n, 'allow', ARRAY['policy-allow-tools'], md5(n::text), \
              jsonb_build_object('call', md5('call' || n), 'note', repeat('audit detail ', 20)), \
-             '', '', 2 \
+             '', 'seeded', 2 \
              FROM generate_series($3::bigint, $4::bigint) AS n",
         )
         .bind(org.as_str())
@@ -109,6 +111,12 @@ async fn seed(owner: &mut PgConnection, org: &OrgName, start: DateTime<Utc>) -> 
         .await
         .expect("seed");
     }
+    // Without statistics for the rows just inserted, the linker's batch query
+    // can scan the whole table for every batch.
+    sqlx::query("ANALYZE audit")
+        .execute(&mut *owner)
+        .await
+        .expect("analyze");
     let linked = audit::link_all_on(owner).await.expect("link");
     assert_eq!(linked as i64, RECORDS);
     sqlx::query("ANALYZE audit")
