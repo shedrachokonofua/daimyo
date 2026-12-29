@@ -210,6 +210,34 @@ service's readiness result does not imply exit; nonzero command exits remain
 failed jobs with retained output. Parent reply completion waits for the root
 execution signal, not an event channel that background children still hold.
 
+## Restricted Git writes
+
+A Git write grant can set `refs`, `expectedOldSha` or `allowPushOptions:
+false`. The runner that holds the run enforces these on every push, before any
+byte reaches the forge. It can also prove a fast-forward from the pushed
+commits, but the compiler still rejects `fastForwardOnly` grants for every
+runtime.
+
+`/healthz` lists what a runner enforces in `gitRestrictions`: `refs`,
+`expectedOldSha`, `fastForwardOnly`, `allowPushOptions`. A missing field means
+none. The server checks each restriction that a grant sets:
+
+- A launch or resume sends a restricted grant only to a runner that lists all
+  its restrictions, and tries the next runner otherwise. A live grant refresh
+  checks the run's own runner first. Each admitted launch logs `restricted git
+  grant admitted` with the agent, workload, runner and restriction names.
+- A task or session submission is refused (`scoped_git_unsupported_runtime`)
+  when no runner lists the restrictions. The detail names the missing ones.
+- The Agent is `Ready=False` (`GitRestrictionUnsupported`) in the same case.
+  The controller checks again every 30 seconds, so it recovers without an
+  edit.
+
+During a rolling upgrade, old and new servers and runners can run together. A
+new server never sends a restricted grant to an old runner. An old server
+refuses restricted grants on molecule itself. Unrestricted grants are not
+affected. While only some runners are new, restricted runs use those alone, so
+expect them to wait when those runners are full.
+
 ## Sizing
 
 Per runner, `molecule.maxRuns` (default 32) bounds the runs it holds at once
@@ -234,9 +262,11 @@ kubectl -n daimyo-system get pod <release>-daimyo-molecule-0 \
   -o jsonpath='{.status.conditions}'   # Ready via GET /healthz
 ```
 
-`/healthz` answers `{"bootId": "<ulid>", "agents": ["sha256:<hex>", …]}`:
-each runner boot mints a new boot id, and `agents` lists the agent components
-the runner holds, which must include `molecule.agentComponent`.
+`/healthz` answers `{"bootId": "<ulid>", "agents": ["sha256:<hex>", …],
+"gitRestrictions": ["refs", …]}`: each runner boot mints a new boot id,
+`agents` lists the agent components the runner holds, which must include
+`molecule.agentComponent`, and `gitRestrictions` is described under
+[Restricted Git writes](#restricted-git-writes).
 The headless Service publishes only ready pods
 (`publishNotReadyAddresses: false`), so
 `kubectl -n daimyo-system get endpoints <release>-daimyo-molecule` is the live

@@ -84,7 +84,9 @@ uses the effect's journal position, so two effects sharing a name or a
 correlation still get separate receipts. Retry attempts produce no receipt.
 Success sets `ok` to true and `error` to null. Exhaustion sets `ok` to false,
 `result` to null and `error` to `{"code":"retries_exhausted","attempts":5}`
-for the current five-attempt limit. The event inherits the causal hop budget
+for the current five-attempt limit. A board item refused as invalid instead
+gets `{"code":"refused","attempts":1,"refusal":{…}}`
+([board requests](execution-history.md)). The event inherits the causal hop budget
 and the triggering trust level.
 
 Use non-secret identifiers. Names use 1–128 ASCII letters, digits or
