@@ -740,27 +740,14 @@ impl Supervisor {
             if let Err(err) = self.confirm_claim().await {
                 return Err(self.finish_if_ended(&handle, err).await);
             }
-            if let Some(full_grants) = full_grants_if_scoped.as_ref() {
-                let supported = self
-                    .deps
-                    .backend
-                    .sidecar_supports_scoped_git(&handle)
-                    .await
-                    .unwrap_or(false);
-                if !supported {
-                    let _ = self.deps.backend.finish(&handle).await;
-                    self.revoke_minted_set(&minted.id).await;
-                    return self
-                        .fail_start("sidecar does not advertise scoped-git-writes capability")
-                        .await;
-                }
-                if let Err(err) = self.deps.backend.replace_grants(&handle, full_grants).await {
-                    let _ = self.deps.backend.finish(&handle).await;
-                    self.revoke_minted_set(&minted.id).await;
-                    return self
-                        .fail_start(format!("installing scoped git grants failed: {err}"))
-                        .await;
-                }
+            if let Some(full_grants) = full_grants_if_scoped.as_ref()
+                && let Err(err) = self.deps.install_scoped_grants(&handle, full_grants).await
+            {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.revoke_minted_set(&minted.id).await;
+                return self
+                    .fail_start(format!("installing scoped git grants failed: {err}"))
+                    .await;
             }
             // Where a launch that reached readiness spent its time (§15.4): the
             // backend reports its own stages, and these two bracket them.

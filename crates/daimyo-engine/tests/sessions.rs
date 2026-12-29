@@ -244,7 +244,7 @@ impl Harness {
                 Url::parse("http://daimyo.test").unwrap(),
                 Url::parse("http://git.test").unwrap(),
             )),
-            Arc::new(StaticSecrets::new()),
+            Arc::new(StaticSecrets::new().insert("orgs/seven30/gitlab", "token", "fixture")),
         ));
         cleanup.start_worker(broker.clone(), store.share());
         let cfg = EngineConfig {
@@ -5295,6 +5295,11 @@ async fn a_session_that_went_cold_is_supervised_again_by_the_same_engine() {
 /// How [`FlakyBackend`] misbehaves.
 #[derive(Clone, Copy)]
 enum Flake {
+    /// The first scoped write check gets no reply. No grants were installed.
+    ProbeTimeout,
+    ProbeTeardownFails,
+    ProbeRefused,
+    InstallUncertain,
     /// Every start is refused until [`FlakyBackend::free_quota`], as a full
     /// ResourceQuota refuses a pod.
     QuotaRejected,
@@ -5424,6 +5429,9 @@ impl Backend for FlakyBackend {
         self.inner.read_grants(handle).await
     }
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        if matches!(self.flake, Flake::ProbeTeardownFails) {
+            return Err(LaunchError::ExecTimeout(Duration::from_secs(2)));
+        }
         self.inner.finish(handle).await
     }
     async fn exec_in_sidecar(
@@ -5458,12 +5466,72 @@ impl Backend for FlakyBackend {
         }
         Ok(output)
     }
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        if self.flakes_now(Flake::ProbeTimeout) || self.flakes_now(Flake::ProbeTeardownFails) {
+            return Err(LaunchError::ExecTimeout(Duration::from_secs(2)));
+        }
+        if matches!(self.flake, Flake::ProbeRefused) {
+            return Ok(false);
+        }
+        self.inner.sidecar_supports_scoped_git(handle).await
+    }
+
     async fn replace_grants(
         &self,
         handle: &Handle,
         grants: &daimyo_types::grants::GrantsFile,
     ) -> Result<(), LaunchError> {
+        if grants.has_scoped_git_write() {
+            assert!(!matches!(self.flake, Flake::ProbeRefused));
+            if self.flakes_now(Flake::InstallUncertain) {
+                return Err(LaunchError::GrantsDeliveryUncertain(Box::new(
+                    LaunchError::ExecTimeout(Duration::from_secs(2)),
+                )));
+            }
+        }
         self.inner.replace_grants(handle, grants).await
+    }
+}
+
+#[tokio::test]
+async fn only_an_unanswered_scoped_git_probe_retries_the_queued_turn() {
+    for (failure, state, attempts) in [
+        (Flake::ProbeTimeout, TaskState::Succeeded, 2),
+        (Flake::ProbeRefused, TaskState::Failed, 1),
+        (Flake::ProbeTeardownFails, TaskState::Failed, 1),
+        (Flake::InstallUncertain, TaskState::Failed, 1),
+    ] {
+        let git: GrantSpec = serde_json::from_value(json!({
+            "name": "repo",
+            "git": {
+                "repo": "seven30/sample", "access": "write",
+                "refs": ["refs/heads/cicada/*"], "allowPushOptions": false
+            }
+        }))
+        .unwrap();
+        let harness = Harness::with_grants(
+            Duration::from_secs(600),
+            Duration::from_secs(86400),
+            5,
+            vec![git],
+        )
+        .await;
+        let backend = FlakyBackend::new(failure);
+        let deps = deps_with(&harness, backend.clone(), false).await;
+        let created = Sessions::new(deps.clone())
+            .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+            .await
+            .unwrap();
+        let (engine, shutdown) = start(deps);
+        let turns = until_turn(&harness, &created.id, |turn| {
+            numbered(turn, 1) && turn.state.is_terminal()
+        })
+        .await;
+        shutdown.cancel();
+        engine.await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].state, state);
+        assert_eq!(backend.starts(), attempts);
     }
 }
 

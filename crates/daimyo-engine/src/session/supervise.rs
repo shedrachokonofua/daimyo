@@ -2134,30 +2134,30 @@ impl Guard {
                 .await?;
             return Ok(None);
         }
-        if let Some(full_grants) = full_grants_if_scoped {
-            let supported = self
-                .deps
-                .backend
-                .sidecar_supports_scoped_git(&handle)
-                .await
-                .unwrap_or(false);
-            if !supported {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.fail_start("sidecar does not advertise scoped-git-writes capability")
-                    .await?;
-                return Ok(None);
-            }
-            if let Err(err) = self
-                .deps
-                .backend
-                .replace_grants(&handle, &full_grants)
-                .await
+        if let Some(full_grants) = full_grants_if_scoped
+            && let Err(err) = self.deps.install_scoped_grants(&handle, &full_grants).await
+        {
+            // Only a failed probe or read is known to be pre-install.
+            // An uncertain delivery must never enter this retry path.
+            if self.failed + 1 < START_ATTEMPTS
+                && (err.is_transport()
+                    || matches!(
+                        err,
+                        daimyo_launcher::LaunchError::ExecTimeout(_)
+                            | daimyo_launcher::LaunchError::PodVanished(_)
+                    ))
             {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.fail_start(&format!("installing scoped git grants failed: {err}"))
-                    .await?;
-                return Ok(None);
+                self.row.pod_handle = Some(handle.0.clone());
+                if self.tear_down().await {
+                    return Err(format!("checking scoped git grants before launch: {err}"));
+                }
             }
+            // fail_start tears down the pod, including a second attempt if
+            // we could not confirm it stopped. Never relaunch on that path.
+            self.row.pod_handle = Some(handle.0);
+            self.fail_start(&format!("installing scoped git grants failed: {err}"))
+                .await?;
+            return Ok(None);
         }
         // The backend reported its own stages; these two bracket them, as
         // the task supervisor's do. A failed attempt records nothing, so
