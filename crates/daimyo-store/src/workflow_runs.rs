@@ -363,36 +363,16 @@ pub async fn claim_for_advance(
     limit: i64,
 ) -> Result<Vec<WorkflowRunRow>> {
     let rows = sqlx::query(r#"
-        WITH flagged AS (
-            SELECT id
-            FROM workflow_runs
-            WHERE needs_advance
-              AND lease_expires_at IS NULL
-              AND state IN ('pending', 'running')
-            ORDER BY id
-            FOR UPDATE SKIP LOCKED
-            LIMIT $3
-        ),
-        expired AS (
-            SELECT id
-            FROM workflow_runs
-            WHERE lease_expires_at IS NOT NULL
-              AND lease_expires_at < now()
-              AND state IN ('pending', 'running')
-            ORDER BY id
-            FOR UPDATE SKIP LOCKED
-            LIMIT $3
-        )
         UPDATE workflow_runs
         SET lease_owner = $1, lease_expires_at = $2, needs_advance = false,
             updated_at = now()
         WHERE id IN (
-            SELECT id FROM (
-                SELECT id FROM flagged
-                UNION ALL
-                SELECT id FROM expired
-            ) candidates
+            SELECT id
+            FROM workflow_runs
+            WHERE state IN ('pending', 'running')
+              AND ((needs_advance AND lease_expires_at IS NULL) OR lease_expires_at < now())
             ORDER BY id
+            FOR UPDATE SKIP LOCKED
             LIMIT $3
         )
         RETURNING id, org_id, project, workflow, generation, input, state, failure,
@@ -544,7 +524,8 @@ pub async fn next_sequence(conn: &mut PgConnection, id: &str) -> Result<i64> {
 /// Earliest claimable work, including flagged rows temporarily skipped by a lock.
 pub async fn next_advance_expiry(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> {
     Ok(sqlx::query_scalar(
-        "SELECT min(CASE WHEN needs_advance AND lease_expires_at IS NULL THEN now() ELSE lease_expires_at END) FROM workflow_runs WHERE state IN ('pending', 'running')",
+        "SELECT min(coalesce(lease_expires_at, now())) FROM workflow_runs
+         WHERE state IN ('pending', 'running') AND (needs_advance OR lease_expires_at IS NOT NULL)",
     )
     .fetch_one(conn)
     .await?)

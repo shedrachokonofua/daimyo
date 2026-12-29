@@ -242,7 +242,7 @@ async fn board_sweep_member_unavailable_binds_full_key_and_tolerates_malformed_t
 
 #[tokio::test]
 async fn workflow_claim_for_advance_claims_flagged_and_expired_runs_disjointly() {
-    let (_db, mut conn) = fresh().await;
+    let (db, mut conn) = fresh().await;
     for id in ["run-1", "run-2", "run-3"] {
         workflow_runs::insert(
             &mut conn,
@@ -281,16 +281,35 @@ async fn workflow_claim_for_advance_claims_flagged_and_expired_runs_disjointly()
     .await
     .unwrap();
 
-    let claimed = workflow_runs::claim_for_advance(
-        &mut conn,
-        "replica-a",
-        Utc::now() + Duration::minutes(1),
-        10,
-    )
-    .await
-    .unwrap();
-    let ids: Vec<&str> = claimed.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, vec!["run-1", "run-2"]);
+    let mut second = PgConnection::connect(&db.url).await.unwrap();
+    let mut first = conn.begin().await.unwrap();
+    let until = Utc::now() + Duration::minutes(1);
+    // A limit of one must lock one row, even when both kinds are ready.
+    let a = workflow_runs::claim_for_advance(&mut first, "a", until, 1)
+        .await
+        .unwrap();
+    let b = workflow_runs::claim_for_advance(&mut second, "b", until, 1)
+        .await
+        .unwrap();
+    assert_eq!((a.len(), b.len()), (1, 1));
+    assert_eq!(a[0].id, "run-1");
+    assert_eq!(b[0].id, "run-2");
+    first.commit().await.unwrap();
+    assert!(
+        workflow_runs::claim_for_advance(&mut conn, "a", until, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // The flag on the still-leased third run cannot wake the loop early.
+    assert_eq!(
+        workflow_runs::next_advance_expiry(&mut conn)
+            .await
+            .unwrap()
+            .unwrap()
+            .timestamp_micros(),
+        until.timestamp_micros()
+    );
 }
 
 #[tokio::test]
@@ -306,6 +325,7 @@ async fn new_hotspot_indexes_exist() {
         "machine_instances_active_v2_no_timeout",
         "session_job_deliveries_refused",
         "tasks_swarm_ended_at",
+        "workflow_runs_advance_candidates",
     ])
     .fetch_all(&mut conn)
     .await
@@ -317,6 +337,7 @@ async fn new_hotspot_indexes_exist() {
             "machine_instances_active_v2_no_timeout",
             "session_job_deliveries_refused",
             "tasks_swarm_ended_at",
+            "workflow_runs_advance_candidates",
         ]
     );
 }
