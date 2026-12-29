@@ -200,9 +200,11 @@ async fn an_orgs_chain_and_anchor_ignore_the_other_orgs_records() {
     audit::link_all_on(&mut conn).await.expect("link second");
 
     let org = OrgName::new("middle").unwrap();
-    let rows = audit::list_linked_day(&mut conn, &org, Utc::now().date_naive())
+    let mut day = audit::LinkedDay::open(&mut conn, &org, Utc::now().date_naive())
         .await
-        .expect("list linked");
+        .expect("open day");
+    let rows = day.next_page(&mut conn).await.expect("list linked");
+    assert!(day.next_page(&mut conn).await.expect("end").is_empty());
     assert_eq!(rows.len(), 2);
     let first = &rows[0];
     let second = &rows[1];
@@ -211,6 +213,16 @@ async fn an_orgs_chain_and_anchor_ignore_the_other_orgs_records() {
         Some(audit::GENESIS_PREV_HASH),
         "an org's first record starts its own chain"
     );
+    let mut tampered = second.clone();
+    tampered.action = "task::forged".to_owned();
+    let mut chain = audit::ChainVerifier::new(audit::GENESIS_PREV_HASH);
+    chain
+        .verify(std::slice::from_ref(first))
+        .expect("first page");
+    let audit::ChainBreak::Broken { index, .. } = chain
+        .verify(std::slice::from_ref(&tampered))
+        .expect_err("second page breaks");
+    assert_eq!(index, 1);
     assert_eq!(
         second.prev_hash, first.hash,
         "the next record follows the org's own newest one"
@@ -391,9 +403,11 @@ async fn rollback_leaves_no_row_and_no_seq_gap() {
 
     audit::link_org_on(&mut conn, &org).await.expect("link");
 
-    let rows = audit::list_linked_day(&mut conn, &org, Utc::now().date_naive())
+    let mut day = audit::LinkedDay::open(&mut conn, &org, Utc::now().date_naive())
         .await
-        .expect("list linked");
+        .expect("open day");
+    let rows = day.next_page(&mut conn).await.expect("list linked");
+    assert!(day.next_page(&mut conn).await.expect("end").is_empty());
     assert_eq!(rows.len(), 2, "rolled-back rows left nothing behind");
     assert_eq!(rows[0].id, first.id);
     assert_eq!(rows[0].seq, Some(1));
