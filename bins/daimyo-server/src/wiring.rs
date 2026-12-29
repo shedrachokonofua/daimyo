@@ -726,15 +726,17 @@ async fn start(
             }
         });
 
-        // Daily audit export at 00:15 UTC for the previous day (§15.2).
+        // Audit reconciliation at start and at 00:15 UTC each day (§15.2).
         let export_deps = deps.clone();
         let export_store = store.share();
         let export_storage = storage.clone();
+        let export_reconcile_from = config.audit_export.reconcile_from;
         spawn_supervised(tasks, "audit export", shutdown, move |shutdown| {
             let run = audit_export_loop(
                 export_deps.clone(),
                 export_store.share(),
                 export_storage.clone(),
+                export_reconcile_from,
                 shutdown,
             );
             async move {
@@ -1941,14 +1943,22 @@ async fn sweep_loop(
     Ok(())
 }
 
-/// Exports the previous UTC day's audit chain for every org at 00:15 UTC (§15.2).
+/// Reconciles each eligible audit day at start and at 00:15 UTC each day.
+///
+/// This is a supervised background task, so it cannot delay readiness. A
+/// shutdown ends it at the next org or day boundary.
 async fn audit_export_loop(
     deps: Arc<EngineDeps>,
     store: Store,
     storage: daimyo_archive::StorageConfig,
+    reconcile_from: Option<chrono::NaiveDate>,
     shutdown: CancellationToken,
 ) {
     loop {
+        export_window(&deps, &store, &storage, reconcile_from, &shutdown).await;
+        if shutdown.is_cancelled() {
+            break;
+        }
         let now = chrono::Utc::now();
         let next = next_0015_utc(now);
         tokio::select! {
@@ -1956,36 +1966,35 @@ async fn audit_export_loop(
             _ = shutdown.cancelled() => break,
             _ = tokio::time::sleep((next - now).to_std().unwrap_or(std::time::Duration::ZERO)) => {}
         }
-        if shutdown.is_cancelled() {
-            break;
-        }
-        let day = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
-        export_day(&deps, &store, &storage, day).await;
     }
 }
 
-/// Exports `day` for every known org, logging per-org failures.
-async fn export_day(
+/// Reconciles every day in the eligible window for every known org.
+async fn export_window(
     deps: &Arc<EngineDeps>,
     store: &Store,
     storage: &daimyo_archive::StorageConfig,
-    day: chrono::NaiveDate,
+    reconcile_from: Option<chrono::NaiveDate>,
+    shutdown: &CancellationToken,
 ) {
     let mut tx = match store.engine_tx().await {
         Ok(tx) => tx,
         Err(err) => {
-            tracing::warn!(error = %err, "audit export skipped: orgs unreadable");
+            tracing::warn!(error = %err, "audit reconciliation skipped: orgs unreadable");
             return;
         }
     };
     let orgs = match orgs::list(&mut tx).await {
         Ok(orgs) => orgs,
         Err(err) => {
-            tracing::warn!(error = %err, "audit export skipped: orgs unreadable");
+            tracing::warn!(error = %err, "audit reconciliation skipped: orgs unreadable");
             return;
         }
     };
     let _ = tx.commit().await;
+    // Settle first so the reports cover spend recorded just before midnight.
+    daimyo_engine::reconcile_provisional(deps, 5).await;
+    let days: Vec<_> = daimyo_archive::reconcile_days(chrono::Utc::now(), reconcile_from).collect();
     for row in orgs {
         let Ok(org) = OrgName::new(row.org_id.clone()) else {
             continue;
@@ -1999,17 +2008,11 @@ async fn export_day(
             .to_owned();
         let exporter =
             daimyo_archive::AuditExporter::new(daimyo_archive::ObjectStores::new(storage), bucket);
-        // Settle first so the export covers spend recorded just before midnight.
-        daimyo_engine::reconcile_provisional(deps, 5).await;
-        match exporter.export_day(store, &org, day).await {
-            Ok(Some(report)) => tracing::info!(
-                %org, day = %day, records = report.records, key = %report.key,
-                broken = ?report.broken, "audit day exported"
-            ),
-            Ok(None) => tracing::debug!(
-                %org, day = %day, "audit day already exported by another replica"
-            ),
-            Err(err) => tracing::warn!(%org, day = %day, error = %err, "audit export failed"),
+        for day in &days {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let _ = exporter.reconcile_day(store, &org, *day).await;
         }
     }
 }

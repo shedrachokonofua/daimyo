@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chrono::NaiveDate;
 use daimyo_config::{HarnessImages, RUNNER_AGENT};
 use daimyo_engine::EngineConfig;
 use daimyo_events::{NatsAuth, NatsTls, StreamPolicy};
@@ -45,6 +46,9 @@ pub struct Config {
     /// S3-compatible object storage holding archives, artifacts and audit exports (Q5).
     #[serde(default)]
     pub storage: StorageSection,
+    /// Audit export recovery settings.
+    #[serde(default)]
+    pub audit_export: AuditExportSection,
     /// OpenTelemetry OTLP export (§15.4).
     #[serde(default)]
     pub otel: OtelSection,
@@ -534,6 +538,14 @@ pub struct GitSection {
     /// Email domain of per-agent identities; absent uses `daimyo.invalid`.
     #[serde(default)]
     pub identity_email_domain: Option<String>,
+}
+
+/// Audit export recovery settings.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct AuditExportSection {
+    /// Earliest day each pass reconciles; the last seven days still apply.
+    pub reconcile_from: Option<NaiveDate>,
 }
 
 /// S3-compatible object storage holding archives, artifacts and audit exports (Q5).
