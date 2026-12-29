@@ -272,22 +272,15 @@ fn call() -> daimyo_exec::proto::Request {
     serde_json::from_value(json!({"op": "glob", "pattern": "**"})).unwrap()
 }
 
-/// Starts a call in the background, as a runner's request to `replica`.
+/// Starts a call in the background, as a runner's request to `replica`. No test
+/// here pauses or advances the clock: a jump also expires the database pool's
+/// acquire timeout under a start that runs in the background, and fails it.
 fn ask(replica: &SandboxService, member: &Principal) -> tokio::task::JoinHandle<Option<Value>> {
     let (replica, member) = (replica.clone(), member.clone());
     tokio::spawn(async move {
         let answer = replica.swarm_sandbox_call(&member, call()).await;
         answer.err().and_then(|p| p.extra.get("queued").cloned())
     })
-}
-
-// Move only the current test's timer wheel, once the real database (or
-// fake kube API) confirms the waiter got there. Resume before doing I/O:
-// a paused, idle runtime also advances connection and request timeouts.
-async fn elapse(duration: Duration) {
-    tokio::time::pause();
-    tokio::time::advance(duration).await;
-    tokio::time::resume();
 }
 
 #[tokio::test]
@@ -298,7 +291,6 @@ async fn a_start_without_a_node_keeps_its_pod_until_there_is_room() {
     let calls = [world.replica(), world.replica()].map(|replica| ask(&replica, &member));
     world.until("no room", &["creating"], &[Some("node")]).await;
     assert!(calls.iter().all(|call| !call.is_finished()));
-    elapse(Duration::from_secs(20)).await; // request hold
     for call in calls {
         assert_eq!(
             call.await.unwrap(),
@@ -330,7 +322,6 @@ async fn a_start_sees_room_without_the_watch() {
         .await
         .expect("the watch must actually fail before room appears");
     world.cluster.lock().unwrap().room = true;
-    elapse(Duration::from_secs(5)).await; // API retry
     world.until("room", &["ready"], &[]).await;
 }
 
@@ -351,7 +342,6 @@ async fn starts_the_quota_refuses_go_in_order_without_a_wake() {
         .await;
     // Nothing in Daimyo tells of the quota change: only the backstop does.
     world.cluster.lock().unwrap().quota_full = false;
-    elapse(Duration::from_secs(10)).await; // quota backstop
     world.until("room", &["ready"; 2], &[]).await;
     let names: Vec<String> = world
         .sandboxes()
@@ -566,7 +556,6 @@ async fn org_quota_waits_in_queue_without_self_counting_and_reclaims_same_org_on
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!m2_call.is_finished());
-    elapse(Duration::from_secs(20)).await; // request hold
     assert_eq!(m2_call.await.unwrap(), Some(json!(true)));
 
     // Verify count_active_by_org excludes the waiting 'org' row (no self-counting deadlock).

@@ -1719,6 +1719,18 @@ pub(crate) mod tests {
         }
     }
 
+    // The server asks for a minute. Only a retry clamped to the appropriate
+    // budget can make a second request before the foreground deadline. A third
+    // request means the budget restarted or the retry woke too early.
+    fn queue_policy() -> WaitPolicy {
+        WaitPolicy {
+            reset_wait: Duration::from_secs(1),
+            placement_wait: Duration::from_secs(3),
+            max_retry_delay: Duration::from_secs(60),
+            ..fast_policy()
+        }
+    }
+
     #[tokio::test]
     async fn quarantined_slot_fails_immediately_without_waiting() {
         let (url, calls) = serve_raw(|_, _| {
@@ -1728,7 +1740,7 @@ pub(crate) mod tests {
                     "detail": "this session's member container slot 0 is quarantined: emfile: Error 24",
                     "quarantined": true,
                     "queued": true,
-                    "retry_after": 2,
+                    "retry_after": 60,
                 }),
             )
         })
@@ -1737,14 +1749,12 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap()
-            .with_wait_policy(fast_policy());
-        let started = Instant::now();
+            .with_wait_policy(queue_policy());
         let err = member
             .write_file(&ctx(), "a.txt", b"x".to_vec(), None)
             .await
             .unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(started.elapsed() < Duration::from_millis(200));
         assert!(err.to_string().contains("quarantined"), "{err}");
 
         // Direct call exposes typed retryable SandboxCallError.
@@ -1760,6 +1770,7 @@ pub(crate) mod tests {
             .unwrap_err()
             .downcast::<SandboxCallError>()
             .expect("typed error");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "neither call retries");
         assert_eq!(typed.kind, SandboxFailureKind::Quarantined);
         assert!(typed.retryable);
         assert_eq!(typed.status, Some(StatusCode::CONFLICT));
@@ -1772,7 +1783,7 @@ pub(crate) mod tests {
                 StatusCode::CONFLICT,
                 json!({
                     "detail": "workspace releasing",
-                    "retry_after": 2,
+                    "retry_after": 60,
                     "queued": true,
                 }),
             )
@@ -1782,15 +1793,16 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap()
-            .with_wait_policy(fast_policy());
+            .with_wait_policy(queue_policy());
         let started = Instant::now();
         let err = member
-            .call(
+            .call_with_deadline(
                 &Request::Read {
                     path: "a.txt".into(),
                     max_bytes: 16,
                 },
                 OP_TIMEOUT,
+                Some(started + Duration::from_secs(15)),
             )
             .await
             .unwrap_err()
@@ -1800,9 +1812,8 @@ pub(crate) mod tests {
         assert_eq!(err.kind, SandboxFailureKind::ResetTimeout);
         assert!(err.retryable);
         assert_eq!(err.status, Some(StatusCode::CONFLICT));
-        assert!(calls.load(Ordering::SeqCst) >= 2, "retried within budget");
-        assert!(elapsed >= Duration::from_millis(55), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(elapsed >= member.policy.reset_wait, "{elapsed:?}");
     }
 
     #[tokio::test]
@@ -1812,7 +1823,7 @@ pub(crate) mod tests {
                 StatusCode::CONFLICT,
                 json!({
                     "detail": "all 4 member containers of the swarm are in use; you are in line",
-                    "retry_after": 2,
+                    "retry_after": 60,
                     "queued": true,
                 }),
             )
@@ -1822,15 +1833,16 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap()
-            .with_wait_policy(fast_policy());
+            .with_wait_policy(queue_policy());
         let started = Instant::now();
         let err = member
-            .call(
+            .call_with_deadline(
                 &Request::Read {
                     path: "a.txt".into(),
                     max_bytes: 16,
                 },
                 OP_TIMEOUT,
+                Some(started + Duration::from_secs(15)),
             )
             .await
             .unwrap_err()
@@ -1839,9 +1851,8 @@ pub(crate) mod tests {
         let elapsed = started.elapsed();
         assert_eq!(err.kind, SandboxFailureKind::PlacementTimeout);
         assert!(err.retryable);
-        assert!(calls.load(Ordering::SeqCst) >= 2);
-        assert!(elapsed >= Duration::from_millis(110), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(elapsed >= member.policy.placement_wait, "{elapsed:?}");
     }
 
     #[tokio::test]

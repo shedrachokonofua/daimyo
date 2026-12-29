@@ -2234,45 +2234,37 @@ mod tests {
     async fn drain_retires_slow_runs_in_parallel_within_stop_deadline() {
         let tmp = TempDir::new("drain-parallel");
         let (pool, image) = make_test_pool(&tmp, 4, 0);
-        let mut runs = Vec::new();
         let mut cancel_rxs = Vec::new();
-        let mut holders = Vec::new();
+        let mut guards = Vec::new();
         for _ in 0..3 {
             let session = SessionId::generate();
             let mut spec = session_spec("personal", &session, None, None, None, None);
             spec.image = image.clone();
             let run = pool.create(spec).await.unwrap();
             let (_, cancel_rx) = run.insert_active_test_task("", [0u8; 32]).await;
-            let turn_lock = Arc::clone(run.turn_mutex());
-            let guard = turn_lock.lock_owned().await;
-            holders.push(tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                drop(guard);
-            }));
+            guards.push(Arc::clone(run.turn_mutex()).lock_owned().await);
             cancel_rxs.push(cancel_rx);
-            runs.push(run);
         }
 
-        // Serial retirement would take ~900 ms (3 x 300 ms); parallel finishes in ~330 ms.
-        let started = Instant::now();
-        pool.drain_with_budget(Duration::from_millis(30), Duration::from_millis(650), 3)
-            .await;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(650),
-            "expected parallel retirement under 650ms, took {elapsed:?}"
-        );
-        for (run, cancel_rx) in runs.iter().zip(cancel_rxs.iter()) {
-            assert!(*cancel_rx.borrow(), "each slow run must be canceled");
-            assert!(
-                pool.get(&run.workload).await.is_none(),
-                "retired run {} must be removed",
-                run.workload
-            );
-        }
-        for holder in holders {
-            holder.await.unwrap();
-        }
+        let draining = Arc::clone(&pool);
+        let drain = tokio::spawn(async move {
+            draining
+                .drain_with_budget(Duration::from_millis(30), Duration::from_secs(60), 3)
+                .await;
+        });
+        // Every run is canceled while every turn is still running. Serial
+        // retirement cancels the next run only once the one before it is done,
+        // and that one is waiting for its turn (up to CANCEL_GRACE + 10 s).
+        // The timeout only stops the test; it is shorter than that wait.
+        let all_canceled = futures::future::join_all(cancel_rxs.iter_mut().map(|rx| async move {
+            rx.wait_for(|canceled| *canceled).await.unwrap();
+        }));
+        tokio::time::timeout(Duration::from_secs(5), all_canceled)
+            .await
+            .expect("retirements run in parallel");
+        drop(guards);
+        drain.await.unwrap();
+        assert!(pool.runs.read().await.is_empty(), "retirement must finish");
     }
 
     #[tokio::test]
@@ -2289,14 +2281,15 @@ mod tests {
             guards.push(Arc::clone(run.turn_mutex()).lock_owned().await);
         }
 
-        let started = Instant::now();
         pool.drain_with_budget(Duration::from_millis(20), Duration::from_millis(150), 2)
             .await;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "drain must return promptly at stop deadline, took {elapsed:?}"
-        );
+        // Drain gave up at its stop deadline: both retirements are under way
+        // and neither has finished, as their turns are still running. A drain
+        // that waited for them would return with the runs gone.
+        let slots = pool.runs.read().await;
+        assert_eq!(slots.len(), 2, "drain must not wait for a hung retirement");
+        assert!(slots.values().all(|slot| matches!(slot, Slot::Retiring(_))));
+        drop(slots);
         drop(guards);
     }
 
