@@ -195,6 +195,12 @@ data:
     [storage]
     endpoint = {{ .Values.config.storage.endpoint | quote }}
     region = {{ .Values.config.storage.region | quote }}
+    {{- $auditExport := .Values.config.auditExport | default dict }}
+    {{- with ($auditExport.reconcileFrom | default "") }}
+
+    [audit_export]
+    reconcile_from = {{ . | quote }}
+    {{- end }}
 
     [otel]
     {{- with .Values.config.otel.endpoint }}

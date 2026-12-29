@@ -218,6 +218,9 @@ migrate:
   # -- Seconds a finished migrate Job is kept. A failed one keeps its pod (the
   # only place its error is logged) until then.
   ttlSecondsAfterFinished: 86400
+  storageCheck:
+    # -- Bucket for create-only storage check. Empty disables the check.
+    bucket: ""
 
 # -- Names of existing Secrets holding credentials. The chart creates only the
 # CNPG role Secrets (`secrets.postgresApi` / `postgresEngine`, `cnpg.enabled`);
@@ -430,6 +433,9 @@ config:
     endpoint: https://s3.home.shdr.ch
     # -- Signing region.
     region: us-east-1
+  auditExport:
+    # -- Earliest day each pass reconciles. Empty uses the last seven days.
+    reconcileFrom: ""
   # -- OpenTelemetry OTLP/HTTP export (§15.4); null stays local-only.
   otel:
     # -- OTLP/HTTP endpoint, e.g. `http://otel-collector:4318/v1/traces`.

@@ -47,7 +47,7 @@ pub struct Config {
     #[serde(default)]
     pub storage: StorageSection,
     /// Audit export recovery settings.
-    #[serde(default)]
+    #[serde(default, rename = "audit_export")]
     pub audit_export: AuditExportSection,
     /// OpenTelemetry OTLP export (§15.4).
     #[serde(default)]
@@ -545,6 +545,7 @@ pub struct GitSection {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct AuditExportSection {
     /// Earliest day each pass reconciles; the last seven days still apply.
+    #[serde(rename = "reconcile_from")]
     pub reconcile_from: Option<NaiveDate>,
 }
 

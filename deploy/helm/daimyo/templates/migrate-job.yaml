@@ -54,6 +54,52 @@ spec:
         # Job — and with it the install/upgrade — fails instead of hanging.
         {{- include "daimyo.waitForDbInitContainer" . | nindent 8 }}
         {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
+        {{- $storageCheck := .Values.migrate.storageCheck | default dict }}
+        {{- with ($storageCheck.bucket | default "") }}
+        - name: storage-check
+          image: {{ include "daimyo.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/daimyo/daimyo.toml
+            - storage-check
+            - --bucket
+            - {{ . | quote }}
+            - --image
+            - {{ include "daimyo.image" $ | quote }}
+          env:
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.secrets.s3 }}
+                  key: AWS_ACCESS_KEY_ID
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.secrets.s3 }}
+                  key: AWS_SECRET_ACCESS_KEY
+          volumeMounts:
+            - name: config
+              mountPath: /etc/daimyo
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+        {{- end }}
       containers:
         - name: migrate
           image: {{ include "daimyo.image" . }}

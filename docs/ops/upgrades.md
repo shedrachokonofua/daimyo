@@ -1,5 +1,9 @@
 # Upgrades
 
+## Audit storage check
+
+Set `migrate.storageCheck.bucket` to one audit bucket to run a create-only storage check before each database migration. The check writes `preflight/create-only/<UUID>`, requires the store to refuse a second write, and reads the first bytes back. A storage outage then blocks the upgrade. Leave the bucket empty to disable the check. To remove it, set `migrate.storageCheck.bucket` to an empty string and upgrade again.
+
 How a Daimyo release moves forward on a cluster. The chart is
 `deploy/helm/daimyo`; migrations live in `crates/daimyo-store/migrations` and
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
