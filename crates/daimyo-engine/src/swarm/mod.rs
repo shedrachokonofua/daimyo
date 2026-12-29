@@ -2190,22 +2190,30 @@ impl BoardRefusalCategory {
     }
 }
 
+impl BoardRefusal {
+    fn invalid_item(key: Option<&str>) -> Self {
+        Self {
+            category: BoardRefusalCategory::InvalidItem,
+            item_key: key.map(str::to_owned),
+            actual_bytes: None,
+            limit_bytes: None,
+        }
+    }
+}
+
 /// Runs a new item's request-only checks and names what they refuse.
 pub(crate) fn refuse_item(req: &CreateSwarmItem, key: Option<&str>) -> Option<BoardRefusal> {
-    let too_large = req.description.len() > MAX_ITEM_DESC_BYTES;
-    if !too_large && validate_item_request(req).is_ok() {
-        return None;
+    if req.description.len() > MAX_ITEM_DESC_BYTES {
+        return Some(BoardRefusal {
+            category: BoardRefusalCategory::ItemTooLarge,
+            item_key: key.map(str::to_owned),
+            actual_bytes: Some(req.description.len()),
+            limit_bytes: Some(MAX_ITEM_DESC_BYTES),
+        });
     }
-    Some(BoardRefusal {
-        category: if too_large {
-            BoardRefusalCategory::ItemTooLarge
-        } else {
-            BoardRefusalCategory::InvalidItem
-        },
-        item_key: key.map(str::to_owned),
-        actual_bytes: too_large.then_some(req.description.len()),
-        limit_bytes: too_large.then_some(MAX_ITEM_DESC_BYTES),
-    })
+    validate_item_request(req)
+        .is_err()
+        .then(|| BoardRefusal::invalid_item(key))
 }
 
 /// The request-only checks of a new item.

@@ -11294,7 +11294,9 @@ async fn a_refused_board_item_fails_once_and_names_the_item_and_its_size() {
         "enter":[
             {"requestBoard":{"title":"one","input":"data.big","name":"single","correlation":"'s'"}},
             {"requestBoardMany":{"name":"batch","items":"[{'key':'ok','title':'fine'},{'key':'first','title':'a','input':data.big},{'key':'second','title':'b','input':data.big}]"}},
-            {"requestBoard":{"title":format!("={long}"),"name":"titled"}}
+            {"requestBoard":{"title":format!("={long}"),"name":"titled"}},
+            {"requestBoard":{"title":"two","name":"blocked","blockedBy":"['not an id']"}},
+            {"requestBoardMany":{"name":"waiting","items":"[{'key':'third','title':'c','blockedBy':['not an id']}]"}}
         ],
         "on":[]
     }}}}))
@@ -11305,7 +11307,7 @@ async fn a_refused_board_item_fails_once_and_names_the_item_and_its_size() {
         .await
         .unwrap();
     let id = &machine.instance_id;
-    for _ in 0..7 {
+    for _ in 0..11 {
         daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
     }
     let too_large = |key: serde_json::Value| json!({"category":"item_too_large","itemKey":key,"actualBytes":66_000,"limitBytes":65_536});
@@ -11314,7 +11316,12 @@ async fn a_refused_board_item_fails_once_and_names_the_item_and_its_size() {
     let expected = [
         ("single", too_large(serde_json::Value::Null)),
         ("batch", too_large(json!("first"))),
-        ("titled", invalid),
+        ("titled", invalid.clone()),
+        ("blocked", invalid),
+        (
+            "waiting",
+            json!({"category":"invalid_item","itemKey":"third","actualBytes":null,"limitBytes":null}),
+        ),
     ];
     for (name, refusal) in &expected {
         let ended = inbox_items(&h, id, name).await;
@@ -11345,7 +11352,7 @@ async fn a_refused_board_item_fails_once_and_names_the_item_and_its_size() {
             .fetch_all(&mut db)
             .await
             .unwrap();
-    assert_eq!(effects, vec![("failed".to_owned(), 1); 3]);
+    assert_eq!(effects, vec![("failed".to_owned(), 1); 5]);
     assert!(
         h.swarms()
             .list_items(&h.owner(), &swarm.id, None, None)

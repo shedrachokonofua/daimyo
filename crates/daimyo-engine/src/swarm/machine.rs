@@ -832,11 +832,14 @@ pub(crate) async fn apply_effect(
                         .flatten()
                         .map(|id| {
                             id.as_str()
-                                .ok_or("requestBoard.blockedBy holds a non-string")?
-                                .parse::<SwarmItemId>()
-                                .map_err(|e| format!("requestBoard.blockedBy: {e}"))
+                                .and_then(|id| id.parse::<SwarmItemId>().ok())
+                                .ok_or_else(|| {
+                                    EffectError::Refused(BoardRefusal::invalid_item(
+                                        body["key"].as_str(),
+                                    ))
+                                })
                         })
-                        .collect::<Result<Vec<_>, String>>()?;
+                        .collect::<Result<Vec<_>, _>>()?;
                     let role = assignee.and_then(|a| a.strip_prefix("role:"));
                     let request = CreateSwarmItem {
                         title: text(&body["title"]),
@@ -893,10 +896,20 @@ pub(crate) async fn apply_effect(
                     (item, i.blocked_by)
                 })
                 .collect();
-            if let Some(refusal) = items
-                .iter()
-                .find_map(|(item, _)| refuse_item(item, item.key.as_deref()))
-            {
+            if let Some(refusal) = items.iter().find_map(|(item, waits_on)| {
+                let key = item.key.as_deref();
+                // An unknown key can appear later. Only reject dependencies
+                // that cannot name either a key or an item id.
+                refuse_item(item, key).or_else(|| {
+                    waits_on
+                        .iter()
+                        .any(|name| {
+                            !daimyo_kernel::fanout::valid_key(name)
+                                && name.parse::<SwarmItemId>().is_err()
+                        })
+                        .then(|| BoardRefusal::invalid_item(key))
+                })
+            }) {
                 return Err(EffectError::Refused(refusal));
             }
             // One transaction (a savepoint of the effect's): all or none;

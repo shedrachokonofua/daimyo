@@ -1017,7 +1017,10 @@ impl Backend for MoleculeBackend {
                     // The runner process was replaced between its report and
                     // the launch: nothing vouches for the one that answered.
                     if checked_boot.is_some_and(|boot| boot != info.boot_id) {
-                        let _ = self.runners.delete_run(&runner.base, workload).await;
+                        if let Err(error) = self.runners.delete_run(&runner.base, workload).await {
+                            tracing::warn!(workload_id = workload, runner = %runner.identity, %error,
+                                "could not delete a restricted run after a runner restart");
+                        }
                         return Err(LaunchError::Capacity(format!(
                             "{}: the runner restarted during a restricted launch",
                             runner.identity

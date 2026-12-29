@@ -226,6 +226,8 @@ none. The server checks each restriction that a grant sets:
   its restrictions, and tries the next runner otherwise. A live grant refresh
   checks the run's own runner first. Each admitted launch logs `restricted git
   grant admitted` with the agent, workload, runner and restriction names.
+  On replacement, the runner logs the same event for each restricted grant
+  it accepts. The `runner` field identifies that process by its boot ID.
 - A task or session submission is refused (`scoped_git_unsupported_runtime`)
   when no runner lists the restrictions. The detail names the missing ones.
 - The Agent is `Ready=False` (`GitRestrictionUnsupported`) in the same case.
