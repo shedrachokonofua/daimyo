@@ -5,7 +5,7 @@
 //! tasks whose finish did not complete. [`Broker::task_sweeper`] repeats that
 //! under [`LockKey::Sweeps`], which no other loop shares.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -65,19 +65,22 @@ impl Broker {
         let mut conn = store.engine_conn().await?;
 
         let candidates = grants::list_sweep_candidates(&mut conn).await?;
-        let mut workloads = BTreeSet::new();
-        for candidate in &candidates {
-            workloads.insert(candidate.grant.workload.clone());
-        }
-        report.workloads = workloads.len();
         drop(conn);
 
-        // One revoke per workload reuses the idempotent path, including the
-        // LiteLLM delete for model grants. A workload whose revoke fails is
-        // retried by the next sweep and does not hold back the others.
-        for workload in workloads {
-            match self.revoke_workload(store, &workload).await {
-                Ok(revoked) => report.revoked += revoked,
+        // A live session can hold an expired set and its replacement.
+        // Group for failure isolation, but revoke only the rows selected.
+        let mut workloads = BTreeMap::new();
+        for candidate in candidates {
+            let grant = candidate.grant;
+            workloads
+                .entry(grant.workload.clone())
+                .or_insert_with(Vec::new)
+                .push(grant);
+        }
+        report.workloads = workloads.len();
+        for (workload, rows) in workloads {
+            match self.revoke_candidates(store, &rows).await {
+                Ok(()) => report.revoked += rows.len(),
                 Err(error) => {
                     tracing::warn!(%workload, error = %error, "sweep could not revoke the workload's grants");
                 }
@@ -91,6 +94,7 @@ impl Broker {
         // Revocations are durable before the engine is asked to delete anything,
         // so a crash mid-finish leaves the next sweep to retry the finish only.
         let unfinished = grants::list_unfinished_terminal_tasks(&mut conn).await?;
+        drop(conn);
 
         for task in unfinished {
             finish(&task).await;
@@ -99,17 +103,22 @@ impl Broker {
         Ok(report)
     }
 
-    /// Revokes one workload's grants in its own transaction; returns how many.
-    async fn revoke_workload(
+    /// Delete external credentials before checking out a database connection.
+    async fn revoke_candidates(
         &self,
         store: &daimyo_store::Store,
-        workload: &daimyo_types::workload::Workload,
-    ) -> Result<usize> {
+        rows: &[grants::GrantRow],
+    ) -> Result<()> {
+        let mut deleted = BTreeSet::new();
+        for row in rows {
+            self.delete_external(row, &mut deleted).await?;
+        }
         let mut tx = store.engine_tx().await?;
-        let before = grants::list_unrevoked_for(&mut tx, workload).await?.len();
-        self.revoke(&mut tx, workload).await?;
+        for row in rows {
+            grants::mark_revoked(&mut tx, &row.id).await?;
+        }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        Ok(before)
+        Ok(())
     }
 
     /// Holds [`LockKey::Sweeps`] and sweeps every `every` until `shutdown`.

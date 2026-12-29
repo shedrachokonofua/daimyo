@@ -970,7 +970,11 @@ impl Broker {
         Ok(())
     }
 
-    async fn delete_external(&self, row: &GrantRow, deleted: &mut BTreeSet<String>) -> Result<()> {
+    pub(super) async fn delete_external(
+        &self,
+        row: &GrantRow,
+        deleted: &mut BTreeSet<String>,
+    ) -> Result<()> {
         if let Some(reference) = &row.external_ref {
             // A git, `http` or `mcp` row with a reference shares the task's
             // one per-agent PAT; it is revoked once.
