@@ -1477,6 +1477,7 @@ increases missed-wake recovery latency.
 | Task admission/claim | `w:tasks`; fallback at the backstop (5 s by default). |
 | Task adoption | `w:tasks` plus a lease-expiry scan; wait is the minimum of backstop, adoption interval (default 1 s), and half the lease TTL. |
 | Session hot/retiring claims | `w:sessions`, local supervisor completion, or the minimum of backstop and half the lease TTL; default 5 s. Claim exclusion remains in force until the old supervisor joins. |
+| Board maintenance and swarm expiry | Run at startup, then wait the shorter of the backstop and half the lease TTL between sweeps (5 s by default). Session notifications can start work during a sweep. |
 | Idle session supervision | `w:sessions` for turns, close and eviction requests; fallback bounded by backstop, session lifetime and idle-TTL deadlines. Active lease and backend-health supervision remain independent. |
 | Workflow advance | `w:workflows`; fallback at backstop or the next advance-lease expiry, whichever is earlier. |
 | Workflow timers | `w:timers`; earliest due timer or backstop, whichever is earlier. |

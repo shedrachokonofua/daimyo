@@ -297,16 +297,31 @@ impl SessionEngine {
     /// pushes the lease out by a backoff, after which any replica, this one
     /// included, claims and supervises it again.
     pub async fn run(self, shutdown: CancellationToken) {
-        // Run the sweep independently so a slow workspace backend never
-        // stalls unrelated session admission or lease renewal.
-        let mut recovery = JoinSet::new();
-        let deps = self.deps.clone();
-        recovery.spawn(async move {
-            loop {
-                super::rewind::recover(&deps).await;
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-        });
+        let backstop = self
+            .deps
+            .cfg
+            .poll_interval
+            .min((self.deps.cfg.lease_ttl / 2).max(Duration::from_nanos(1)));
+        // A session wake means there's work to claim. Board leases and
+        // swarm expiry are time driven. Neither sweep may block admission.
+        tokio::select! {
+            () = self.drive_sessions(shutdown, backstop) => {}
+            () = async {
+                loop {
+                    self.sweep_expired_swarms().await;
+                    tokio::time::sleep(backstop).await;
+                }
+            } => {}
+            () = async {
+                loop {
+                    super::rewind::recover(&self.deps).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            } => {}
+        }
+    }
+
+    async fn drive_sessions(&self, shutdown: CancellationToken, backstop: Duration) {
         let mut supervisors = JoinSet::new();
         let (completed_tx, mut completed_rx) = tokio::sync::mpsc::unbounded_channel();
         // The session each live supervisor drives, by its tokio task id.
@@ -315,11 +330,6 @@ impl SessionEngine {
         let mut failures: HashMap<SessionId, u32> = HashMap::new();
         let mut deferred: HashMap<SessionId, Instant> = HashMap::new();
         let mut wake = LogWake::work(&self.deps.store, "sessions");
-        let backstop = self
-            .deps
-            .cfg
-            .poll_interval
-            .min((self.deps.cfg.lease_ttl / 2).max(Duration::from_nanos(1)));
         let mut scan = true;
         let wait = tokio::time::sleep(backstop);
         tokio::pin!(wait);
@@ -356,10 +366,6 @@ impl SessionEngine {
                 };
                 if woke_any {
                     rescan = true;
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    () = self.sweep_expired_swarms() => {}
                 }
                 scan = rescan;
                 let next = deferred_claim_deadline(&mut deferred, Instant::now(), backstop);

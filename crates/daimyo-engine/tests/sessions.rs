@@ -552,6 +552,45 @@ fn start(deps: Arc<EngineDeps>) -> (tokio::task::JoinHandle<()>, CancellationTok
     (handle, shutdown)
 }
 
+/// A slow board sweep must not hold up a newly runnable session.
+#[tokio::test]
+async fn session_claim_runs_while_board_maintenance_is_blocked() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut owner = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let mut held = owner.begin().await.unwrap();
+    sqlx::query("LOCK board_items IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (engine, shutdown) = start(harness.deps.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted \
+             AND relation = 'board_items'::regclass \
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *held)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("maintenance reached the locked board");
+    let created = Sessions::new(harness.deps.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    until_turn_within(&harness, &created.id, Duration::from_secs(3), |turn| {
+        matches!(turn.state, TaskState::Running | TaskState::Succeeded)
+    })
+    .await;
+    held.rollback().await.unwrap();
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
 #[tokio::test]
 async fn session_claim_and_idle_turn_wake_with_a_sixty_second_backstop() {
     session_work_after_idle(false).await;
