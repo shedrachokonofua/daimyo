@@ -1170,7 +1170,7 @@ pub async fn all_item_edges(
     swarm: &SwarmId,
 ) -> Result<Vec<(String, Vec<String>, SwarmItemStatus)>> {
     let rows = sqlx::query!(
-        "SELECT id, blocked_by, status FROM swarm_items WHERE swarm_id = $1",
+        "SELECT id, blocked_by, status FROM board_items WHERE swarm_id = $1",
         swarm.as_str()
     )
     .fetch_all(conn)

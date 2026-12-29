@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, blocked_by, status FROM swarm_items WHERE swarm_id = $1",
+  "query": "SELECT id, blocked_by, status FROM board_items WHERE swarm_id = $1",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "swarm_items",
+            "table": "board_items",
             "name": "id"
           }
         }
@@ -20,7 +20,7 @@
         "type_info": "TextArray",
         "origin": {
           "Table": {
-            "table": "swarm_items",
+            "table": "board_items",
             "name": "blocked_by"
           }
         }
@@ -31,7 +31,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "swarm_items",
+            "table": "board_items",
             "name": "status"
           }
         }
@@ -48,5 +48,5 @@
       false
     ]
   },
-  "hash": "35de3a2d978df2c2267ac53176764d9561194bbe2c15f2e312fa3b5faf32b9e5"
+  "hash": "301c2e56473b7489bd8e95f309d8dc36202d29891c0b2eaf75b23dccc1bd9b27"
 }
