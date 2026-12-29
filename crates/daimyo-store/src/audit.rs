@@ -180,17 +180,24 @@ pub struct ChainReport {
     pub broken: Option<ChainBreak>,
 }
 
-/// Outcome of attempting to claim an org's UTC day for audit export.
+/// What the export of an org's UTC day finds once it holds the day's lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportClaim {
-    /// This replica holds the export lock for `(org, day)` until its
-    /// transaction ends and no unlinked rows block the day.
-    Claimed,
-    /// Another replica already recorded the export in `audit_exports`.
-    AlreadyExported,
+    /// The completion row says an archive of `records` records was created or
+    /// matched. Nothing about the day needs to be read again.
+    Verified {
+        /// Records the completion row counts.
+        records: i64,
+    },
     /// Unlinked rows still exist on or before `day`; do not advance the export
     /// past them.
     UnlinkedPending(u64),
+    /// This replica may reconcile the day.
+    Claimed {
+        /// Records counted by a completion row that no archive has been
+        /// compared with; `None` when the day has no completion row.
+        recorded: Option<i64>,
+    },
 }
 
 /// Appends an unlinked audit record in a transaction of its own.
@@ -685,19 +692,21 @@ pub struct LinkedDay {
     after: i64,
     /// The day's highest `seq`.
     last: i64,
+    /// Linked records in the day when it was opened.
+    records: u64,
 }
 
 impl LinkedDay {
-    /// Opens `org`'s `day`. Daily export uses this after [`claim_export`] has
+    /// Opens `org`'s `day`. Export uses this after [`claim_export`] has
     /// confirmed no unlinked rows exist on or before `day`.
     pub async fn open(conn: &mut PgConnection, org: &OrgName, day: NaiveDate) -> Result<Self> {
         let (start, end) = day_bounds(day);
         // `seq + 0` keeps the planner on the (org_id, ts) index, which reads
         // only this day. Plain min(seq) walks the org's whole history in seq
         // order until it reaches the day.
-        let (first, last): (Option<i64>, Option<i64>) = sqlx::query_as(
+        let (first, last, records): (Option<i64>, Option<i64>, i64) = sqlx::query_as(
             r#"
-            SELECT min(seq + 0), max(seq + 0) FROM audit
+            SELECT min(seq + 0), max(seq + 0), count(*) FROM audit
             WHERE org_id = $1 AND seq IS NOT NULL AND ts >= $2 AND ts < $3
             "#,
         )
@@ -712,7 +721,13 @@ impl LinkedDay {
             end,
             after: first.map_or(0, |seq| seq - 1),
             last: last.unwrap_or(0),
+            records: records.max(0).unsigned_abs(),
         })
+    }
+
+    /// How many records the day's pages hold together.
+    pub fn records(&self) -> u64 {
+        self.records
     }
 
     /// The next records of the day, or an empty page after the last one.
@@ -1079,14 +1094,9 @@ pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
 /// Claims the export of `org`'s `day` for this replica.
 ///
 /// Takes a transaction-scoped advisory lock on `(org, day)`, held until the
-/// caller's transaction ends. Returns:
-/// - [`ExportClaim::AlreadyExported`] when another replica has already recorded
-///   the day with [`record_export`].
-/// - [`ExportClaim::UnlinkedPending`] when any unlinked audit row exists for
-///   `org` on or before `day` (`ts < day + 1 day`): export must never advance
-///   past an unlinked row.
-/// - [`ExportClaim::Claimed`] when this replica owns the export and all rows up
-///   to the end of `day` are linked.
+/// caller's transaction ends. A verified day is answered from its completion
+/// row alone. Any other day is blocked while `org` has an unlinked audit row
+/// on or before it: export must never advance past an unlinked row.
 pub async fn claim_export(
     conn: &mut PgConnection,
     org: &OrgName,
@@ -1096,36 +1106,57 @@ pub async fn claim_export(
         .bind(format!("audit-export:{org}:{day}"))
         .execute(&mut *conn)
         .await?;
-    let exported: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM audit_exports WHERE org_id = $1 AND day = $2)",
+    let row: Option<(i64, bool)> = sqlx::query_as(
+        "SELECT records, verified_at IS NOT NULL FROM audit_exports \
+         WHERE org_id = $1 AND day = $2",
     )
     .bind(org.as_str())
     .bind(day)
-    .fetch_one(&mut *conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    if exported {
-        return Ok(ExportClaim::AlreadyExported);
+    if let Some((records, true)) = row {
+        return Ok(ExportClaim::Verified { records });
     }
     let (_, day_end) = day_bounds(day);
     let unlinked = count_unlinked_before(conn, org, day_end).await?;
     if unlinked > 0 {
         return Ok(ExportClaim::UnlinkedPending(unlinked));
     }
-    Ok(ExportClaim::Claimed)
+    Ok(ExportClaim::Claimed {
+        recorded: row.map(|(records, _)| records),
+    })
 }
 
-/// Records that `org`'s `day` was exported with `records` records, inside the
-/// transaction that holds the [`claim_export`] lock.
+/// Records that `org`'s `day` has a verified archive of `records` records,
+/// inside the transaction that holds the [`claim_export`] lock.
 pub async fn record_export(
     conn: &mut PgConnection,
     org: &OrgName,
     day: NaiveDate,
-    records: usize,
+    records: u64,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO audit_exports (org_id, day, records) VALUES ($1, $2, $3)")
+    sqlx::query(
+        "INSERT INTO audit_exports (org_id, day, records, verified_at) \
+         VALUES ($1, $2, $3, now())",
+    )
+    .bind(org.as_str())
+    .bind(day)
+    .bind(i64::try_from(records).unwrap_or(i64::MAX))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks an existing completion row of `org`'s `day` as verified, inside the
+/// transaction that holds the [`claim_export`] lock.
+pub async fn mark_export_verified(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    day: NaiveDate,
+) -> Result<()> {
+    sqlx::query("UPDATE audit_exports SET verified_at = now() WHERE org_id = $1 AND day = $2")
         .bind(org.as_str())
         .bind(day)
-        .bind(i64::try_from(records).unwrap_or(i64::MAX))
         .execute(&mut *conn)
         .await?;
     Ok(())

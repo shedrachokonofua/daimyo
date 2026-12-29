@@ -1,13 +1,12 @@
-//! The task archive, its artifacts and the audit export, against the dev stack.
+//! The task archive and its artifacts, against the dev stack.
 //!
-//! `task dev:up`, then
-//! `DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo cargo test -p daimyo-archive`.
+//! `task dev:up`, then `cargo test -p daimyo-archive`.
 //!
 //! Every test writes under its own task id, so the tests can run in parallel
 //! against the shared `daimyo-dev` bucket.
 
 use bytes::Bytes;
-use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::stream;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
@@ -15,12 +14,9 @@ use object_store::path::Path;
 use serde_json::{Value, json};
 
 use daimyo_archive::{
-    ArchiveError, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, AuditExporter, Cost,
-    ExportReport, ObjectStores, SessionRecord, StorageConfig, TaskArchive, TaskRecord, Timings,
-    read_jsonl,
+    ArchiveError, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, Cost, ObjectStores,
+    SessionRecord, StorageConfig, TaskArchive, TaskRecord, Timings, read_jsonl,
 };
-use daimyo_store::Store;
-use daimyo_store::audit::{self, AuditRecord, ChainBreak, Decision};
 use daimyo_store::grants::GrantRow;
 use daimyo_types::events::{CloudEvent, TASK_EVENT_V1, TASK_STATE_V1};
 use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
@@ -30,16 +26,6 @@ use daimyo_types::task::TaskState;
 
 /// The bucket the dev stack exposes.
 const BUCKET: &str = "daimyo-dev";
-
-/// The maintenance database URL; each test creates its own database inside it.
-fn base_url() -> String {
-    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
-        panic!(
-            "DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with \
-             `task dev:up` and export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@localhost:5432/daimyo"
-        )
-    })
-}
 
 /// The storage configuration of the dev stack.
 fn storage() -> StorageConfig {
@@ -485,97 +471,6 @@ async fn a_missing_artifact_is_a_store_error() {
     );
 }
 
-/// Creates a migrated database and returns a store over it.
-async fn store() -> Store {
-    let base = base_url();
-    let owner = daimyo_store::create_test_database(&base)
-        .await
-        .expect("test database");
-    let engine = url_for_role(&owner, "daimyo_engine");
-    Store::migrate(&owner).await.expect("migrate");
-    Store::connect(&owner, &engine).await.expect("connect")
-}
-
-/// Rewrites a `postgres://user:pass@host:port/db` URL for another role.
-fn url_for_role(url: &str, role: &str) -> String {
-    let (scheme, rest) = url.split_once("://").expect("url with scheme");
-    let (creds, tail) = rest.split_once('@').expect("url with credentials");
-    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
-    format!("{scheme}://{role}:{password}@{tail}")
-}
-
-/// Appends `count` audit records for `org` and links them.
-async fn append_chain(store: &Store, org: &OrgName, count: i64) {
-    let mut tx = store.engine_tx().await.expect("tx");
-    for index in 0..count {
-        audit::append_in(
-            &mut tx,
-            &AuditRecord {
-                org: org.clone(),
-                principal: "user:shdrch".to_owned(),
-                act: None,
-                action: format!("agent::invoke{index}"),
-                resource: format!("agents/marrow/tasks/{index}"),
-                decision: Decision::Allow,
-                policy_ids: vec![],
-                request_id: None,
-                detail: json!({"n": index}),
-            },
-        )
-        .await
-        .expect("append");
-    }
-    tx.commit().await.expect("commit");
-    audit::link_pending(store).await.expect("link audit rows");
-}
-
-/// An exporter writing into the dev bucket.
-fn exporter() -> AuditExporter {
-    AuditExporter::new(ObjectStores::new(&storage()), BUCKET)
-}
-
-/// Serializes the export tests.
-///
-/// A day exports to one key in the shared `daimyo-dev` bucket, so the two
-/// database tests must not write that key at the same time.
-static EXPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Holds [`EXPORT_LOCK`] for the rest of the test.
-async fn export_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    EXPORT_LOCK.lock().await
-}
-
-#[tokio::test]
-async fn export_writes_the_days_records_and_verifies_the_chain() {
-    let store = store().await;
-    let org = OrgName::new("seven30").unwrap();
-    append_chain(&store, &org, 3).await;
-    let day: NaiveDate = Utc::now().date_naive();
-
-    let _serialized = export_lock().await;
-    let report = exporter()
-        .export_day(&store, &org, day)
-        .await
-        .expect("export")
-        .expect("the only exporter exports the day");
-    assert_eq!(
-        report,
-        ExportReport {
-            key: format!("audit/{}.jsonl.zst", day.format("%Y/%m/%d")),
-            records: 3,
-            broken: None,
-        }
-    );
-
-    let bytes = read_jsonl(&ObjectStores::new(&storage()), BUCKET, &report.key)
-        .await
-        .expect("read")
-        .expect("object");
-    let text = String::from_utf8(bytes.to_vec()).expect("utf8");
-    assert_eq!(text.lines().count(), 3);
-    assert!(text.contains("agent::invoke1"));
-}
-
 /// An archive written before compression holds plain `.jsonl`; reading the
 /// compressed key finds it, so old archives stay readable (§15.1).
 #[tokio::test]
@@ -599,164 +494,6 @@ async fn read_jsonl_falls_back_to_an_archive_written_before_compression() {
         .await
         .expect("read");
     assert_eq!(missing, None);
-}
-
-#[tokio::test]
-async fn export_of_a_day_without_records_writes_an_empty_archive() {
-    let store = store().await;
-    let org = OrgName::new("seven30").unwrap();
-    let day = Utc::now().date_naive() - chrono::Duration::days(1);
-
-    let _serialized = export_lock().await;
-    let report = exporter()
-        .export_day(&store, &org, day)
-        .await
-        .expect("export")
-        .expect("the only exporter exports the day");
-    assert_eq!(report.records, 0);
-    assert_eq!(report.broken, None);
-
-    let records = read_jsonl(&ObjectStores::new(&storage()), BUCKET, &report.key)
-        .await
-        .expect("read")
-        .expect("the archive exists");
-    assert!(records.is_empty(), "{records:?}");
-}
-
-#[tokio::test]
-async fn export_reports_the_first_broken_record_of_a_tampered_chain() {
-    let store = store().await;
-    let org = OrgName::new("seven30").unwrap();
-    append_chain(&store, &org, 4).await;
-
-    // Tamper with the third record: its hash no longer covers what is stored.
-    // Only the owner can, and only with the append-only trigger disabled; the
-    // test store's API pool connects as the owner.
-    let mut tx = store.org_tx(&org).await.expect("owner tx");
-    for statement in [
-        "ALTER TABLE audit DISABLE TRIGGER audit_append_only",
-        "UPDATE audit SET detail = '{\"n\": 99}'::jsonb WHERE id = 3",
-        "ALTER TABLE audit ENABLE TRIGGER audit_append_only",
-    ] {
-        sqlx::query(statement)
-            .execute(&mut *tx)
-            .await
-            .expect("tamper");
-    }
-    tx.commit().await.expect("commit");
-
-    let _serialized = export_lock().await;
-    let report = exporter()
-        .export_day(&store, &org, Utc::now().date_naive())
-        .await
-        .expect("export")
-        .expect("the only exporter exports the day");
-
-    match report.broken.expect("the chain must not verify") {
-        ChainBreak::Broken { index, id, reason } => {
-            assert_eq!(index, 2, "the third record is the first break");
-            assert_eq!(id, 3);
-            assert!(reason.contains("hash"), "reason: {reason}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn concurrent_exporters_write_a_day_once() {
-    let store = store().await;
-    let org = OrgName::new("seven30").unwrap();
-    append_chain(&store, &org, 2).await;
-    let day = Utc::now().date_naive();
-
-    // Two replicas wake at 00:15 together; one exports, the other skips.
-    let _serialized = export_lock().await;
-    let replica = store.share();
-    let (one, other) = (exporter(), exporter());
-    let (first, second) = tokio::join!(
-        one.export_day(&store, &org, day),
-        other.export_day(&replica, &org, day),
-    );
-    let reports: Vec<ExportReport> = [first.expect("first"), second.expect("second")]
-        .into_iter()
-        .flatten()
-        .collect();
-    assert_eq!(reports.len(), 1, "exactly one replica exports the day");
-    assert_eq!(reports[0].records, 2);
-    assert_eq!(reports[0].broken, None);
-
-    // A replica that wakes after the export finished skips as well.
-    let late = exporter()
-        .export_day(&replica, &org, day)
-        .await
-        .expect("late export");
-    assert_eq!(late, None);
-
-    let mut conn = store.engine_conn().await.expect("conn");
-    let exports: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_exports WHERE org_id = $1 AND day = $2")
-            .bind(org.as_str())
-            .bind(day)
-            .fetch_one(&mut *conn)
-            .await
-            .expect("count exports");
-    assert_eq!(exports, 1);
-}
-
-#[tokio::test]
-async fn export_refuses_to_advance_past_an_unlinked_row() {
-    let store = store().await;
-    let org = OrgName::new("seven30").unwrap();
-    append_chain(&store, &org, 2).await;
-    // Append a third row and deliberately leave it unlinked.
-    let mut tx = store.engine_tx().await.expect("tx");
-    audit::append_in(
-        &mut tx,
-        &AuditRecord {
-            org: org.clone(),
-            principal: "user:shdrch".to_owned(),
-            act: None,
-            action: "agent::invoke_unlinked".to_owned(),
-            resource: "agents/marrow/tasks/unlinked".to_owned(),
-            decision: Decision::Allow,
-            policy_ids: vec![],
-            request_id: None,
-            detail: json!({"n": 2}),
-        },
-    )
-    .await
-    .expect("append unlinked");
-    tx.commit().await.expect("commit");
-
-    let day = Utc::now().date_naive();
-    let _serialized = export_lock().await;
-    let err = exporter()
-        .export_day(&store, &org, day)
-        .await
-        .expect_err("export must not advance past an unlinked row");
-    assert!(
-        matches!(err, ArchiveError::AuditUnlinked { unlinked: 1, .. }),
-        "expected AuditUnlinked, got {err:?}"
-    );
-    let mut conn = store.engine_conn().await.expect("conn");
-    let exports: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_exports WHERE org_id = $1 AND day = $2")
-            .bind(org.as_str())
-            .bind(day)
-            .fetch_one(&mut *conn)
-            .await
-            .expect("count exports");
-    assert_eq!(exports, 0, "unlinked row prevented recording the export");
-    drop(conn);
-
-    // Once the linker links the pending row, the day exports all 3 records.
-    audit::link_pending(&store).await.expect("link pending");
-    let report = exporter()
-        .export_day(&store, &org, day)
-        .await
-        .expect("export after linking")
-        .expect("day exported");
-    assert_eq!(report.records, 3);
-    assert_eq!(report.broken, None);
 }
 
 #[tokio::test]

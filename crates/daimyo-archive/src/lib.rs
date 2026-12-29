@@ -9,6 +9,7 @@
 
 mod archive;
 mod audit;
+mod compare;
 mod error;
 pub mod journal;
 mod jsonl;
@@ -21,7 +22,7 @@ pub use archive::{
     DatasetMeta, MAX_ARTIFACT_BYTES, TaskArchive, hash_and_copy_object, read_jsonl, read_object,
     read_object_capped, validate_name, verify_object_sha256, write_object,
 };
-pub use audit::{AuditExporter, ExportReport};
+pub use audit::{ArchiveResult, AuditExporter, CompletionResult, DayReport, reconcile_days};
 pub use error::{ArchiveError, Result};
 pub use record::{
     ArchiveRef, ArchivedGrant, ArchivedRevision, ArchivedTurn, ArtifactRef, Cost, JSONL_ZST,
@@ -30,4 +31,4 @@ pub use record::{
 pub use session::{
     DEFAULT_PRESIGN_TTL, MAX_WORKSPACE_BYTES, SessionWorkspace, session_workspace_key,
 };
-pub use store::{ObjectStores, StorageConfig};
+pub use store::{ObjectStores, StorageCheckError, StorageConfig, check_create_only};
