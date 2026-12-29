@@ -356,7 +356,7 @@ pub(crate) fn check_order_key(key: Option<&str>) -> Result<(), Problem> {
 
 /// Where the turns of a swarm or task stand in their lease group. What is
 /// absent is inherited again.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rank {
     /// 1 goes first, 5 last.

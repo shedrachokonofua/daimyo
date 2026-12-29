@@ -462,6 +462,12 @@ pub struct SwarmView {
     pub owner: String,
     /// Current lifecycle state.
     pub state: SwarmState,
+    /// Scheduling inputs set on this swarm, before inheritance.
+    #[serde(default)]
+    pub rank: crate::places::Rank,
+    /// Sandbox declaration, or null if this swarm has none.
+    #[serde(default)]
+    pub sandbox: Option<Value>,
     /// Configured lifetime in seconds; absent when bounded only by budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<i64>,
@@ -4133,6 +4139,12 @@ async fn load_swarm_view(
         project: row.project_name().map_err(row_unreadable)?,
         owner: row.owner.clone(),
         state: row.state,
+        rank: crate::places::Rank {
+            priority: row.priority,
+            fairness_key: row.fairness_key.clone(),
+            order_key: row.order_key.clone(),
+        },
+        sandbox: row.sandbox.clone(),
         ttl: row.effective_ttl_s(),
         expires_at: row.effective_expires_at(),
         budget_usd: row.budget_usd,

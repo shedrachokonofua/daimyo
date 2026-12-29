@@ -533,6 +533,13 @@ pub struct SwarmDoc {
     /// Current lifecycle state (`open`, `closing`, `closed`).
     #[schema(value_type = String)]
     pub state: SwarmState,
+    /// Scheduling inputs set on this swarm, before inheritance.
+    #[serde(default)]
+    #[schema(value_type = crate::routes::places::RankDoc)]
+    pub rank: daimyo_engine::places::Rank,
+    /// Sandbox declaration, or null if this swarm has none.
+    #[serde(default)]
+    pub sandbox: Option<Value>,
     /// Configured lifetime in seconds; absent when bounded only by budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<i64>,
@@ -1628,6 +1635,8 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         project: view.project.clone(),
         owner: view.owner.clone(),
         state: view.state,
+        rank: view.rank.clone(),
+        sandbox: view.sandbox.clone(),
         ttl: view.ttl,
         expires_at: view.expires_at,
         budget_usd: view.budget_usd,

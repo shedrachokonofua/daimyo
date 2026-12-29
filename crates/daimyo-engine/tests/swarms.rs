@@ -2443,6 +2443,39 @@ async fn board_swarm(h: &SwarmHarness, warm: bool) -> daimyo_engine::swarm::Swar
 }
 
 #[tokio::test]
+async fn the_view_reports_the_current_rank_and_sandbox_without_the_declarer() {
+    let h = SwarmHarness::new().await;
+    let id = board_swarm(&h, false).await.id;
+    let service = h.swarms();
+    let before = service.flat_view(&h.owner(), &id).await.unwrap();
+    assert_eq!(before.swarm.get("sandbox"), Some(&json!(null)));
+    let rank = daimyo_engine::places::Rank {
+        priority: Some(1),
+        fairness_key: Some("one".into()),
+        order_key: Some("before".into()),
+    };
+    service.rank(&h.owner(), &id, &rank).await.unwrap();
+    let sandbox = json!({"class":"work","roles":["recon"]});
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    daimyo_store::swarm_sandbox_slots::declare(
+        &mut conn,
+        id.as_str(),
+        Some(&sandbox),
+        Some(&json!({"for_test":"private"})),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let view = service.flat_view(&h.owner(), &id).await.unwrap();
+    assert_eq!(
+        view.swarm["rank"],
+        json!({"priority":1,"fairnessKey":"one","orderKey":"before"})
+    );
+    assert_eq!(view.swarm["sandbox"], sandbox);
+    assert!(!view.swarm.to_string().contains("for_test"));
+}
+
+#[tokio::test]
 async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
     let h = SwarmHarness::new().await;
     let created = board_swarm(&h, false).await;
