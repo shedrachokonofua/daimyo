@@ -71,8 +71,10 @@ pub trait CallExecutor: Send + Sync {
 
 /// Calls claimed per pass.
 const BATCH: i64 = 16;
-/// How long a claim holds: the longest timeout plus a margin.
-const CLAIM: Duration = Duration::from_secs(daimyo_machine::eval::MAX_CALL_TIMEOUT_SECS + 30);
+/// Upper bound for a claim. The store uses each safe read's own timeout.
+const CLAIM: Duration = Duration::from_secs(
+    daimyo_machine::eval::MAX_CALL_TIMEOUT_SECS + machines::CALL_CLAIM_MARGIN.as_secs(),
+);
 /// Longest backoff between attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 

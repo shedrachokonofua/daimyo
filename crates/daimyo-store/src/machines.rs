@@ -1005,10 +1005,13 @@ async fn claim_effects_after(
         .collect()
 }
 
-/// Claims up to `limit` due `call` effects (INV-CALL-1) until `until`, in
-/// its own statement: the caller commits, makes the calls with no
-/// transaction open, then finishes each with [`finish_call`] or
-/// [`retry_call`]. Only replayable operations can be reclaimed after a crash.
+/// Time to prepare and settle a call outside its transport timeout.
+pub const CALL_CLAIM_MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Claims up to `limit` due calls (INV-CALL-1) for at most `lease`.
+/// A safe read needs only its own timeout plus the settlement margin.
+/// Writes and legacy calls with no recorded timeout retain the full lease.
+/// The caller commits before dispatch, then settles via [`finish_call`] or [`retry_call`].
 pub async fn claim_calls(
     conn: &mut PgConnection,
     limit: i64,
@@ -1022,7 +1025,11 @@ pub async fn claim_calls(
                      (effect ? 'mutation' AND attempts >= (effect->>'attempts')::int))
                 AND claimed_until <= now() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
          )
-         UPDATE machine_effects SET claimed_until = now() + $2 * interval '1 second', \
+         UPDATE machine_effects SET claimed_until = now() + interval '1 second' *
+             CASE WHEN retry_policy='safe' AND NOT (effect ? 'mutation')
+                       AND jsonb_typeof(effect->'timeoutSecs')='number'
+                  THEN LEAST($2::float8, (effect->>'timeoutSecs')::float8 + $3::float8)
+                  ELSE $2 END, \
                 attempts = attempts + 1 \
          WHERE id IN (SELECT id FROM machine_effects \
                       WHERE status = 'pending' AND effect->>'effect' = 'call' \
@@ -1048,6 +1055,7 @@ pub async fn claim_calls(
     )
     .bind(limit)
     .bind(lease.as_secs_f64())
+    .bind(CALL_CLAIM_MARGIN.as_secs_f64())
     .fetch_all(conn)
     .await?;
     rows.into_iter()

@@ -801,6 +801,36 @@ async fn the_board_window_keeps_every_unsettled_item() {
 }
 
 #[tokio::test]
+async fn read_claims_follow_their_timeout_and_writes_keep_the_full_lease() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m").await;
+    let mut tx = conn.begin().await.unwrap();
+    for call in [
+        json!({"effect":"call","request":{"method":"GET"},"timeoutSecs":30}),
+        json!({"effect":"call","request":{"method":"GET"},"timeoutSecs":300}),
+        json!({"effect":"call","request":{"method":"POST"},"timeoutSecs":30,"idempotent":true}),
+        json!({"effect":"call","request":{"tool":"write"},"timeoutSecs":30}),
+        json!({"effect":"call","request":{"method":"GET"}}),
+    ] {
+        machines::push_effect(&mut tx, "m", "acme", 1, &call)
+            .await
+            .unwrap();
+    }
+    let claimed = machines::claim_calls(&mut tx, 5, Duration::from_secs(330))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 5);
+    let leases: Vec<i32> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM claimed_until - now())::int FROM machine_effects ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(leases, [60, 330, 330, 330, 330]);
+}
+
+#[tokio::test]
 async fn lost_claims_fence_late_results_and_pause_unverified_mutations() {
     use daimyo_store::execution;
     let (_db, url) = fresh().await;
