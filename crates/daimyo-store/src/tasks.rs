@@ -1357,6 +1357,7 @@ pub async fn request_cancel(conn: &mut PgConnection, task: &TaskId) -> Result<()
     .fetch_all(&mut *conn)
     .await?;
     for id in &children {
+        crate::log_wake::notify_task(conn, id).await?;
         if id != task.as_str() {
             crate::grant_state::mark_task_revoking(conn, &parse_id("task", id.clone())?).await?;
         }

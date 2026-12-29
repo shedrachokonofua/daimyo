@@ -15667,6 +15667,54 @@ async fn set_turn_group(harness: &Harness, capacity: u32, overdue_after: Option<
         .unwrap();
 }
 
+/// While all places are taken, only a grant or a cancellation needs to wake
+/// this turn. Both must work well before the recovery poll.
+#[tokio::test]
+async fn queued_turns_wake_individually_for_grants_and_cancellation() {
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    set_turn_group(&h, 0, None).await;
+    let deps = with_cfg(&h.deps, |cfg| {
+        cfg.poll_interval = Duration::from_secs(60);
+        cfg.lease_ttl = Duration::from_secs(120);
+    });
+    let api = Sessions::new(deps.clone());
+    let make = || h.create(Some(json!({"n": 1})));
+    let a = api.create(&h.principal(), &make()).await.unwrap();
+    let b = api.create(&h.principal(), &make()).await.unwrap();
+    let (engine, shutdown) = start(deps.clone());
+    until_count(&h, WAITING_TURNS, 2).await;
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+
+    let task = h.turns(&a.id).await[0].task_id().unwrap();
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    daimyo_store::tasks::request_cancel(&mut tx, &task)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    until_turn_within(&h, &a.id, Duration::from_secs(3), |t| {
+        t.state == TaskState::Canceled
+    })
+    .await;
+    assert!(h.row(&a.id).await.pod_handle.is_none());
+
+    set_turn_group(&h, 1, None).await;
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    daimyo_store::lease_groups::fill(&mut tx, ORG, "agents")
+        .await
+        .unwrap();
+    let wakes: String = sqlx::query_scalar("SELECT current_setting('daimyo.wakes')")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!wakes.split_whitespace().any(|w| w == "w:sessions"));
+    tx.commit().await.unwrap();
+    until_turn_within(&h, &b.id, Duration::from_secs(3), |t| {
+        matches!(t.state, TaskState::Running | TaskState::Succeeded)
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.unwrap();
+}
 async fn hold_turn_place(harness: &Harness) -> TaskId {
     let blocker = TaskId::generate();
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
