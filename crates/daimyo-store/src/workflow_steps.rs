@@ -494,27 +494,30 @@ pub async fn find_child_workflow(
     row.map(|row| workflow_step_row!(row)).transpose()
 }
 
-/// Lists running `agent` and `script` runner attempts that created a task.
+/// Running steps whose task may have finished without its terminal hook (§11.3).
 ///
-/// The periodic reconciliation scans these rows: a step whose task already
-/// reached a terminal state flags its workflow run for advance (§11.3).
-/// Cross-org by nature (a singleton loop drains every org), so callers pass
-/// an engine-pool connection.
-pub async fn list_running_with_tasks(conn: &mut PgConnection) -> Result<Vec<WorkflowStepRow>> {
+/// Skip known active tasks in one read. The launcher still decides terminality
+/// and handles task IDs absent from this store.
+pub async fn task_reconcile_candidates(conn: &mut PgConnection) -> Result<Vec<(String, String)>> {
+    let active = crate::tasks::ACTIVE_STATES.map(|state| state.to_string());
     let rows = sqlx::query!(
         r#"
-        SELECT workflow_run_id, org_id, step_path, step_id, step_type, state,
-               attempt, input, output, error, task_id, approval_id, timer_id,
-               swarm_id, started_at, ended_at, updated_at
-        FROM workflow_steps
-        WHERE step_type IN ('agent', 'script') AND state = 'running' AND task_id IS NOT NULL
-        "#
+        SELECT s.workflow_run_id, s.task_id AS "task_id!"
+        FROM workflow_steps s
+        WHERE s.step_type IN ('agent', 'script') AND s.state = 'running' AND s.task_id IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM tasks t
+              WHERE t.id = s.task_id AND t.org_id = s.org_id AND t.state = ANY($1)
+          )
+        "#,
+        &active[..]
     )
     .fetch_all(conn)
     .await?;
-    rows.into_iter()
-        .map(|row| workflow_step_row!(row))
-        .collect()
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.workflow_run_id, row.task_id))
+        .collect())
 }
 
 /// Lists running `swarm` step attempts awaiting `swarm_id` (SPEC-0005 Stage 3).

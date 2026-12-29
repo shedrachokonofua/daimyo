@@ -556,24 +556,22 @@ async fn reconcile_loop(deps: Arc<WorkflowDeps>, shutdown: CancellationToken) {
 /// loop instead. Returns how many workflow runs were flagged. Flagging is
 /// idempotent and read-only otherwise, so replicas may run it concurrently.
 pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Problem> {
-    let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
-    let rows = workflow_steps::list_running_with_tasks(&mut tx)
+    let mut conn = deps.store.engine_conn().await.map_err(into_problem)?;
+    let tasks = workflow_steps::task_reconcile_candidates(&mut conn)
         .await
         .map_err(into_problem)?;
+    let swarm_rows = workflow_steps::list_running_with_swarms(&mut conn)
+        .await
+        .map_err(into_problem)?;
+    // Launcher reads may need the same pool.
+    drop(conn);
     let mut flagged = std::collections::BTreeSet::new();
-    for row in &rows {
-        let Some(task) = &row.task_id else {
-            continue;
-        };
+    for (run, task) in tasks {
         let id = task.parse().map_err(into_problem)?;
-        let state = deps.tasks.task_state(&id).await?.state;
-        if state.is_terminal() {
-            flagged.insert(row.workflow_run_id.clone());
+        if deps.tasks.task_state(&id).await?.state.is_terminal() {
+            flagged.insert(run);
         }
     }
-    let swarm_rows = workflow_steps::list_running_with_swarms(&mut tx)
-        .await
-        .map_err(into_problem)?;
     for row in &swarm_rows {
         let Some(swarm_id) = &row.swarm_id else {
             continue;
@@ -596,6 +594,10 @@ pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Prob
             Err(err) => return Err(err),
         }
     }
+    if flagged.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
     for id in &flagged {
         workflow_runs::flag_for_advance(&mut tx, id)
             .await
