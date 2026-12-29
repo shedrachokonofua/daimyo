@@ -247,7 +247,7 @@ pub async fn run(client: TunnelClient, shutdown: CancellationToken) {
                 tracing::info!(grant = %client.name, error = %err, "tunnel connect failed");
             }
         }
-        let delay = backoff + jitter(backoff / 4);
+        let delay = backoff + crate::jitter(backoff / 4);
         backoff = (backoff * 2).min(BACKOFF_MAX);
         tokio::select! {
             () = shutdown.cancelled() => return,
@@ -418,14 +418,4 @@ async fn sleep_until_expiry(expiry: Option<u64>) {
         Some(exp) => tokio::time::sleep(Duration::from_secs(exp.saturating_sub(now_secs()))).await,
         None => std::future::pending().await,
     }
-}
-
-/// Up to `max` of jitter, from the clock: enough to spread reconnects.
-fn jitter(max: Duration) -> Duration {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let max_nanos = max.as_nanos().max(1);
-    Duration::from_nanos((u128::from(nanos) % max_nanos) as u64)
 }
