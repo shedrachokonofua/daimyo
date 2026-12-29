@@ -373,6 +373,17 @@ pub struct SessionView {
 }
 
 impl SessionView {
+    pub(crate) fn resource(&self) -> Resource {
+        Resource::Session {
+            org: self.org.clone(),
+            project: self.project.clone(),
+            agent: self.agent.clone(),
+            session: self.id.clone(),
+            owner: self.owner.clone(),
+            call: format!("{}.{}", self.agent, self.operation),
+        }
+    }
+
     pub(crate) fn from_row(row: &sessions::SessionRow) -> Result<Self, Problem> {
         Ok(Self {
             id: parse("session", &row.id)?,
@@ -1548,14 +1559,7 @@ impl Sessions {
                 let decision = authorizer.evaluate(&AuthzRequest {
                     principal: principal.clone(),
                     action: Action::SessionRead,
-                    resource: Resource::Session {
-                        org: view.org.clone(),
-                        project: view.project.clone(),
-                        agent: view.agent.clone(),
-                        session: view.id.clone(),
-                        owner: view.owner.clone(),
-                        call: format!("{}.{}", view.agent, view.operation),
-                    },
+                    resource: view.resource(),
                     context: caller.clone(),
                 });
                 if !decision.allowed {
@@ -3689,22 +3693,9 @@ pub(crate) async fn authorize_session(
     caller: &daimyo_authz::AuthzContext,
 ) -> Result<SessionView, Problem> {
     let view = SessionView::from_row(row)?;
-    authorize(
-        deps,
-        principal,
-        action,
-        Resource::Session {
-            org: view.org.clone(),
-            project: view.project.clone(),
-            agent: view.agent.clone(),
-            session: view.id.clone(),
-            owner: view.owner.clone(),
-            call: format!("{}.{}", view.agent, view.operation),
-        },
-        caller,
-    )
-    .await?
-    .or_deny()?;
+    authorize(deps, principal, action, view.resource(), caller)
+        .await?
+        .or_deny()?;
     Ok(view)
 }
 
