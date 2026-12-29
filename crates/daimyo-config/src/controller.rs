@@ -455,23 +455,15 @@ async fn mirror_agent(
         .and_then(Value::as_str)
         .expect("compiled document carries contentHash")
         .to_owned();
-    let outcome = match find_by_hash(&mut tx, org.as_str(), agent_name.as_str(), &hash).await? {
-        Some(existing) => {
-            // The content did not change, but the attestation gate may have:
-            // an attestation that arrived after compilation flips the stored
-            // row ready here, so a reconcile re-evaluates the gate.
-            let id = parse_revision(existing)?;
-            let stored = daimyo_store::revisions::get(
-                &mut tx,
-                org.as_str(),
-                agent_name.as_str(),
-                id.as_str(),
-            )
+    let existing =
+        daimyo_store::revisions::status_by_hash(&mut tx, org.as_str(), agent_name.as_str(), &hash)
             .await?;
+    let outcome = match existing {
+        Some((existing, was_ready, previous)) => {
+            // An attestation can change readiness without changing the content.
+            let id = parse_revision(existing)?;
             let fresh = serde_json::to_value(&conditions).expect("conditions are JSON");
-            if stored.as_ref().map(|row| row.ready) != Some(ready)
-                || stored.as_ref().map(|row| &row.conditions) != Some(&fresh)
-            {
+            if was_ready != ready || previous != fresh {
                 daimyo_store::revisions::set_ready(
                     &mut tx,
                     org.as_str(),
@@ -990,33 +982,6 @@ async fn bundle_contents(
     )
     .await?
     .map(|row| row.contents))
-}
-
-/// Walks an agent's revisions from `r-1` upward; agents accumulate few of them.
-///
-/// Retired revisions (a deleted agent's, §6.5) never match: an agent created
-/// again with the same content compiles a fresh revision instead of reviving
-/// a retired one.
-async fn find_by_hash(
-    conn: &mut PgConnection,
-    org: &str,
-    agent: &str,
-    hash: &str,
-) -> Result<Option<String>, daimyo_store::StoreError> {
-    let mut found = None;
-    let mut number = 1u32;
-    while let Ok(id) = RevisionId::from_number(number) {
-        match daimyo_store::revisions::get(conn, org, agent, id.as_str()).await? {
-            Some(row) => {
-                if row.content_hash == hash && row.retired_at.is_none() {
-                    found = Some(row.id);
-                }
-                number += 1;
-            }
-            None => break,
-        }
-    }
-    Ok(found)
 }
 
 async fn alloc_revision(

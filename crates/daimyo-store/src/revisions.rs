@@ -85,6 +85,26 @@ pub async fn get(
     }))
 }
 
+/// Id and gate status of the newest matching revision. Reconciliation also
+/// rechecks unready revisions, but never revives a deleted agent's history.
+pub async fn status_by_hash(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    hash: &str,
+) -> Result<Option<(String, bool, Value)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, ready, conditions FROM revisions
+         WHERE org_id = $1 AND agent = $2 AND content_hash = $3 AND retired_at IS NULL
+         ORDER BY revision_number(id) DESC, id DESC LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(agent)
+    .bind(hash)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Reads the newest ready revision of an agent; retired ones never count.
 pub async fn latest_ready(
     conn: &mut PgConnection,
