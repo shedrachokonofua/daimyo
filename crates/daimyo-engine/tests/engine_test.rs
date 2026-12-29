@@ -27,6 +27,7 @@ use daimyo_types::crd::{
     ConfigRef, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, ModelGrant, OrgSpec, Quotas,
     Resources, SecretRef,
 };
+use daimyo_types::git_route::{GitRestriction, RunnerGitSupport};
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
@@ -8047,10 +8048,22 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let admission = Admission::new(harness.deps(Duration::from_secs(30)));
     let mut mol_req = harness.request(mol_agent, json!({"n": 1}));
     mol_req.idempotency_key = "mol-scoped-1".to_owned();
-    let mol_created = admission
+    let mol_err = admission
         .create_task(&principal, &mol_req)
         .await
-        .expect("molecule runtime admits scoped git write grant and gates on capability");
+        .expect_err("no molecule runner reports the refs restriction");
+    assert_eq!(mol_err.kind, ProblemKind::PolicyDenied);
+    assert!(
+        mol_err
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.ends_with(": refs")),
+        "{mol_err:?}"
+    );
+    assert_eq!(
+        mol_err.extra.get("code").and_then(Value::as_str),
+        Some("scoped_git_unsupported_runtime")
+    );
 
     // 2. Seed a Pod agent with a scoped Git write grant and run it against a
     //    FakeBackend simulating a legacy sidecar (`with_legacy_sidecar`).
@@ -8182,20 +8195,6 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let shutdown = CancellationToken::new();
     let handle = tokio::spawn(Engine::new(legacy_deps.clone()).run(shutdown.clone()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mol_ended = loop {
-        let view = legacy_admission
-            .get(&principal, &mol_created.id)
-            .await
-            .unwrap();
-        if view.state.is_terminal() {
-            break view;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "molecule task did not fail"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
     let ended = loop {
         let view = legacy_admission.get(&principal, &created.id).await.unwrap();
         if view.state.is_terminal() {
@@ -8207,15 +8206,6 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     shutdown.cancel();
     let _ = handle.await;
 
-    assert_eq!(mol_ended.state, TaskState::Failed);
-    assert!(
-        mol_ended
-            .failure_message
-            .as_deref()
-            .is_some_and(|m| m.contains("scoped-git-writes")),
-        "expected legacy runner refusal message for molecule, got {:?}",
-        mol_ended.failure_message
-    );
     assert_eq!(ended.state, TaskState::Failed);
     assert!(
         ended
@@ -8225,6 +8215,30 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
         "expected legacy sidecar refusal message, got {:?}",
         ended.failure_message
     );
+
+    // 3. The same molecule agent launches once a runner reports the
+    //    restriction its grant sets.
+    let reporting = Arc::new(
+        daimyo_launcher::FakeBackend::new().with_molecule_git_support(RunnerGitSupport(vec![
+            std::iter::once(GitRestriction::Refs).collect(),
+        ])),
+    );
+    let deps = Arc::new(daimyo_engine::EngineDeps {
+        store: base_deps.store.clone(),
+        live: None,
+        backend: reporting,
+        broker: legacy_deps.broker.clone(),
+        archive: None,
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: base_deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+        search: base_deps.search.clone(),
+    });
+    let row = run_to_terminal(&harness, deps, mol_agent).await;
+    assert_eq!(row.state, TaskState::Succeeded);
 }
 
 /// R2 §2.3 + M2 waking branch:

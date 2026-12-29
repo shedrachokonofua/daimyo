@@ -16,12 +16,14 @@ use daimyo_types::crd::{
     OperationSpec, Org, PromptSource, Resources, RevisionRef, SchemaRef, Status,
 };
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId};
+use std::sync::Arc;
 
 use daimyo_config::reason;
 use daimyo_config::{
     ControllerConfig, HarnessImages, INSTANCE_LABEL, InMemorySchemas, ReconcileOutcome, apply_org,
     compile_revision, reconcile_agent, resolve_endpoint, waits_on_dependency,
 };
+use daimyo_types::git_route::{GitRestriction, RunnerGitSupport};
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -2551,6 +2553,83 @@ async fn schedule_recreated_during_status_write_cannot_commit_an_orphan() {
             .is_empty(),
         "a snapshot invalidated before status write must not commit a firing definition"
     );
+}
+
+/// Runners whose report changes under a running controller.
+#[derive(Debug, Default)]
+struct Runners(std::sync::Mutex<RunnerGitSupport>);
+
+#[async_trait::async_trait]
+impl daimyo_config::MoleculeGitSupport for Runners {
+    async fn git_support(&self) -> RunnerGitSupport {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn a_molecule_agent_is_ready_only_while_a_runner_enforces_its_git_restrictions() {
+    let store = fresh_store().await;
+    let mut conn = store.engine_conn().await.unwrap();
+    daimyo_store::orgs::upsert(
+        &mut conn,
+        org().as_str(),
+        &json!({"git": {"allowedRepos": ["so/*"]}, "secrets": {"openbaoPath": "orgs/seven30"}}),
+        1,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let mut spec = agent("unused", 1);
+    spec.image = None;
+    spec.operations.clear();
+    spec.config = None;
+    spec.harness = Some(
+        serde_json::from_value(json!({
+            "kind": "molecule", "model": "moira/strong", "systemPrompt": "Push.",
+            "tools": {"web": false}
+        }))
+        .unwrap(),
+    );
+    spec.grants = serde_json::from_value(json!([
+        {"name": "models", "model": {"models": ["moira/strong"], "budgetUsd": 5.0}},
+        {"name": "repo", "git": {"repo": "so/project", "access": "write", "allowPushOptions": false}}
+    ]))
+    .unwrap();
+    let runners = Arc::new(Runners::default());
+    let config = ControllerConfig {
+        harness_images: HarnessImages::from([(
+            daimyo_types::crd::HarnessKind::Molecule,
+            format!("molecule-agent@{DIGEST}"),
+        )]),
+        molecule_git: runners.clone(),
+        ..open_config()
+    };
+    // The same generation throughout: only the runners change.
+    for (reported, ready) in [
+        (vec![], false),
+        (vec![[GitRestriction::PushOptions].into()], true),
+        (vec![[GitRestriction::Refs].into()], false),
+    ] {
+        *runners.0.lock().unwrap() = RunnerGitSupport(reported);
+        let (_, conditions) = reconcile_agent(
+            &store,
+            &InMemorySchemas::new(),
+            &org(),
+            &agent_name(),
+            1,
+            &spec,
+            None,
+            &config,
+        )
+        .await
+        .unwrap();
+        let condition = conditions.iter().find(|c| c.r#type == "Ready").unwrap();
+        assert_eq!(condition.status == "True", ready, "{conditions:?}");
+        if !ready {
+            assert_eq!(condition.reason, reason::GIT_RESTRICTION_UNSUPPORTED);
+            assert!(condition.message.ends_with(": allowPushOptions"));
+        }
+    }
 }
 
 fn live_echo(uid: &str, generation: i64, resource_version: &str) -> daimyo_types::crd::Agent {

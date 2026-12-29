@@ -11279,3 +11279,78 @@ async fn swarm_members_do_not_attach_uncompiled_machine_from_mutable_settings() 
         );
     }
 }
+
+// A request the board refuses whatever its state fails on the first attempt
+// and names the item and its size, never its content.
+#[tokio::test]
+async fn a_refused_board_item_fails_once_and_names_the_item_and_its_size() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let big = format!("'{}'", "secret".repeat(11_000));
+    let long = format!("'{}'", "t".repeat(257));
+    let spec = serde_json::from_value(json!({"machine":{"initial":"watch",
+        "data":{"initial":{"big":big}},
+        "states":{"watch":{
+        "enter":[
+            {"requestBoard":{"title":"one","input":"data.big","name":"single","correlation":"'s'"}},
+            {"requestBoardMany":{"name":"batch","items":"[{'key':'ok','title':'fine'},{'key':'first','title':'a','input':data.big},{'key':'second','title':'b','input':data.big}]"}},
+            {"requestBoard":{"title":format!("={long}"),"name":"titled"}}
+        ],
+        "on":[]
+    }}}}))
+    .unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let id = &machine.instance_id;
+    for _ in 0..7 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let too_large = |key: serde_json::Value| json!({"category":"item_too_large","itemKey":key,"actualBytes":66_000,"limitBytes":65_536});
+    let invalid =
+        json!({"category":"invalid_item","itemKey":null,"actualBytes":null,"limitBytes":null});
+    let expected = [
+        ("single", too_large(serde_json::Value::Null)),
+        ("batch", too_large(json!("first"))),
+        ("titled", invalid),
+    ];
+    for (name, refusal) in &expected {
+        let ended = inbox_items(&h, id, name).await;
+        assert_eq!(ended.len(), 1, "{name}");
+        assert_eq!(ended[0].1["ok"], false);
+        assert_eq!(
+            ended[0].1["error"],
+            json!({"code":"refused","attempts":1,"refusal":refusal}),
+            "{name}"
+        );
+    }
+    let failed = inbox_items(&h, id, "effectFailed").await;
+    assert_eq!(failed.len(), expected.len());
+    for (_, payload) in &failed {
+        assert_eq!(payload["reason"], "refused");
+        assert_eq!(payload["attempts"], 1);
+        assert!(
+            expected.iter().any(|(_, r)| *r == payload["refusal"]),
+            "{payload}"
+        );
+        assert!(payload["effectKey"].is_string());
+    }
+    assert!(!format!("{failed:?}").contains("secretsecret"));
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    let effects: Vec<(String, i32)> =
+        sqlx::query_as("SELECT status, attempts FROM machine_effects WHERE instance_id=$1")
+            .bind(id)
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(effects, vec![("failed".to_owned(), 1); 3]);
+    assert!(
+        h.swarms()
+            .list_items(&h.owner(), &swarm.id, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
