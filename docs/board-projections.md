@@ -68,6 +68,7 @@ on:
 | `settleBoard` | `item` and `status`, `already` or `acceptedBy` |
 | `cancelBoard` | `item` and `mode`, or `item` and `already` for a terminal item or a cancellation already pending in wait mode |
 | `requestApproval` | `approval` and `created` |
+| `withdrawApproval` | `withdrawn`, `reason` and `approval` when present |
 | `recruit` | `recruited` |
 | `retire` | `retired` or `already` |
 

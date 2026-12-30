@@ -14,7 +14,7 @@ pub enum State {
     Resolved,
     /// Its deadline passed first.
     Expired,
-    /// The machine stopped (closed, completed or failed) first.
+    /// The machine stopped or withdrew the question before a decision.
     Canceled,
 }
 
@@ -62,7 +62,7 @@ pub enum Event {
     Resolve,
     /// Its deadline passed (the resolve path or the sweep noticed).
     Expire,
-    /// Its machine stopped.
+    /// Its machine stopped or withdrew this question.
     Cancel,
 }
 

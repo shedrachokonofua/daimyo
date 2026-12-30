@@ -419,6 +419,14 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
     },
+    /// Withdraw this instance's open question by key, without answering it.
+    WithdrawApproval {
+        /// Optional completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
+        /// Original request key.
+        key: String,
+    },
     /// Acquire a lease.
     AcquireLease {
         /// Local name.
@@ -1812,6 +1820,10 @@ fn resolve(
         }
         Action::Call(a) => call(def, a, scope, host, state_name)?,
         Action::RequestApproval(a) => request_approval(a, scope, host, completion)?,
+        Action::WithdrawApproval(a) => Effect::WithdrawApproval {
+            key: approval_key(&a.key, scope, "withdrawApproval.key")?,
+            completion,
+        },
         Action::RequestBoardMany(a) => Effect::RequestBoardMany {
             completion,
             items: fanout_items(
@@ -2173,6 +2185,16 @@ fn call(
     })
 }
 
+fn approval_key(raw: &str, scope: &Scope, field: &str) -> Result<String, String> {
+    let key = text(raw, scope, field)?;
+    if !daimyo_kernel::approval::valid_key(&key) {
+        return Err(format!(
+            "{field} {key:?} must be 1-128 of A-Z a-z 0-9 _ . : -"
+        ));
+    }
+    Ok(key)
+}
+
 /// Resolves a `requestApproval` (INV-APPROVAL-1): the key, title and
 /// message evaluated now and checked, the decisions defaulted, the
 /// deadline fixed. Assignees stay literal (validated at admission), so no
@@ -2184,12 +2206,7 @@ fn request_approval(
     completion: Option<Completion>,
 ) -> Result<Effect, String> {
     use daimyo_kernel::approval;
-    let key = text(&a.key, scope, "requestApproval.key")?;
-    if !approval::valid_key(&key) {
-        return Err(format!(
-            "requestApproval.key {key:?} must be 1-128 of A-Z a-z 0-9 _ . : -"
-        ));
-    }
+    let key = approval_key(&a.key, scope, "requestApproval.key")?;
     let title = text(&a.title, scope, "requestApproval.title")?;
     if title.trim().is_empty() {
         return Err("requestApproval.title is empty".into());
