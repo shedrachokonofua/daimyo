@@ -55,6 +55,51 @@ class RunEnded(RuntimeError):
     """The run ended while the script was still calling; it ends canceled (§11.5)."""
 
 
+class ScriptCallError(RuntimeError):
+    """Structured error raised when the engine rejects or fails a script call."""
+
+    def __init__(self, status, kind, message, *, code=None, failure_reason=None, task_state=None, problem=None):
+        super().__init__(message)
+        self.status = status
+        self.kind = kind
+        self.code = code
+        self.failure_reason = failure_reason
+        self.task_state = task_state
+        self.problem = problem if problem is not None else {}
+
+
+def _rejection(status, raw_body):
+    try:
+        problem = json.loads(raw_body) if raw_body else {}
+        if not isinstance(problem, dict):
+            problem = {}
+    except (ValueError, TypeError):
+        problem = {}
+    kind = problem["type"].rsplit("/", 1)[-1] if isinstance(problem.get("type"), str) else f"http-{status}"
+    errors = problem.get("errors")
+    first = errors[0] if isinstance(errors, list) and errors else None
+    if isinstance(first, str):
+        reason = first.split(":", 1)[0]
+    elif isinstance(first, dict) and isinstance(first.get("message"), str):
+        reason = first["message"]
+    else:
+        reason = None
+    detail = problem.get("detail") if isinstance(problem.get("detail"), str) else (raw_body or None)
+    message = ": ".join(part for part in (kind, reason, detail) if part)
+    code = problem.get("code") if isinstance(problem.get("code"), str) else None
+    failure_reason = problem.get("failureReason") if isinstance(problem.get("failureReason"), str) else None
+    task_state = problem.get("taskState") if isinstance(problem.get("taskState"), str) else None
+    return ScriptCallError(
+        status,
+        kind,
+        message,
+        code=code,
+        failure_reason=failure_reason,
+        task_state=task_state,
+        problem=problem,
+    )
+
+
 async def execute(payload):
     counts = {}
     phases = []
@@ -83,10 +128,20 @@ async def execute(payload):
                 with urllib.request.urlopen(request) as response:
                     return json.load(response)
             except urllib.error.HTTPError as error:
-                message = f"script call failed: {error.code} {error.read().decode()}"
+                raw = error.read().decode(errors="replace")
                 transient = error.code == 429 or error.code >= 500
                 if not transient or spent:
-                    raise (RunEnded(message) if error.code == 409 else RuntimeError(message)) from error
+                    err = _rejection(error.code, raw)
+                    detail = err.problem.get("detail")
+                    terminal_run = (
+                        error.code == 409
+                        and err.kind == "conflict"
+                        and (
+                            err.code == "run-terminal"
+                            or (err.code is None and isinstance(detail, str) and detail.endswith("is terminal"))
+                        )
+                    )
+                    raise (RunEnded(str(err)) if terminal_run else err) from error
             except OSError as error:
                 # A connect error: the engine is unreachable, so the report is retried (K-D2-2).
                 if spent:
@@ -191,7 +246,7 @@ async def execute(payload):
     sys.modules["datetime"] = seeded
     namespace = {"input": payload["input"], "agent": agent, "parallel": parallel,
                  "approval": approval, "wait_event": wait_event, "sleep": sleep, "phase": phase, "log": log, "fail": fail,
-                 "datetime": seeded}
+                 "datetime": seeded, "ScriptCallError": ScriptCallError}
     source = "async def __daimyo_main__():\n" + textwrap.indent(payload["source"], "    ") + "\n    pass\n"
     exec(compile(source, "<workflow>", "exec"), namespace)
     return await namespace["__daimyo_main__"]()

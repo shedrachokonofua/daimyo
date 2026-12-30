@@ -25,6 +25,7 @@ fn message(input: Value) -> TaskMessage {
             trigger: TriggerInfo {
                 kind: TriggerKind::Api,
                 by: "user:test".to_owned(),
+                workflow_run_id: None,
             },
             session: None,
             resume: None,

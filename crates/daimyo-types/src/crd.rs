@@ -40,12 +40,13 @@ impl Duration {
             .parse()
             .map_err(|_| format!("duration {value:?} has a non-numeric amount"))?;
         let seconds = match unit {
-            "s" => number,
-            "m" => number * 60,
-            "h" => number * 3600,
-            "d" => number * 86_400,
+            "s" => Some(number),
+            "m" => number.checked_mul(60),
+            "h" => number.checked_mul(3600),
+            "d" => number.checked_mul(86_400),
             other => return Err(format!("duration {value:?} has unknown unit {other:?}")),
-        };
+        }
+        .ok_or_else(|| format!("duration {value:?} overflows"))?;
         Ok(Self(StdDuration::from_secs(seconds)))
     }
 
@@ -2228,9 +2229,9 @@ pub struct HarnessSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Whether to expose the built-in `update_plan` tool; defaults to `true`
-    /// when omitted. Set to `false` on structured-output-only Molecule agents
-    /// to reclaim one Anthropic cache breakpoint. Currently supported by the
-    /// `molecule` harness.
+    /// when omitted. Set to `false` to omit `update_plan` on Molecule agents
+    /// (only frees an Anthropic tool cache breakpoint if no other eligible tool
+    /// such as `task` remains). Currently supported by the `molecule` harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<bool>,
     /// Model slots the CLI's own secondary calls run on (§6.3): each alias
@@ -4029,6 +4030,14 @@ spec:
             serde_json::from_value::<HarnessSpec>(rendered).unwrap(),
             disabled
         );
+    }
+
+    #[test]
+    fn duration_parse_rejects_overflow() {
+        assert!(Duration::parse("18446744073709551615m").is_err());
+        assert!(Duration::parse("99999999999999999999s").is_err());
+        assert!(Duration::parse("307445734561825860d").is_err());
+        assert_eq!(Duration::parse("2h").unwrap().as_secs(), 7200);
     }
 
     #[test]

@@ -1461,6 +1461,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                         .deadline
                         .filter(|d| !d.is_zero())
                         .map(|d| d.min(self.deps.cfg.deadline_max)),
+                    deadline_cap: req.deadline_cap,
                     request_id: None,
                     files: Vec::new(),
                     outcome: None,

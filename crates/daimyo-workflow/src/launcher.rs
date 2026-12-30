@@ -44,6 +44,9 @@ pub struct CreateTaskRequest {
     /// Optional task deadline (e.g. a script workflow's `spec.timeout`, clamped
     /// by the server's configured `deadlines.max`).
     pub deadline: Option<std::time::Duration>,
+    /// Optional absolute upper bound (e.g. an owning workflow run's deadline),
+    /// enforced without perturbing the idempotency request hash across replays.
+    pub deadline_cap: Option<chrono::DateTime<chrono::Utc>>,
     /// Optional lease-group turn priority (1 goes first, 5 last).
     pub priority: Option<i16>,
     /// Optional lease-group turn fairness key.

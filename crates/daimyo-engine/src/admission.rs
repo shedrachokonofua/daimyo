@@ -198,6 +198,9 @@ impl Admission {
         let hash = request_hash(req, endpoint);
         let legacy_no_files_hash = (!req.files.is_empty() && req.accounting.is_none())
             .then(|| request_hash_without_files(req, endpoint));
+        let legacy_no_deadline_hash = (req.trigger.kind == TriggerKind::Workflow
+            && req.deadline.is_some())
+        .then(|| request_hash_without_deadline(req, endpoint));
         if let Some((resource_id, held_hash)) = idempotency::held_with_hash(&mut tx, early_key)
             .await
             .map_err(unavailable)?
@@ -213,6 +216,15 @@ impl Admission {
                 && held_hash.as_deref() == Some(legacy.as_str())
                 && let Ok(row) = load_row(&mut tx, &existing).await
                 && row.files == daimyo_store::jsonb::encode(&req.files).unwrap_or_default()
+            {
+                hash_mismatch = false;
+            }
+            if hash_mismatch
+                && let Some(ref legacy) = legacy_no_deadline_hash
+                && held_hash.as_deref() == Some(legacy.as_str())
+                && let Ok(row) = load_row(&mut tx, &existing).await
+                && serde_json::from_value::<daimyo_types::task::TriggerInfo>(row.trigger)
+                    .is_ok_and(|trigger| trigger.kind == TriggerKind::Workflow)
             {
                 hash_mismatch = false;
             }
@@ -438,11 +450,12 @@ impl Admission {
         .await?;
 
         // The requested deadline is input too: positive and at most the §17
-        // maximum. The operation's deadline may still shorten it.
+        // maximum. The operation's deadline may still shorten it. An optional
+        // absolute `deadline_cap` (for example, the parent workflow deadline)
+        // clamps `deadline_at` without disturbing the idempotency hash.
         let operation_deadline = operation.deadline.map(|d| Duration::from_secs(d.as_secs()));
         let deadline = compute_deadline(req.deadline, operation_deadline, &self.deps.cfg)?;
-        let deadline_at =
-            admitted_at + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
+        let deadline_at = clamp_deadline_cap(admitted_at, deadline, req.deadline_cap)?;
 
         // 3c. A background call (§11a.9) must come from a session whose pinned
         // revision enabled background jobs. The session row is locked first,
@@ -485,6 +498,15 @@ impl Admission {
                     && held.as_deref() == Some(legacy.as_str())
                     && let Ok(row) = load_row(&mut tx, &existing).await
                     && row.files == daimyo_store::jsonb::encode(&req.files).unwrap_or_default()
+                {
+                    hash_mismatch = false;
+                }
+                if hash_mismatch
+                    && let Some(ref legacy) = legacy_no_deadline_hash
+                    && held.as_deref() == Some(legacy.as_str())
+                    && let Ok(row) = load_row(&mut tx, &existing).await
+                    && serde_json::from_value::<daimyo_types::task::TriggerInfo>(row.trigger)
+                        .is_ok_and(|trigger| trigger.kind == TriggerKind::Workflow)
                 {
                     hash_mismatch = false;
                 }
@@ -1952,26 +1974,57 @@ fn invalid_deadline(message: String) -> Problem {
         )
 }
 
+/// Applies an optional absolute upper bound (such as a parent workflow's
+/// deadline) to the computed task deadline.
+fn clamp_deadline_cap(
+    admitted_at: DateTime<Utc>,
+    deadline: Duration,
+    deadline_cap: Option<DateTime<Utc>>,
+) -> Result<DateTime<Utc>, Problem> {
+    if let Some(cap) = deadline_cap
+        && cap <= admitted_at
+    {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail("the workflow run deadline has passed")
+            .with_extra("code", json!("run-terminal")));
+    }
+    let deadline_at =
+        admitted_at + chrono::Duration::from_std(deadline).unwrap_or(chrono::Duration::MAX);
+    Ok(deadline_cap.map_or(deadline_at, |cap| deadline_at.min(cap)))
+}
+
 /// The hash an idempotency key is bound to: everything that selects and shapes
 /// the task, so the same key on another target or body is told apart (§8.2).
 fn request_hash(req: &CreateTask, endpoint: &str) -> String {
-    request_hash_inner(req, endpoint, true)
+    request_hash_inner(req, endpoint, true, true)
 }
 
 /// Pre-deploy hash shape (omitting `files`) used only when comparing an
 /// already-held non-accounting key whose stored task row carries the exact same
 /// `files` payload, so identical retries across a rolling deploy do not conflict.
 fn request_hash_without_files(req: &CreateTask, endpoint: &str) -> String {
-    request_hash_inner(req, endpoint, false)
+    request_hash_inner(req, endpoint, false, true)
 }
 
-fn request_hash_inner(req: &CreateTask, endpoint: &str, include_files: bool) -> String {
+/// Pre-deploy workflow script hash shape (`deadline: null`) used only when
+/// replaying an already-held workflow key admitted before script timeouts were
+/// forwarded.
+fn request_hash_without_deadline(req: &CreateTask, endpoint: &str) -> String {
+    request_hash_inner(req, endpoint, true, false)
+}
+
+fn request_hash_inner(
+    req: &CreateTask,
+    endpoint: &str,
+    include_files: bool,
+    include_deadline: bool,
+) -> String {
     let mut shape = json!({
         "project": req.project.as_str(),
         "agent": req.agent.as_str(),
         "operation": req.operation.as_str(),
         "endpoint": endpoint,
-        "deadline": req.deadline.map(|d| d.as_secs()),
+        "deadline": include_deadline.then_some(req.deadline).flatten().map(|d| d.as_secs()),
         "input": &req.input,
         "outcome": &req.outcome,
     });
@@ -2986,5 +3039,41 @@ mod tests {
         assert_ne!(base, h_p1);
         assert_ne!(h_p1, h_p1_key);
         assert_ne!(h_p1_key, h_p1_other_key);
+    }
+
+    #[test]
+    fn deadline_cap_clamps_without_perturbing_request_hash_and_matches_legacy_none() {
+        let now = Utc::now();
+        let mut req = sample_req(None, None);
+        let base_hash = request_hash(&req, "stable");
+
+        req.deadline_cap = Some(now + chrono::Duration::seconds(60));
+        assert_eq!(
+            request_hash(&req, "stable"),
+            base_hash,
+            "deadline_cap must not disturb the idempotency request hash"
+        );
+
+        req.deadline = Some(Duration::from_secs(300));
+        assert_ne!(request_hash(&req, "stable"), base_hash);
+        assert_eq!(
+            request_hash_without_deadline(&req, "stable"),
+            base_hash,
+            "legacy workflow keys created with deadline: None remain replayable"
+        );
+
+        let cap_early = now + chrono::Duration::seconds(60);
+        assert_eq!(
+            clamp_deadline_cap(now, Duration::from_secs(3600), Some(cap_early)).unwrap(),
+            cap_early
+        );
+        let cap_late = now + chrono::Duration::seconds(7200);
+        assert_eq!(
+            clamp_deadline_cap(now, Duration::from_secs(3600), Some(cap_late)).unwrap(),
+            now + chrono::Duration::seconds(3600)
+        );
+        let err = clamp_deadline_cap(now, Duration::from_secs(60), Some(now)).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::Conflict);
+        assert_eq!(err.extra.get("code"), Some(&json!("run-terminal")));
     }
 }

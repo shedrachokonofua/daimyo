@@ -151,7 +151,9 @@ impl fmt::Display for TaskState {
 pub enum FailureReason {
     /// The pod or the agent never became ready.
     Start,
-    /// The agent container crashed.
+    /// The agent container crashed (explicitly recorded; the normal task state
+    /// machine currently maps runtime disappearance and reported failures to
+    /// `lost`, `start`, or `agent_error`).
     Crash,
     /// The pod disappeared without a terminal event.
     Lost,
@@ -337,6 +339,11 @@ pub struct TriggerInfo {
     pub kind: TriggerKind,
     /// The `sub` of the principal that started the task.
     pub by: String,
+    /// Owning workflow run identifier when started by a workflow step or
+    /// script call, persisted atomically in `tasks.trigger` at admission so
+    /// supervisors do not race `workflow_steps` insertion for cache affinity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
 }
 
 impl TriggerInfo {
@@ -345,7 +352,15 @@ impl TriggerInfo {
         Self {
             kind,
             by: by.into(),
+            workflow_run_id: None,
         }
+    }
+
+    /// Attaches the owning workflow run identifier for workflow-spawned tasks.
+    #[must_use]
+    pub fn with_workflow_run_id(mut self, workflow_run_id: impl Into<String>) -> Self {
+        self.workflow_run_id = Some(workflow_run_id.into());
+        self
     }
 }
 
@@ -409,6 +424,15 @@ mod tests {
         assert_eq!(json, r#"{"kind":"api","by":"user:shdrch"}"#);
         let back: TriggerInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(back, info);
+
+        let wf =
+            TriggerInfo::new(TriggerKind::Workflow, "user:shdrch").with_workflow_run_id("01JRUN");
+        let wf_json = serde_json::to_string(&wf).unwrap();
+        assert_eq!(
+            wf_json,
+            r#"{"kind":"workflow","by":"user:shdrch","workflow_run_id":"01JRUN"}"#
+        );
+        assert_eq!(serde_json::from_str::<TriggerInfo>(&wf_json).unwrap(), wf);
     }
 
     #[test]

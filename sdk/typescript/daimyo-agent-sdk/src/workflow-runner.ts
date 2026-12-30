@@ -11,7 +11,14 @@
 import { Agent, TaskCanceled, apiUrl } from "../src/index.ts";
 import type { TaskContext } from "../src/index.ts";
 
-/** Structured task failure reasons used for classified retries on `agent()`. */
+/**
+ * Structured task failure reasons used for classified retries on `agent()`.
+ *
+ * Note: `lost` requires explicit opt-in in `retryOn` (omitted from defaults
+ * because unreadable journals leave interrupted tool calls unknown). Normal
+ * task transitions currently emit `lost`, `start`, or `agent_error`; `crash`
+ * is retained for tasks that record it explicitly.
+ */
 export type FailureReason =
   | "start"
   | "crash"
@@ -29,11 +36,11 @@ export type FailureReason =
 
 /** Optional classified retry policy for a script `agent()` call (§11.5). */
 export type AgentRetryOptions = {
-  /** Total attempts allowed, including the first. */
+  /** Total attempts allowed, including the first (retries count toward the call cap). */
   maxAttempts: number;
   /** Exponential backoff bounds between attempts (defaults to 1s..=30s). */
   backoff?: { initial: string; max: string };
-  /** Structured `FailureReason` values eligible for retry (defaults to start/crash/lost). */
+  /** Structured `FailureReason` values eligible for retry (defaults to start/crash; `lost` requires explicit opt-in). */
   retryOn?: FailureReason[];
 };
 
@@ -433,12 +440,18 @@ async function postCall(
     }
     if (response === undefined) throw failure;
     const problem = (await response.json().catch(() => ({}))) as ProblemBody;
-    // The engine answers 409 once the run is terminal: it was canceled under
-    // this runner, which then ends canceled rather than failed (§11.5).
-    if (response.status === 409) {
-      throw new TaskCanceled(rejection(response.status, problem).message);
+    const err = rejection(response.status, problem);
+    // Only a terminal workflow-run 409 conflict means the run was canceled
+    // under this runner; other 409s (such as revision-not-ready) fail normally.
+    const terminalRun =
+      response.status === 409 &&
+      err.kind === "conflict" &&
+      (err.code === "run-terminal" ||
+        (err.code === undefined && problem.detail?.endsWith("is terminal") === true));
+    if (terminalRun) {
+      throw new TaskCanceled(err.message);
     }
-    throw rejection(response.status, problem);
+    throw err;
   }
 }
 
@@ -446,7 +459,8 @@ async function postCall(
 type ProblemBody = {
   type?: string;
   detail?: string;
-  errors?: string[];
+  code?: string;
+  errors?: unknown[];
   failureReason?: string;
   taskState?: string;
 };
@@ -455,6 +469,7 @@ type ProblemBody = {
 export class ScriptCallError extends Error {
   readonly status: number;
   readonly kind: string;
+  readonly code?: string;
   readonly failureReason?: string;
   readonly taskState?: string;
 
@@ -462,6 +477,7 @@ export class ScriptCallError extends Error {
     status: number,
     kind: string,
     message: string,
+    code?: string,
     failureReason?: string,
     taskState?: string,
   ) {
@@ -469,6 +485,7 @@ export class ScriptCallError extends Error {
     this.name = "ScriptCallError";
     this.status = status;
     this.kind = kind;
+    this.code = code;
     this.failureReason = failureReason;
     this.taskState = taskState;
   }
@@ -480,9 +497,25 @@ export class ScriptCallError extends Error {
  */
 function rejection(status: number, problem: ProblemBody): ScriptCallError {
   const kind = problem.type?.split("/").pop() ?? `http-${status}`;
-  const reason = problem.errors?.[0]?.split(":")[0];
+  const firstError = problem.errors?.[0];
+  const reason =
+    typeof firstError === "string"
+      ? firstError.split(":")[0]
+      : firstError &&
+          typeof firstError === "object" &&
+          "message" in firstError &&
+          typeof firstError.message === "string"
+        ? firstError.message
+        : undefined;
   const message = [kind, reason, problem.detail].filter(Boolean).join(": ");
-  return new ScriptCallError(status, kind, message, problem.failureReason, problem.taskState);
+  return new ScriptCallError(
+    status,
+    kind,
+    message,
+    problem.code,
+    problem.failureReason,
+    problem.taskState,
+  );
 }
 
 /** FNV-1a, the seed for the replay's `Math.random` (§11.5). */

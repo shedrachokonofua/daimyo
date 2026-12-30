@@ -331,6 +331,69 @@ describe("parseAgentRef and cross-project agent() calls", () => {
       server.stop(true);
     }
   });
+
+  test("durableCall handles object schema validation errors without throwing TypeError", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json(
+          {
+            type: "https://daimyo.home.shdr.ch/errors/invalid-input",
+            detail: "input does not match the schema",
+            errors: [{ path: "/x", message: "missing required property" }],
+            code: "schema-error",
+          },
+          { status: 422 },
+        );
+      },
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const err = (await durableCall(SCOPE, "01JRUN", { phase: ".", index: 0 }, {
+        kind: "agent",
+        agent: "echo",
+        operation: "say",
+        input: {},
+      }).catch((e: unknown) => e)) as ScriptCallError;
+      expect(err).toBeInstanceOf(ScriptCallError);
+      expect(err.code).toBe("schema-error");
+      expect(err.message).toContain("missing required property");
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
+
+  test("non-terminal 409 (revision-not-ready) throws ScriptCallError instead of TaskCanceled", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json(
+          {
+            type: "https://daimyo.home.shdr.ch/errors/revision-not-ready",
+            status: 409,
+            detail: "revision is not ready",
+          },
+          { status: 409 },
+        );
+      },
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const err = await durableCall(SCOPE, "01JRUN", { phase: ".", index: 0 }, {
+        kind: "agent",
+        agent: "echo",
+        operation: "say",
+        input: {},
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ScriptCallError);
+      expect(err).not.toBeInstanceOf(TaskCanceled);
+      expect((err as ScriptCallError).kind).toBe("revision-not-ready");
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
 });
 
 describe("scriptOutput", () => {

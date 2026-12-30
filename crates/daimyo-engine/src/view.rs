@@ -35,6 +35,11 @@ pub struct CreateTask {
     /// Requested deadline: over zero and at most the 8 h maximum, else
     /// `invalid-input` (§17); the operation's deadline may shorten it.
     pub deadline: Option<Duration>,
+    /// Optional absolute upper bound (for example, an owning workflow run's
+    /// deadline). Not hashed in `request_hash` so replays across wall-clock
+    /// delays retain the exact idempotency identity while capping `deadline_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_cap: Option<DateTime<Utc>>,
     /// Request id for audit correlation, when the task came from a request.
     pub request_id: Option<String>,
     /// Objects copied into `/workspace/inputs` before the agent starts
@@ -95,6 +100,7 @@ impl Default for CreateTask {
             idempotency_key: String::new(),
             trigger: TriggerInfo::new(daimyo_types::task::TriggerKind::Api, ""),
             deadline: None,
+            deadline_cap: None,
             request_id: None,
             files: Vec::new(),
             outcome: None,

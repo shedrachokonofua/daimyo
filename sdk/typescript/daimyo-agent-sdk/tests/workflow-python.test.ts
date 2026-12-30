@@ -299,12 +299,71 @@ return {
     // The engine answers 409 once the run is terminal (D-Q6).
     const server = Bun.serve({ port: 0, fetch: () => new Response(
       JSON.stringify({ type: "https://daimyo.home.shdr.ch/errors/conflict", status: 409,
+        code: "run-terminal",
         detail: "workflow run run is canceled, which is terminal" }),
       { status: 409, headers: { "content-type": "application/problem+json" } },
     ) });
     try {
       await expect(runAt(`http://127.0.0.1:${server.port}`, 'await sleep("1s")', "2026-10-11T00:00:00Z"))
         .rejects.toBeInstanceOf(TaskCanceled);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("Python exposes structured ScriptCallError and treats non-terminal 409 as failure", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { call?: { agent?: string } };
+        if (body.call?.agent === "not-ready") {
+          return new Response(
+            JSON.stringify({
+              type: "https://daimyo.home.shdr.ch/errors/revision-not-ready",
+              status: 409,
+              detail: "revision is not ready",
+            }),
+            { status: 409, headers: { "content-type": "application/problem+json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            type: "https://daimyo.home.shdr.ch/errors/invalid-input",
+            status: 422,
+            code: "schema-error",
+            failureReason: "schema",
+            taskState: "failed",
+            errors: [{ path: "/x", message: "bad input" }],
+            detail: "the agent call failed",
+          }),
+          { status: 422, headers: { "content-type": "application/problem+json" } },
+        );
+      },
+    });
+    try {
+      const result = await runAt(
+        `http://127.0.0.1:${server.port}`,
+        [
+          "try:",
+          '    await agent("echo/say", {})',
+          "except ScriptCallError as err:",
+          '    captured = {"status": err.status, "kind": err.kind, "code": err.code, "failureReason": err.failure_reason, "taskState": err.task_state}',
+          "try:",
+          '    await agent("not-ready/say", {})',
+          "except ScriptCallError as err:",
+          '    captured["conflictKind"] = err.kind',
+          "return captured",
+        ].join("\n"),
+        "2026-10-11T00:00:00Z",
+      );
+      expect(result).toEqual({
+        status: 422,
+        kind: "invalid-input",
+        code: "schema-error",
+        failureReason: "schema",
+        taskState: "failed",
+        conflictKind: "revision-not-ready",
+      });
     } finally {
       server.stop(true);
     }

@@ -947,10 +947,7 @@ async fn drive_script(
         }
         return Ok(true);
     }
-    script::finish_from_runner(conn, run, runner, &task).await?;
-    // The run ending cancels nothing of its own: child tasks belong to the
-    // script's call steps, which finish_run stops.
-    let _ = orphans;
+    script::finish_from_runner(conn, run, runner, &task, orphans).await?;
     Ok(false)
 }
 
@@ -1171,7 +1168,8 @@ async fn start_agent(
                     max_lifetime: session.max_lifetime,
                     input: call.input.clone(),
                     idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
-                    trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+                    trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone())
+                        .with_workflow_run_id(run.id.clone()),
                     memory: call.memory.clone(),
                 },
             )
@@ -1190,10 +1188,12 @@ async fn start_agent(
                 input: call.input.clone(),
                 endpoint: call.endpoint.clone(),
                 idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
-                trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+                trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone())
+                    .with_workflow_run_id(run.id.clone()),
                 model: call.model.clone(),
                 reasoning_effort: call.reasoning_effort.clone(),
                 deadline: None,
+                deadline_cap: run.deadline,
                 priority: call.priority,
                 fairness_key: call.fairness_key.clone(),
             },

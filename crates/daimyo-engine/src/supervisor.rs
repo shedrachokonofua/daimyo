@@ -317,8 +317,7 @@ impl Supervisor {
         }
         let compiled = load_compiled(&mut tx, &row).await?;
         let meta = task_meta(&row, compiled.config_version())?;
-        let cache_affinity =
-            resolve_workflow_cache_affinity(&mut *tx, task, meta.trigger.kind).await;
+        let cache_affinity = resolve_workflow_cache_affinity(&mut *tx, task, &meta.trigger).await;
         let org = row.org().map_err(|err| err.to_string())?;
         let events = TaskEvents::new(&org, &meta.project, &meta.agent, task);
         Ok(Self {
@@ -3214,14 +3213,28 @@ impl WorkflowStepLookup for PgConnection {
 }
 
 /// Resolves the owning workflow run id as `cache_affinity` for workflow-spawned
-/// tasks so every step in a run shares prompt-cache / router affinity.
+/// tasks so every step in a run shares provider-level `prompt_cache_key` /
+/// affinity headers.
+///
+/// Prefers `trigger.workflow_run_id` (persisted atomically in `tasks.trigger`
+/// at admission, avoiding any race with `workflow_steps` insertion), falling
+/// back to `workflow_steps::find_by_task` only for pre-deploy tasks.
+/// Note: Moira currently pins routing by `principal + session`, so sibling
+/// tasks carrying distinct task principals do not yet share a Moira routing pin.
 async fn resolve_workflow_cache_affinity<L: WorkflowStepLookup + ?Sized>(
     lookup: &mut L,
     task: &TaskId,
-    trigger_kind: daimyo_types::task::TriggerKind,
+    trigger: &TriggerInfo,
 ) -> Option<String> {
-    if trigger_kind != daimyo_types::task::TriggerKind::Workflow {
+    if trigger.kind != daimyo_types::task::TriggerKind::Workflow {
         return None;
+    }
+    if let Some(run_id) = trigger
+        .workflow_run_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    {
+        return Some(run_id.to_owned());
     }
     lookup
         .workflow_run_id(task.as_str())
@@ -3465,6 +3478,7 @@ mod tests {
             trigger: TriggerInfo {
                 kind: TriggerKind::Api,
                 by: "user:test".to_owned(),
+                workflow_run_id: None,
             },
             session: None,
             resume: None,
@@ -3561,12 +3575,13 @@ mod tests {
         }
 
         let task = TaskId::generate();
+        let api_trigger = TriggerInfo::new(TriggerKind::Api, "user:test");
         let mut api_lookup = StubLookup {
             run_id: Some("01JRUN".to_owned()),
             calls: 0,
         };
         assert_eq!(
-            super::resolve_workflow_cache_affinity(&mut api_lookup, &task, TriggerKind::Api).await,
+            super::resolve_workflow_cache_affinity(&mut api_lookup, &task, &api_trigger).await,
             None
         );
         assert_eq!(
@@ -3574,12 +3589,30 @@ mod tests {
             "non-workflow tasks skip the step lookup"
         );
 
+        let wf_direct =
+            TriggerInfo::new(TriggerKind::Workflow, "user:test").with_workflow_run_id("01JDIRECT");
+        let mut direct_lookup = StubLookup {
+            run_id: Some("01JFALLBACK".to_owned()),
+            calls: 0,
+        };
+        assert_eq!(
+            super::resolve_workflow_cache_affinity(&mut direct_lookup, &task, &wf_direct)
+                .await
+                .as_deref(),
+            Some("01JDIRECT")
+        );
+        assert_eq!(
+            direct_lookup.calls, 0,
+            "admitted workflow_run_id avoids racing workflow_steps insertion"
+        );
+
+        let wf_legacy = TriggerInfo::new(TriggerKind::Workflow, "user:test");
         let mut wf_lookup = StubLookup {
             run_id: Some("01JRUN".to_owned()),
             calls: 0,
         };
         assert_eq!(
-            super::resolve_workflow_cache_affinity(&mut wf_lookup, &task, TriggerKind::Workflow)
+            super::resolve_workflow_cache_affinity(&mut wf_lookup, &task, &wf_legacy)
                 .await
                 .as_deref(),
             Some("01JRUN")
@@ -3591,8 +3624,7 @@ mod tests {
             calls: 0,
         };
         assert_eq!(
-            super::resolve_workflow_cache_affinity(&mut blank_lookup, &task, TriggerKind::Workflow)
-                .await,
+            super::resolve_workflow_cache_affinity(&mut blank_lookup, &task, &wf_legacy).await,
             None
         );
 
@@ -3601,12 +3633,7 @@ mod tests {
             calls: 0,
         };
         assert_eq!(
-            super::resolve_workflow_cache_affinity(
-                &mut missing_lookup,
-                &task,
-                TriggerKind::Workflow
-            )
-            .await,
+            super::resolve_workflow_cache_affinity(&mut missing_lookup, &task, &wf_legacy).await,
             None
         );
     }
