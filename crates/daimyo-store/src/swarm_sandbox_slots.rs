@@ -703,22 +703,29 @@ pub async fn mark_prepared(
         == 1)
 }
 
-/// Acquires a bounded preparation lease on a bound slot at `generation` and
-/// clears `parked_at` so the sweeper cannot park or release it while
-/// `prepareSandbox` runs.
+/// Acquires an exclusive, bounded preparation lease on a bound slot at
+/// `generation` owned by `token`, and clears `parked_at` so the sweeper cannot
+/// park or release it while `prepareSandbox` runs. Returns `false` when the
+/// generation moved or another live preparation holds the slot.
 pub async fn hold_preparing(
     conn: &mut PgConnection,
     held: &Slot,
+    token: &str,
     lease: std::time::Duration,
 ) -> Result<bool> {
     Ok(sqlx::query(
         "UPDATE swarm_sandbox_slots \
-         SET preparing_until = now() + interval '1 second' * $4, parked_at = NULL, updated_at = now() \
-         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound'",
+         SET preparing_token = $4, \
+             preparing_until = now() + interval '1 second' * $5, \
+             parked_at = NULL, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
+           AND (preparing_until IS NULL OR preparing_until <= now() \
+                OR preparing_token IS NULL OR preparing_token = $4)",
     )
     .bind(&held.sandbox_id)
     .bind(held.slot)
     .bind(held.generation)
+    .bind(token)
     .bind(lease.as_secs_f64())
     .execute(conn)
     .await?
@@ -726,21 +733,24 @@ pub async fn hold_preparing(
         == 1)
 }
 
-/// Extends an active preparation lease without resurrecting a cleared hold.
+/// Extends an active preparation lease owned by `token` without resurrecting a
+/// cleared hold or extending another preparation's lease.
 pub async fn renew_preparing(
     conn: &mut PgConnection,
     held: &Slot,
+    token: &str,
     lease: std::time::Duration,
 ) -> Result<bool> {
     Ok(sqlx::query(
         "UPDATE swarm_sandbox_slots \
-         SET preparing_until = now() + interval '1 second' * $4, updated_at = now() \
+         SET preparing_until = now() + interval '1 second' * $5, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
-           AND preparing_until IS NOT NULL",
+           AND preparing_token = $4 AND preparing_until IS NOT NULL",
     )
     .bind(&held.sandbox_id)
     .bind(held.slot)
     .bind(held.generation)
+    .bind(token)
     .bind(lease.as_secs_f64())
     .execute(conn)
     .await?
@@ -748,19 +758,27 @@ pub async fn renew_preparing(
         == 1)
 }
 
-/// Clears a preparation lease when `prepareSandbox` finishes or fails.
-pub async fn clear_preparing(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE swarm_sandbox_slots SET preparing_until = NULL, updated_at = now() \
-         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound'",
+/// Clears a preparation lease owned by `token` when `prepareSandbox` finishes
+/// or fails, waking any other preparation waiting for the same member's slot.
+pub async fn clear_preparing(conn: &mut PgConnection, held: &Slot, token: &str) -> Result<bool> {
+    let cleared = sqlx::query(
+        "UPDATE swarm_sandbox_slots \
+         SET preparing_token = NULL, preparing_until = NULL, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
+           AND preparing_token = $4",
     )
     .bind(&held.sandbox_id)
     .bind(held.slot)
     .bind(held.generation)
-    .execute(conn)
+    .bind(token)
+    .execute(&mut *conn)
     .await?
     .rows_affected()
-        == 1)
+        == 1;
+    if cleared {
+        crate::log_wake::notify_work(conn, crate::workspace_queue::WAKE_TOPIC).await?;
+    }
+    Ok(cleared)
 }
 
 /// Starts releasing a bound slot, if it is still at the generation of `held`,

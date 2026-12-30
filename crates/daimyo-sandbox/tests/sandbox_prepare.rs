@@ -1386,3 +1386,162 @@ async fn cold_session_preparation_holds_slot_against_sweep_and_expires_after_cra
     );
     tx.commit().await.unwrap();
 }
+
+#[tokio::test]
+async fn overlapping_preparations_for_same_member_serialize_and_stay_held() {
+    let env = TestEnv::new(true, "1s").await;
+    let member = env.add_member("builder-1").await;
+    let waiter = env.add_member("builder-2").await;
+    let session = session_id_of(&member);
+    let waiter_session = session_id_of(&waiter);
+
+    let mut tx = env.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE sessions SET state = 'cold', pod_handle = NULL WHERE id = $1")
+        .bind(&session)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO swarm_sandbox_waits (swarm_id, session_id, org_id, seen_at) \
+         VALUES ($1, $2, $3, now())",
+    )
+    .bind(&env.swarm_id)
+    .bind(&waiter_session)
+    .bind(ORG)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let signal_dir = tempfile::tempdir().unwrap();
+    let p1_started = signal_dir.path().join("p1_started");
+    let p1_release = signal_dir.path().join("p1_release");
+    let p2_started = signal_dir.path().join("p2_started");
+    let p2_release = signal_dir.path().join("p2_release");
+    let cmd1 = format!(
+        "echo p1 > '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+        p1_started.display(),
+        p1_release.display()
+    );
+    let cmd2 = format!(
+        "echo p2 > '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+        p2_started.display(),
+        p2_release.display()
+    );
+
+    let svc1 = env.service.clone();
+    let m1 = member.clone();
+    let commit_a = env.commit_a.clone();
+    let task1 = tokio::spawn(async move {
+        svc1.swarm_sandbox_prepare(
+            &m1,
+            PrepareRequest {
+                timeout: Duration::from_secs(30),
+                path: "first".to_owned(),
+                repo: "org/app".to_owned(),
+                commit: commit_a,
+                commands: vec![cmd1],
+            },
+        )
+        .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !p1_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first preparation command never started"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Start a second preparation for the same member while the first holds the slot.
+    let svc2 = env.service.clone();
+    let m2 = member.clone();
+    let commit_b = env.commit_b.clone();
+    let task2 = tokio::spawn(async move {
+        svc2.swarm_sandbox_prepare(
+            &m2,
+            PrepareRequest {
+                timeout: Duration::from_secs(30),
+                path: "second".to_owned(),
+                repo: "org/app".to_owned(),
+                commit: commit_b,
+                commands: vec![cmd2],
+            },
+        )
+        .await
+    });
+
+    // The second preparation must wait until the first finishes.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !p2_started.exists(),
+        "second preparation must not overlap the first on the same member slot"
+    );
+
+    // Another token must not overwrite, renew, or clear the active hold.
+    let mut tx = env.store.engine_tx().await.unwrap();
+    let held = slots::held_by(&mut tx, &env.swarm_id, &session)
+        .await
+        .unwrap()
+        .expect("slot bound during first preparation");
+    assert!(
+        !slots::hold_preparing(&mut tx, &held, "wrong-token", Duration::from_secs(120))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !slots::renew_preparing(&mut tx, &held, "wrong-token", Duration::from_secs(120))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !slots::clear_preparing(&mut tx, &held, "wrong-token")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    // Release preparation 1 and wait for preparation 2 to start on the same slot.
+    std::fs::write(&p1_release, "go").unwrap();
+    let r1 = task1.await.unwrap();
+    assert!(r1.ok, "{r1:?}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !p2_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "second preparation command never started after first finished"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // While preparation 2 runs after preparation 1 finished, the slot must stay held.
+    let mut tx = env.store.engine_tx().await.unwrap();
+    let held2 = slots::held_by(&mut tx, &env.swarm_id, &session)
+        .await
+        .unwrap()
+        .expect("slot still bound during second preparation");
+    assert_eq!(slots::park_cold(&mut tx).await.unwrap(), 0);
+    let releasable = slots::to_release(&mut tx, Utc::now() - TimeDelta::minutes(2), 16)
+        .await
+        .unwrap();
+    assert!(
+        releasable.iter().all(|s| s.session_id != held2.session_id),
+        "slot must stay held during second preparation: {releasable:?}"
+    );
+    assert!(
+        slots::begin_release(&mut tx, &held2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+
+    std::fs::write(&p2_release, "go").unwrap();
+    let r2 = task2.await.unwrap();
+    assert!(r2.ok, "{r2:?}");
+    assert_eq!(r1.sandbox.unwrap().slot, r2.sandbox.unwrap().slot);
+    assert_ne!(r1.checkout_path, r2.checkout_path);
+}

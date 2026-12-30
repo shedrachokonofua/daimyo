@@ -295,6 +295,17 @@ enum ShellRun {
     },
 }
 
+struct BusySlot {
+    pod: SandboxRow,
+    slot: Slot,
+    message: String,
+}
+
+enum PlaceFailure {
+    Allocation(String),
+    Busy(Box<BusySlot>),
+}
+
 /// Duration of the durable slot hold lease renewed during `prepareSandbox`.
 const PREPARE_HOLD_LEASE: Duration = Duration::from_secs(120);
 /// Interval between renewals of the durable slot hold lease.
@@ -309,7 +320,7 @@ struct PrepareHoldGuard {
 }
 
 impl PrepareHoldGuard {
-    fn start(store: Store, org: OrgName, slot: Slot) -> Self {
+    fn start(store: Store, org: OrgName, slot: Slot, token: String) -> Self {
         let cancel = tokio_util::sync::CancellationToken::new();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
@@ -327,6 +338,7 @@ impl PrepareHoldGuard {
                         match swarm_sandbox_slots::renew_preparing(
                             &mut tx,
                             &slot,
+                            &token,
                             PREPARE_HOLD_LEASE,
                         )
                         .await
@@ -520,16 +532,42 @@ impl SandboxService {
             }
         };
 
-        // Stage 1: Allocation (timeout before running sandbox => allocation).
-        let (pod, slot) = match self.place_until(&member, deadline).await {
+        // Stage 1: Allocation (timeout before running sandbox => allocation;
+        // timeout after binding a running sandbox while waiting on an earlier
+        // preparation for the same member => timeout).
+        let token = ulid::Ulid::generate().to_string();
+        let (pod, slot) = match self.place_until(&member, &token, deadline).await {
             Ok(pair) => pair,
-            Err(message) => {
+            Err(PlaceFailure::Allocation(message)) => {
                 result.fail(started, PrepareFailureKind::Allocation, message, "");
+                return result;
+            }
+            Err(PlaceFailure::Busy(busy)) => {
+                let BusySlot { pod, slot, message } = *busy;
+                let pod_uid = self
+                    .current_pod_uid(&member.org, &pod)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                result.sandbox = Some(PrepareSandboxInfo {
+                    id: pod.id,
+                    slot: slot.slot,
+                    image: pod.image.unwrap_or_default(),
+                    pod_uid,
+                });
+                result.working_directory = Some(WORK_DIR.to_owned());
+                result.fail(started, PrepareFailureKind::Timeout, message, "");
                 return result;
             }
         };
 
-        let hold = PrepareHoldGuard::start(self.store.share(), member.org.clone(), slot.clone());
+        let hold = PrepareHoldGuard::start(
+            self.store.share(),
+            member.org.clone(),
+            slot.clone(),
+            token.clone(),
+        );
         let result = self
             .prepare_with_held_slot(
                 principal, &member, &pod, &slot, &req, started, deadline, result,
@@ -537,11 +575,15 @@ impl SandboxService {
             .await;
         hold.stop().await;
 
-        // Release the preparation hold on every exit path, then park on success
-        // so the slot stays warm for up to idleTtl unless a required turn waits.
+        // Release only our own preparation hold on every exit path, then park
+        // on success only if we still owned it (so an expired worker can never
+        // clear or park over a successor preparation for the same member).
         if let Ok(mut tx) = self.store.org_tx(&member.org).await {
-            let _ = swarm_sandbox_slots::clear_preparing(&mut tx, &slot).await;
-            if result.ok
+            let cleared = swarm_sandbox_slots::clear_preparing(&mut tx, &slot, &token)
+                .await
+                .unwrap_or(false);
+            if cleared
+                && result.ok
                 && let Ok(Some(current)) =
                     swarm_sandbox_slots::held_by(&mut tx, &member.swarm, &member.session).await
             {
@@ -872,18 +914,27 @@ impl SandboxService {
         result
     }
 
-    /// Starts/waits for a ready pod and bound slot until `deadline`.
+    /// Starts/waits for a ready pod and exclusively held bound slot until `deadline`.
     async fn place_until(
         &self,
         member: &Member,
+        token: &str,
         deadline: Instant,
-    ) -> std::result::Result<(SandboxRow, Slot), String> {
+    ) -> std::result::Result<(SandboxRow, Slot), PlaceFailure> {
         let mut wake = LogWake::work(&self.store, WAKE_TOPIC);
+        let mut last_busy: Option<(SandboxRow, Slot, String)> = None;
         loop {
             if Instant::now() >= deadline {
-                return Err("timed out waiting for a running sandbox".to_owned());
+                return Err(match last_busy {
+                    Some((pod, slot, message)) => {
+                        PlaceFailure::Busy(Box::new(BusySlot { pod, slot, message }))
+                    }
+                    None => PlaceFailure::Allocation(
+                        "timed out waiting for a running sandbox".to_owned(),
+                    ),
+                });
             }
-            let waiting = match self.swarm_pod(member).await {
+            let (wait_msg, busy_pod) = match self.swarm_pod(member).await {
                 Ok(Ok(pod)) => match self.bind(member, &pod).await {
                     Ok(Ok(slot)) => {
                         let held = match self.store.org_tx(&member.org).await {
@@ -891,32 +942,44 @@ impl SandboxService {
                                 match swarm_sandbox_slots::hold_preparing(
                                     &mut tx,
                                     &slot,
+                                    token,
                                     PREPARE_HOLD_LEASE,
                                 )
                                 .await
                                 {
                                     Ok(true) => tx.commit().await.is_ok(),
                                     Ok(false) => false,
-                                    Err(err) => return Err(err.to_string()),
+                                    Err(err) => {
+                                        return Err(PlaceFailure::Allocation(err.to_string()));
+                                    }
                                 }
                             }
-                            Err(err) => return Err(err.to_string()),
+                            Err(err) => return Err(PlaceFailure::Allocation(err.to_string())),
                         };
                         if held {
                             return Ok((pod, slot));
                         }
-                        continue;
+                        (
+                            "timed out waiting for another preparation on this member's slot"
+                                .to_owned(),
+                            Some((pod, slot)),
+                        )
                     }
-                    Ok(Err(waiting)) => waiting,
-                    Err(err) => return Err(err.to_string()),
+                    Ok(Err(waiting)) => (waiting.refusal().to_string(), None),
+                    Err(err) => return Err(PlaceFailure::Allocation(err.to_string())),
                 },
-                Ok(Err(waiting)) => waiting,
-                Err(err) => return Err(err.to_string()),
+                Ok(Err(waiting)) => (waiting.refusal().to_string(), None),
+                Err(err) => return Err(PlaceFailure::Allocation(err.to_string())),
             };
+            last_busy = busy_pod.map(|(pod, slot)| (pod, slot, wait_msg.clone()));
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                let err: SandboxError = waiting.refusal();
-                return Err(err.to_string());
+                return Err(match last_busy {
+                    Some((pod, slot, message)) => {
+                        PlaceFailure::Busy(Box::new(BusySlot { pod, slot, message }))
+                    }
+                    None => PlaceFailure::Allocation(wait_msg),
+                });
             }
             let _ = tokio::time::timeout(left.min(WAIT_BACKSTOP), wake.changed()).await;
         }
