@@ -77,6 +77,21 @@ macro_rules! held_for_required_turn {
     };
 }
 
+/// SQL: a preparation action (`prepareSandbox`) currently holds a live lease
+/// on this slot. The lease is renewed while commands run and lapses after a
+/// server crash so a dead worker never pins a slot forever.
+macro_rules! preparing_active {
+    ($table:literal) => {
+        concat!(
+            "(",
+            $table,
+            ".preparing_until IS NOT NULL AND ",
+            $table,
+            ".preparing_until > now())"
+        )
+    };
+}
+
 /// SQL: the pods to give up because a start waits for room: running, nobody
 /// at work in them (and no live remote job), and none of their own members
 /// waiting. Pods with nothing left to release come first, then the longest
@@ -117,6 +132,8 @@ macro_rules! spare_pods {
             CROSS JOIN LATERAL ( \
                 SELECT bool_or(sh.state = 'bound' AND (sh.parked_at IS NULL OR ",
             live_remote_job!("sh"),
+            " OR ",
+            preparing_active!("sh"),
             " OR ",
             held_for_required_turn!("sh"),
             ")) AS busy, \
@@ -616,6 +633,8 @@ pub async fn park(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
            AND NOT ",
         live_remote_job!("h"),
         " AND NOT ",
+        preparing_active!("h"),
+        " AND NOT ",
         held_for_required_turn!("h")
     ))
     .bind(&held.sandbox_id)
@@ -641,6 +660,8 @@ pub async fn park_cold(conn: &mut PgConnection) -> Result<u64> {
            AND h.state = 'bound' AND h.parked_at IS NULL \
            AND NOT ",
         live_remote_job!("h"),
+        " AND NOT ",
+        preparing_active!("h"),
         " AND NOT ",
         held_for_required_turn!("h")
     ))
@@ -682,9 +703,69 @@ pub async fn mark_prepared(
         == 1)
 }
 
+/// Acquires a bounded preparation lease on a bound slot at `generation` and
+/// clears `parked_at` so the sweeper cannot park or release it while
+/// `prepareSandbox` runs.
+pub async fn hold_preparing(
+    conn: &mut PgConnection,
+    held: &Slot,
+    lease: std::time::Duration,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE swarm_sandbox_slots \
+         SET preparing_until = now() + interval '1 second' * $4, parked_at = NULL, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound'",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(lease.as_secs_f64())
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Extends an active preparation lease without resurrecting a cleared hold.
+pub async fn renew_preparing(
+    conn: &mut PgConnection,
+    held: &Slot,
+    lease: std::time::Duration,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE swarm_sandbox_slots \
+         SET preparing_until = now() + interval '1 second' * $4, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
+           AND preparing_until IS NOT NULL",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(lease.as_secs_f64())
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Clears a preparation lease when `prepareSandbox` finishes or fails.
+pub async fn clear_preparing(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE swarm_sandbox_slots SET preparing_until = NULL, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound'",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Starts releasing a bound slot, if it is still at the generation of `held`,
 /// parked or not as it was there (a holder back at work keeps it), and no
-/// remote command job is still live for the session.
+/// remote command job or preparation hold is active for the session.
 pub async fn begin_release(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
     sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots h SET state = 'releasing', generation = generation + 1, \
@@ -693,6 +774,8 @@ pub async fn begin_release(conn: &mut PgConnection, held: &Slot) -> Result<Optio
            AND h.parked_at IS NOT DISTINCT FROM $4 \
            AND NOT ",
         live_remote_job!("h"),
+        " AND NOT ",
+        preparing_active!("h"),
         " RETURNING ",
         slot_columns!()
     ))
@@ -906,10 +989,14 @@ pub async fn to_release(
          JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
          WHERE ((h.state = 'bound' AND NOT ",
         live_remote_job!("h"),
+        " AND NOT ",
+        preparing_active!("h"),
         " AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \
             OR (h.state = 'bound' AND p.state = 'ready' AND NOT ",
         live_remote_job!("h"),
+        " AND NOT ",
+        preparing_active!("h"),
         " AND (w.state <> 'open' OR w.sandbox IS NULL \
                      OR p.class <> w.sandbox->>'class' OR ",
         draining!("now()"),
@@ -917,6 +1004,8 @@ pub async fn to_release(
             OR (h.state = 'bound' AND p.state = 'ready' AND h.parked_at IS NOT NULL \
                 AND NOT ",
         live_remote_job!("h"),
+        " AND NOT ",
+        preparing_active!("h"),
         " AND NOT ",
         held_for_required_turn!("h"),
         " AND ( \

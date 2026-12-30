@@ -30,12 +30,13 @@ use tracing::warn;
 use crate::EngineDeps;
 use crate::session::unavailable;
 
-/// `prepareSandbox` effects claimed per pass.
-const BATCH: i64 = 16;
-/// Upper bound for a claim lease.
-const MAX_LEASE: Duration = Duration::from_secs(
-    daimyo_machine::eval::MAX_PREPARE_TIMEOUT_SECS + machines::CALL_CLAIM_MARGIN.as_secs(),
-);
+/// Maximum concurrent `prepareSandbox` effects running on one server replica.
+const CONCURRENCY: usize = 16;
+/// Short claim lease renewed while a preparation runs, so a crashed server
+/// releases its effect claim quickly instead of stalling for hours.
+const CLAIM_LEASE: Duration = Duration::from_secs(120);
+/// Interval between claim lease renewals while a preparation runs.
+const CLAIM_RENEW: Duration = Duration::from_secs(30);
 
 /// Scrubs secrets and enforces the output tail byte bound on `result`.
 pub fn redact_result(result: &mut PrepareResult) {
@@ -54,7 +55,7 @@ pub fn redact_result(result: &mut PrepareResult) {
 pub async fn tick(deps: &Arc<EngineDeps>, sandbox: &SandboxService) -> Result<bool, Problem> {
     let claimed = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
-        machines::claim_prepares(&mut conn, BATCH, MAX_LEASE)
+        machines::claim_prepares(&mut conn, CONCURRENCY as i64, CLAIM_LEASE)
             .await
             .map_err(unavailable)?
     };
@@ -73,17 +74,88 @@ pub async fn tick(deps: &Arc<EngineDeps>, sandbox: &SandboxService) -> Result<bo
     Ok(worked)
 }
 
-/// Background worker loop for `prepareSandbox` effects.
-pub async fn run(deps: Arc<EngineDeps>, sandbox: Arc<SandboxService>, shutdown: CancellationToken) {
+async fn run_claimed(
+    deps: Arc<EngineDeps>,
+    sandbox: Arc<SandboxService>,
+    effect: EffectRow,
+) -> (i64, Result<(), Problem>) {
+    let stop = CancellationToken::new();
+    let renew_stop = stop.clone();
+    let renew_deps = deps.clone();
+    let renew_effect = effect.clone();
+    let renew = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(CLAIM_RENEW);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                () = renew_stop.cancelled() => return,
+                _ = interval.tick() => {
+                    let Ok(mut conn) = renew_deps.store.engine_conn().await else {
+                        continue;
+                    };
+                    match machines::renew_prepare(&mut conn, &renew_effect, CLAIM_LEASE).await {
+                        Ok(true) | Err(_) => {}
+                        Ok(false) => return,
+                    }
+                }
+            }
+        }
+    });
+    let res = run_one(&deps, sandbox.as_ref(), &effect).await;
+    stop.cancel();
+    let _ = renew.await;
+    (effect.id, res)
+}
+
+async fn run_loop<T, C, CFut, E, EFut>(
+    concurrency: usize,
+    shutdown: CancellationToken,
+    mut claim: C,
+    mut exec: E,
+) where
+    T: Send + 'static,
+    C: FnMut(usize) -> CFut,
+    CFut: std::future::Future<Output = Result<Vec<T>, Problem>>,
+    E: FnMut(T) -> EFut,
+    EFut: std::future::Future<Output = (i64, Result<(), Problem>)> + Send + 'static,
+{
+    let mut in_flight: tokio::task::JoinSet<(i64, Result<(), Problem>)> =
+        tokio::task::JoinSet::new();
     let mut idle = Duration::from_millis(250);
     loop {
-        let worked = match tick(&deps, sandbox.as_ref()).await {
-            Ok(worked) => worked,
-            Err(problem) => {
-                warn!(?problem, "machine prepareSandbox tick failed");
-                false
+        while let Some(joined) = in_flight.try_join_next() {
+            log_joined(joined);
+        }
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let room = concurrency.saturating_sub(in_flight.len());
+        let worked = if room > 0 {
+            match claim(room).await {
+                Ok(claimed) => {
+                    let any = !claimed.is_empty();
+                    for item in claimed {
+                        in_flight.spawn(exec(item));
+                    }
+                    any
+                }
+                Err(problem) => {
+                    warn!(?problem, "machine prepareSandbox claim failed");
+                    false
+                }
             }
+        } else {
+            false
         };
+        if in_flight.len() >= concurrency {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                Some(joined) = in_flight.join_next() => log_joined(joined),
+            }
+            idle = Duration::from_millis(50);
+            continue;
+        }
         idle = if worked {
             Duration::from_millis(50)
         } else {
@@ -91,9 +163,50 @@ pub async fn run(deps: Arc<EngineDeps>, sandbox: Arc<SandboxService>, shutdown: 
         };
         tokio::select! {
             () = shutdown.cancelled() => return,
+            Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                log_joined(joined);
+            }
             () = tokio::time::sleep(idle) => {}
         }
     }
+}
+
+fn log_joined(joined: Result<(i64, Result<(), Problem>), tokio::task::JoinError>) {
+    match joined {
+        Ok((_, Ok(()))) => {}
+        Ok((effect_id, Err(problem))) => {
+            warn!(
+                effect = effect_id,
+                ?problem,
+                "machine prepareSandbox did not finish; its claim lapses"
+            );
+        }
+        Err(err) => warn!(error = %err, "machine prepareSandbox task panicked"),
+    }
+}
+
+/// Background worker loop for `prepareSandbox` effects.
+///
+/// Claims up to available concurrency slots and spawns each preparation on its
+/// own task so a slow preparation never blocks later preparations on the same
+/// server replica.
+pub async fn run(deps: Arc<EngineDeps>, sandbox: Arc<SandboxService>, shutdown: CancellationToken) {
+    let claim_deps = deps.clone();
+    run_loop(
+        CONCURRENCY,
+        shutdown,
+        move |room| {
+            let claim_deps = claim_deps.clone();
+            async move {
+                let mut conn = claim_deps.store.engine_conn().await.map_err(unavailable)?;
+                machines::claim_prepares(&mut conn, room as i64, CLAIM_LEASE)
+                    .await
+                    .map_err(unavailable)
+            }
+        },
+        move |effect| run_claimed(deps.clone(), sandbox.clone(), effect),
+    )
+    .await;
 }
 
 fn unsupported(commit: &str, message: impl Into<String>) -> PrepareResult {
@@ -305,5 +418,81 @@ mod tests {
             );
             assert!(!failure.message.contains(secret), "msg leaked {secret}");
         }
+    }
+
+    #[tokio::test]
+    async fn slow_preparation_does_not_block_later_claim() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let queue = Arc::new(Mutex::new(VecDeque::from([1i64])));
+        let claims = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+        let second_done = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+
+        let loop_task = tokio::spawn({
+            let queue = queue.clone();
+            let claims = claims.clone();
+            let first_started = first_started.clone();
+            let first_release = first_release.clone();
+            let second_done = second_done.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                run_loop(
+                    4,
+                    shutdown,
+                    move |room| {
+                        let queue = queue.clone();
+                        let claims = claims.clone();
+                        async move {
+                            claims.fetch_add(1, Ordering::SeqCst);
+                            let mut q = queue.lock().unwrap();
+                            let mut out = Vec::new();
+                            while out.len() < room
+                                && let Some(id) = q.pop_front()
+                            {
+                                out.push(id);
+                            }
+                            Ok(out)
+                        }
+                    },
+                    move |id| {
+                        let first_started = first_started.clone();
+                        let first_release = first_release.clone();
+                        let second_done = second_done.clone();
+                        async move {
+                            if id == 1 {
+                                first_started.notify_one();
+                                first_release.notified().await;
+                            } else {
+                                second_done.notify_one();
+                            }
+                            (id, Ok(()))
+                        }
+                    },
+                )
+                .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+            .await
+            .expect("first preparation started");
+        // Enqueue a second preparation while the first is still blocked.
+        queue.lock().unwrap().push_back(2);
+        tokio::time::timeout(Duration::from_secs(5), second_done.notified())
+            .await
+            .expect("second preparation finished while first was still running");
+        first_release.notify_one();
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), loop_task)
+            .await
+            .expect("loop exits cleanly")
+            .expect("loop did not panic");
+        assert!(claims.load(Ordering::SeqCst) >= 2);
     }
 }

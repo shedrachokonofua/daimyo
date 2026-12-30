@@ -1129,6 +1129,28 @@ pub async fn claim_calls(
         .collect()
 }
 
+/// Extends the claim lease of a still-pending `prepareSandbox` effect so a
+/// long preparation stays fenced with a short crash-recovery lease.
+pub async fn renew_prepare(
+    conn: &mut PgConnection,
+    claim: &EffectRow,
+    lease: std::time::Duration,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE machine_effects SET claimed_until = now() + interval '1 second' * $3 \
+         WHERE id = $1 AND status = 'pending' AND attempts = $2 AND claimed_until > clock_timestamp() \
+           AND NOT dispatch_canceled \
+           AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
+    )
+    .bind(claim.id)
+    .bind(claim.attempts)
+    .bind(lease.as_secs_f64())
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Settles a claimed `call` effect: `applied` with its result, or `failed`
 /// with its error. Only a pending effect settles, once: `false` when it
 /// already had (a lapsed claim another worker finished).

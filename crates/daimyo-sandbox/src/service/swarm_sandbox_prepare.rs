@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use daimyo_exec::WORK_DIR;
 use daimyo_exec::proto::{ExecOutcome, JobRunState, Reply, Request};
+use daimyo_store::Store;
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::sandboxes::{self, SandboxRow, SandboxState};
 use daimyo_store::swarm_sandbox_slots::{self, Slot, SlotState};
@@ -211,7 +212,7 @@ checkout="$target"
 fetch_commit() {{
   dir="$1"
   if ! git -C "$dir" cat-file -e "$commit^{{commit}}" 2>/dev/null; then
-    git -C "$dir" fetch --no-tags origin "$commit" >/dev/null 2>&1 || git -C "$dir" fetch --no-tags origin >/dev/null 2>&1
+    git -C "$dir" fetch --no-tags origin "$commit" >/dev/null 2>&1 || git -C "$dir" fetch --no-tags origin >/dev/null
   fi
   git -C "$dir" update-ref "refs/remotes/origin/daimyo-prepare/$commit" "$commit" 2>/dev/null || true
 }}
@@ -292,6 +293,72 @@ enum ShellRun {
     Timeout {
         output: Vec<u8>,
     },
+}
+
+/// Duration of the durable slot hold lease renewed during `prepareSandbox`.
+const PREPARE_HOLD_LEASE: Duration = Duration::from_secs(120);
+/// Interval between renewals of the durable slot hold lease.
+const PREPARE_HOLD_RENEW: Duration = Duration::from_secs(30);
+
+/// Renews a bound slot's `preparing_until` lease until stopped or dropped so
+/// the sweeper cannot park or reset the container mid-preparation, while a
+/// crashed server releases the hold automatically when the lease lapses.
+struct PrepareHoldGuard {
+    cancel: tokio_util::sync::CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PrepareHoldGuard {
+    fn start(store: Store, org: OrgName, slot: Slot) -> Self {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(PREPARE_HOLD_RENEW);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // First tick fires immediately; hold_preparing just ran.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = interval.tick() => {
+                        let Ok(mut tx) = store.org_tx(&org).await else {
+                            continue;
+                        };
+                        match swarm_sandbox_slots::renew_preparing(
+                            &mut tx,
+                            &slot,
+                            PREPARE_HOLD_LEASE,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                let _ = tx.commit().await;
+                            }
+                            Ok(false) => return,
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    async fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for PrepareHoldGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 impl SandboxService {
@@ -462,6 +529,42 @@ impl SandboxService {
             }
         };
 
+        let hold = PrepareHoldGuard::start(self.store.share(), member.org.clone(), slot.clone());
+        let result = self
+            .prepare_with_held_slot(
+                principal, &member, &pod, &slot, &req, started, deadline, result,
+            )
+            .await;
+        hold.stop().await;
+
+        // Release the preparation hold on every exit path, then park on success
+        // so the slot stays warm for up to idleTtl unless a required turn waits.
+        if let Ok(mut tx) = self.store.org_tx(&member.org).await {
+            let _ = swarm_sandbox_slots::clear_preparing(&mut tx, &slot).await;
+            if result.ok
+                && let Ok(Some(current)) =
+                    swarm_sandbox_slots::held_by(&mut tx, &member.swarm, &member.session).await
+            {
+                let _ = swarm_sandbox_slots::park(&mut tx, &current).await;
+            }
+            let _ = tx.commit().await;
+        }
+
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_with_held_slot(
+        &self,
+        principal: &Principal,
+        member: &Member,
+        pod: &SandboxRow,
+        slot: &Slot,
+        req: &PrepareRequest,
+        started: Instant,
+        deadline: Instant,
+        mut result: PrepareResult,
+    ) -> PrepareResult {
         let pod_uid = match self.current_pod_uid(&member.org, &pod).await {
             Ok(Some(uid)) if !uid.is_empty() => uid,
             Ok(_) => {
@@ -764,18 +867,6 @@ impl SandboxService {
             }
         }
 
-        // Park the prepared slot so it stays warm for up to idleTtl unless a
-        // required turn is already queued or another member needs the slot.
-        // (`park` already notifies the workspace queue wake topic on commit.)
-        if let Ok(mut tx) = self.store.org_tx(&member.org).await {
-            if let Ok(Some(current)) =
-                swarm_sandbox_slots::held_by(&mut tx, &member.swarm, &member.session).await
-            {
-                let _ = swarm_sandbox_slots::park(&mut tx, &current).await;
-            }
-            let _ = tx.commit().await;
-        }
-
         result.ok = true;
         result.elapsed_ms = elapsed_ms(started);
         result
@@ -794,7 +885,28 @@ impl SandboxService {
             }
             let waiting = match self.swarm_pod(member).await {
                 Ok(Ok(pod)) => match self.bind(member, &pod).await {
-                    Ok(Ok(slot)) => return Ok((pod, slot)),
+                    Ok(Ok(slot)) => {
+                        let held = match self.store.org_tx(&member.org).await {
+                            Ok(mut tx) => {
+                                match swarm_sandbox_slots::hold_preparing(
+                                    &mut tx,
+                                    &slot,
+                                    PREPARE_HOLD_LEASE,
+                                )
+                                .await
+                                {
+                                    Ok(true) => tx.commit().await.is_ok(),
+                                    Ok(false) => false,
+                                    Err(err) => return Err(err.to_string()),
+                                }
+                            }
+                            Err(err) => return Err(err.to_string()),
+                        };
+                        if held {
+                            return Ok((pod, slot));
+                        }
+                        continue;
+                    }
                     Ok(Err(waiting)) => waiting,
                     Err(err) => return Err(err.to_string()),
                 },

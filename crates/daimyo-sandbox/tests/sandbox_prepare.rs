@@ -1263,3 +1263,126 @@ async fn pod_replacement_during_turn_refuses_call_without_reallocation() {
     );
     assert_eq!(env.cluster.lock().unwrap().create_count, before_creates);
 }
+
+#[tokio::test]
+async fn cold_session_preparation_holds_slot_against_sweep_and_expires_after_crash() {
+    let env = TestEnv::new(true, "1s").await;
+    let member = env.add_member("builder-1").await;
+    let waiter = env.add_member("builder-2").await;
+    let session = session_id_of(&member);
+    let waiter_session = session_id_of(&waiter);
+
+    let mut tx = env.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE sessions SET state = 'cold', pod_handle = NULL WHERE id = $1")
+        .bind(&session)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO swarm_sandbox_waits (swarm_id, session_id, org_id, seen_at) \
+         VALUES ($1, $2, $3, now())",
+    )
+    .bind(&env.swarm_id)
+    .bind(&waiter_session)
+    .bind(ORG)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let signal_dir = tempfile::tempdir().unwrap();
+    let started_flag = signal_dir.path().join("started");
+    let release_flag = signal_dir.path().join("release");
+    let cmd = format!(
+        "echo started > '{}' && while [ ! -f '{}' ]; do sleep 0.05; done",
+        started_flag.display(),
+        release_flag.display()
+    );
+    let service = env.service.clone();
+    let commit = env.commit_a.clone();
+    let member_clone = member.clone();
+    let prep_task = tokio::spawn(async move {
+        service
+            .swarm_sandbox_prepare(
+                &member_clone,
+                PrepareRequest {
+                    timeout: Duration::from_secs(30),
+                    path: "app".to_owned(),
+                    repo: "org/app".to_owned(),
+                    commit,
+                    commands: vec![cmd],
+                },
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !started_flag.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "preparation command never started"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // While the cold session's preparation command runs, park_cold, to_release,
+    // and begin_release must all leave the slot bound.
+    let mut tx = env.store.engine_tx().await.unwrap();
+    let held = slots::held_by(&mut tx, &env.swarm_id, &session)
+        .await
+        .unwrap()
+        .expect("slot bound during preparation");
+    assert_eq!(slots::park_cold(&mut tx).await.unwrap(), 0);
+    let releasable = slots::to_release(&mut tx, Utc::now() - TimeDelta::minutes(2), 16)
+        .await
+        .unwrap();
+    assert!(
+        releasable.iter().all(|s| s.session_id != held.session_id),
+        "slot must not be releasable mid-preparation: {releasable:?}"
+    );
+    assert!(
+        slots::begin_release(&mut tx, &held)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+
+    // Let the command complete cleanly.
+    std::fs::write(&release_flag, "go").unwrap();
+    let res = prep_task.await.unwrap();
+    assert!(res.ok, "{res:?}");
+
+    // Simulate a server crash whose preparing_until lease lapsed without cleanup:
+    // the sweeper must now be able to park and select the slot for release.
+    let mut tx = env.store.engine_tx().await.unwrap();
+    sqlx::query(
+        "UPDATE swarm_sandbox_slots \
+         SET parked_at = NULL, preparing_until = now() - interval '1 second' \
+         WHERE sandbox_id = $1 AND slot = $2",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(slots::park_cold(&mut tx).await.unwrap(), 1);
+    sqlx::query(
+        "UPDATE swarm_sandbox_slots \
+         SET parked_at = now() - interval '10 seconds' \
+         WHERE sandbox_id = $1 AND slot = $2",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let after_crash = slots::to_release(&mut tx, Utc::now() - TimeDelta::minutes(2), 16)
+        .await
+        .unwrap();
+    assert!(
+        after_crash.iter().any(|s| s.sandbox_id == held.sandbox_id),
+        "expired preparing_until must release slot after crash: {after_crash:?}"
+    );
+    tx.commit().await.unwrap();
+}
