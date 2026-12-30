@@ -208,6 +208,8 @@ reach only DNS and the test page.
 
 Molecule's wasm `git` remote (`GrantGit`) applies the same rules: a scoped
 write grant is served with its rule, and the receive-pack command block is
-held back and checked before anything reaches the forge. Admission and the
-molecule launcher still refuse scoped write grants for molecule runtimes;
-lifting that gate is a separate rollout decision.
+held back and checked before anything reaches the forge. It holds a
+`fastForwardOnly` push whole and proves ancestry from the pushed commits.
+Admission and the molecule launcher accept a scoped write grant only for a
+runner that reports each restriction it sets
+([molecule runners](../ops/molecule-runners.md#restricted-git-writes)).

@@ -78,6 +78,80 @@ pub fn route_allows(
     pattern.matches_repo(request.repo) && !(request.push && access == GitAccess::Read)
 }
 
+/// One restriction a write grant can set. A runtime that accepts a restricted
+/// grant must enforce every restriction the grant sets; molecule runners report
+/// theirs in `/healthz`, so the wire names are the grant field names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GitRestriction {
+    /// `refs`: the ref allowlist.
+    Refs,
+    /// `expectedOldSha`: compare-and-update.
+    ExpectedOldSha,
+    /// `fastForwardOnly`: no history rewrites.
+    FastForwardOnly,
+    /// `allowPushOptions: false`.
+    PushOptions,
+}
+
+impl GitRestriction {
+    /// Every restriction.
+    pub const ALL: [Self; 4] = [
+        Self::Refs,
+        Self::ExpectedOldSha,
+        Self::FastForwardOnly,
+        Self::PushOptions,
+    ];
+
+    /// The grant field that sets this restriction.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refs => "refs",
+            Self::ExpectedOldSha => "expectedOldSha",
+            Self::FastForwardOnly => "fastForwardOnly",
+            Self::PushOptions => "allowPushOptions",
+        }
+    }
+
+    /// The restriction a wire name denotes; `None` for a name this release
+    /// does not know.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == name)
+    }
+}
+
+/// Restrictions as one comma-separated list of grant field names.
+pub fn restriction_names(restrictions: &std::collections::BTreeSet<GitRestriction>) -> String {
+    restrictions
+        .iter()
+        .map(|r| r.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What each live molecule runner reports it enforces, one set per runner.
+/// A workload runs on one runner, so reports are never combined.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunnerGitSupport(pub Vec<std::collections::BTreeSet<GitRestriction>>);
+
+impl RunnerGitSupport {
+    /// The restrictions in `required` that keep every runner from taking the
+    /// workload: empty when one runner reports all of them, otherwise the
+    /// smallest set any runner lacks, or all of `required` with no runner.
+    pub fn missing(
+        &self,
+        required: &std::collections::BTreeSet<GitRestriction>,
+    ) -> std::collections::BTreeSet<GitRestriction> {
+        if required.is_empty() {
+            return Default::default();
+        }
+        self.0
+            .iter()
+            .map(|reported| required.difference(reported).copied().collect())
+            .min_by_key(std::collections::BTreeSet::len)
+            .unwrap_or_else(|| required.clone())
+    }
+}
+
 /// One git grant's rules, parsed and validated once (§9.1, decision 137).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitGrantRule {
@@ -175,23 +249,66 @@ impl GitGrantRule {
         self.pattern.matches_repo(request.repo) && !(request.push && self.access == GitAccess::Read)
     }
 
-    /// Whether pushes under this grant must have their command block checked.
-    pub fn is_scoped(&self) -> bool {
-        self.refs.is_some()
-            || self.expected_old_sha.is_some()
-            || self.fast_forward_only
-            || !self.allow_push_options
+    /// The restrictions this grant sets.
+    pub fn restrictions(&self) -> std::collections::BTreeSet<GitRestriction> {
+        [
+            (self.refs.is_some(), GitRestriction::Refs),
+            (
+                self.expected_old_sha.is_some(),
+                GitRestriction::ExpectedOldSha,
+            ),
+            (self.fast_forward_only, GitRestriction::FastForwardOnly),
+            (!self.allow_push_options, GitRestriction::PushOptions),
+        ]
+        .into_iter()
+        .filter_map(|(set, restriction)| set.then_some(restriction))
+        .collect()
     }
 
-    /// Checks one `git-receive-pack` command block against this grant.
-    /// `fastForwardOnly` cannot be proven by a proxy that never sees the
-    /// ancestry, so a grant carrying it refuses every push.
+    /// Whether a push must have its command block checked.
+    pub fn is_scoped(&self) -> bool {
+        !self.restrictions().is_empty()
+    }
+
+    /// Checks a push's command block. A proxy that never sees the pushed
+    /// history cannot prove ancestry, so `fastForwardOnly` refuses every push
+    /// here; see [`Self::check_fast_forward`].
     pub fn check_command(&self, block: &CommandBlock) -> Result<(), String> {
         if self.fast_forward_only {
             return Err(
                 "git fastForwardOnly cannot be enforced without ancestry verification".to_owned(),
             );
         }
+        self.check_fields(block)
+    }
+
+    /// Checks a push for a proxy that holds the pushed history: every check of
+    /// [`Self::check_command`], and for `fastForwardOnly` no deletion and,
+    /// for each update of an existing ref, `descends(old, new)`.
+    pub fn check_fast_forward(
+        &self,
+        block: &CommandBlock,
+        descends: impl Fn(&str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.check_fields(block)?;
+        if !self.fast_forward_only {
+            return Ok(());
+        }
+        for update in &block.updates {
+            if update.is_delete() {
+                return Err(format!(
+                    "git fastForwardOnly refuses deleting {}",
+                    update.refname
+                ));
+            }
+            if !update.is_create() {
+                descends(&update.old_oid, &update.new_oid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_fields(&self, block: &CommandBlock) -> Result<(), String> {
         if !self.allow_push_options && block.push_options {
             return Err(PUSH_OPTIONS_REFUSED.to_owned());
         }

@@ -9,13 +9,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::Json;
+use axum::extract::State;
 use daimyo_authz::Authorizer;
 use daimyo_broker::{Broker, BrokerConfig, ModelKeyRequest, ModelKeys, StaticSecrets};
 use daimyo_config::CompiledOperation;
 use daimyo_engine::session::{CreateSession, SendMessage, SessionEngine, Sessions};
 use daimyo_engine::{AuthzSource, EngineConfig, EngineDeps, Metrics};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
-use daimyo_launcher::{Backend, FakeBackend, Handle, LaunchError, LaunchSpec};
+use daimyo_launcher::{
+    Backend, FakeBackend, Handle, LaunchError, LaunchSpec, MoleculeBackend, MoleculeRunners,
+    SCOPED_GIT_WRITES_CAPABILITY,
+};
 use daimyo_store::Store;
 use daimyo_types::crd::{
     ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, S3Access, S3Grant, S3Prefix,
@@ -5529,6 +5534,218 @@ impl Backend for FlakyBackend {
         }
         self.inner.replace_grants(handle, grants).await
     }
+}
+
+/// A molecule runner as the server reads it: a run that advertises scoped Git
+/// writes, the health report under test, and the grant files it is sent.
+#[derive(Clone)]
+struct ReportingRunner {
+    restrictions: Option<Vec<&'static str>>,
+    puts: Arc<std::sync::Mutex<Vec<daimyo_types::grants::GrantsFile>>>,
+}
+
+impl ReportingRunner {
+    /// Serves this runner and returns the real molecule backend over it, with
+    /// the handle of its one run.
+    async fn serve(&self) -> (MoleculeBackend, Handle) {
+        let app = axum::Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|State(runner): State<Self>| async move {
+                    let mut health = json!({"bootId": "boot-1"});
+                    if let Some(restrictions) = runner.restrictions {
+                        health["gitRestrictions"] = json!(restrictions);
+                    }
+                    Json(health)
+                }),
+            )
+            .route(
+                "/v1/runs/{run}",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "bootId": "boot-1",
+                        "path": "/a2a/run",
+                        "capabilities": [SCOPED_GIT_WRITES_CAPABILITY],
+                    }))
+                }),
+            )
+            .route(
+                "/v1/runs/{run}/grants",
+                axum::routing::put(
+                    |State(runner): State<Self>,
+                     Json(grants): Json<daimyo_types::grants::GrantsFile>| async move {
+                        runner.puts.lock().unwrap().push(grants);
+                        axum::http::StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(self.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://127.0.0.1:{port}");
+        let handle = Handle(json!({
+            "runtime": "molecule", "task": "run", "runner": base,
+            "bootId": "boot-1", "url": format!("{base}/a2a/run"),
+        }));
+        let runners = MoleculeRunners::new("127.0.0.1".to_owned(), port, "token".to_owned());
+        (MoleculeBackend::new(runners), handle)
+    }
+}
+
+/// Turns run on the fake pod, but every grant file first goes through the real
+/// molecule backend to a [`ReportingRunner`].
+struct MoleculeDelivery {
+    inner: FakeBackend,
+    molecule: MoleculeBackend,
+    run: Handle,
+    /// What delivering each restricted grant file came to.
+    restricted: std::sync::Mutex<Vec<Result<(), String>>>,
+}
+
+#[async_trait]
+impl Backend for MoleculeDelivery {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.inner.start(spec).await
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        let delivered = self.molecule.replace_grants(&self.run, grants).await;
+        if !grants.git_restrictions().is_empty() {
+            let outcome = delivered.as_ref().map(drop).map_err(ToString::to_string);
+            self.restricted.lock().unwrap().push(outcome);
+        }
+        delivered?;
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// An agent tightened while its molecule session is live: the live refresh
+/// carries the restricted grant only to a runner that reports the restriction.
+#[tokio::test]
+async fn a_live_refresh_sends_restricted_grants_only_to_a_reporting_molecule_runner() {
+    for restrictions in [None, Some(vec!["allowPushOptions"])] {
+        let reports = restrictions.is_some();
+        let git: GrantSpec = serde_json::from_value(json!({
+            "name": "repo",
+            "git": {"repo": "seven30/sample", "access": "write"}
+        }))
+        .unwrap();
+        let harness = Harness::with_grants(
+            Duration::from_secs(600),
+            Duration::from_secs(86400),
+            5,
+            vec![git],
+        )
+        .await;
+        register_molecule_agent(&harness, "recon-mol").await;
+        let runner = ReportingRunner {
+            restrictions,
+            puts: Default::default(),
+        };
+        let (molecule, run) = runner.serve().await;
+        let backend = Arc::new(MoleculeDelivery {
+            inner: FakeBackend::new(),
+            molecule,
+            run,
+            restricted: Default::default(),
+        });
+        let base = deps_with(&harness, backend.clone(), false).await;
+        let broker = base.broker.clone();
+        let deps = with_fast_refresh(&base, broker);
+        let sessions = Sessions::new(deps.clone());
+        let mut request = harness.create(Some(json!({"n": 1})));
+        request.agent = AgentName::new("recon-mol").unwrap();
+        let created = sessions
+            .create(&harness.principal(), &request)
+            .await
+            .unwrap();
+        assert_eq!(harness.row(&created.id).await.runtime, "molecule");
+        let (engine, shutdown) = start(deps);
+        until_turn(&harness, &created.id, |turn| {
+            numbered(turn, 1) && turn.state == TaskState::Succeeded
+        })
+        .await;
+        assert!(backend.restricted.lock().unwrap().is_empty());
+
+        tighten_push_options(&harness, "recon-mol").await;
+        eventually("the refresh tried the restricted grant", || {
+            !backend.restricted.lock().unwrap().is_empty()
+        })
+        .await;
+        shutdown.cancel();
+        engine.await.unwrap();
+
+        let outcome = backend.restricted.lock().unwrap()[0].clone();
+        let sent: Vec<_> = runner
+            .puts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|grants| grants.git_restrictions())
+            .filter(|restrictions| !restrictions.is_empty())
+            .collect();
+        let held = backend.inner.grants(created.id.as_str()).unwrap();
+        if reports {
+            assert_eq!(outcome, Ok(()));
+            assert!(!sent.is_empty());
+            assert!(!held.git_restrictions().is_empty());
+        } else {
+            let refused = outcome.unwrap_err();
+            assert!(refused.contains("allowPushOptions"), "{refused}");
+            assert!(sent.is_empty(), "{sent:?}");
+            assert!(held.git_restrictions().is_empty());
+        }
+    }
+}
+
+/// Makes revision r-2 of `agent` forbid push options on its Git grant and
+/// moves `stable` to it.
+async fn tighten_push_options(harness: &Harness, agent: &str) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::revisions::get(&mut conn, ORG, agent, "r-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(row.compiled).unwrap();
+    for git in compiled.grants.iter_mut().filter_map(|g| g.git.as_mut()) {
+        git.allow_push_options = Some(false);
+    }
+    let compiled = serde_json::to_value(&compiled).unwrap();
+    daimyo_store::revisions::insert(&mut conn, ORG, agent, "r-2", "hash-r2", &compiled)
+        .await
+        .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, agent, "r-2", true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut conn, ORG, agent, "stable", "r-2", None, None)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
 }
 
 #[tokio::test]

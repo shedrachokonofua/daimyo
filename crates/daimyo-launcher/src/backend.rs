@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use daimyo_types::git_route::RunnerGitSupport;
 use daimyo_types::grants::{GrantsFile, SecretBinding};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -215,6 +216,12 @@ pub trait Backend: Send + Sync {
     /// enforcement before installing a ref-scoped Git write grant (§8.6, 1.5).
     async fn sidecar_supports_scoped_git(&self, _handle: &Handle) -> Result<bool, LaunchError> {
         Ok(true)
+    }
+
+    /// What the molecule runner pool reports it enforces on Git writes.
+    /// Nothing for a backend without a pool.
+    async fn molecule_git_support(&self) -> RunnerGitSupport {
+        RunnerGitSupport::default()
     }
 
     /// Every pod, grants Secret and config ConfigMap in `namespace` carrying

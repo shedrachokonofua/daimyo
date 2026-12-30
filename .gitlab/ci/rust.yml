@@ -19,6 +19,7 @@
           - crates/**/*
           - harness/molecule/**/*
           - scripts/prepare-molecule.sh
+          - scripts/molecule-guest-test.sh
           - scripts/build-native-images.sh
           - scripts/check-molecule-inputs.sh
           - scripts/check-migrations.sh
@@ -203,6 +204,23 @@ rust-preflight:
   before_script:
     - !reference [.rust-test-base, before_script]
     - !reference [.cargo-slot, before_script]
+
+molecule-guest-test:
+  extends: .cargo-node
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE != "merge_request_event" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+      when: never
+    # GitLab has the complete MR diff even with a shallow runner checkout.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: [harness/molecule/patches/**/*]
+      variables:
+        MOLECULE_PATCHES_CHANGED: "1"
+    - !reference [.rust-checks, rules]
+  allow_failure:
+    exit_codes: [77]
+  script:
+    - bash scripts/molecule-guest-test.sh
 
 clippy:
   stage: check
