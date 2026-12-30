@@ -230,6 +230,12 @@ impl Kata {
                 _ => {}
             }
         }
+        // One-shot: the connection breaks before `read-job` replies.
+        if argv.iter().any(|arg| arg.contains("'read-job'"))
+            && std::fs::remove_file(self.dir.path().join("cut-read")).is_ok()
+        {
+            return;
+        }
         self.execs.fetch_add(1, Ordering::SeqCst);
         self.with_stdin
             .fetch_add(usize::from(stdin), Ordering::SeqCst);
@@ -1227,6 +1233,37 @@ async fn a_job_poll_finds_the_loss_and_settles_the_job_as_lost() {
     drop(conn);
     assert!(w.report().await.is_some());
     w.delivered("pkg/a.txt").await;
+}
+
+#[tokio::test]
+async fn a_read_whose_stream_breaks_can_be_repeated_from_the_same_cursor() {
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    let job = w.kata.dir.path().join("volume/jobs/j1");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("output.log"), "one two").unwrap();
+    std::fs::write(
+        job.join("status.json"),
+        json!({"id": "j1", "state": "running", "startedAtMs": 1, "execMs": 0}).to_string(),
+    )
+    .unwrap();
+    let read = Call::ReadJob {
+        id: "j1".into(),
+        cursor: 4,
+        wait_ms: 0,
+        max_bytes: 1024,
+    };
+    std::fs::write(w.kata.dir.path().join("cut-read"), "").unwrap();
+    let problem = within(w.service.swarm_sandbox_call(&w.principal, read.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.status(), 503, "{problem:?}");
+    assert!(problem.extra.contains_key("retry_after"), "{problem:?}");
+    let reply = within(w.call(read)).await;
+    assert!(
+        matches!(&reply, Reply::JobChunk { bytes, next_cursor: 7, .. } if bytes == b"two"),
+        "{reply:?}"
+    );
 }
 
 /// The reset deletes the marker itself. After a completed save, that is not a

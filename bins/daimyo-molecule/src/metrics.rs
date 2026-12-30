@@ -30,6 +30,8 @@ pub struct RunnerMetrics {
     pub model_failovers_total: IntCounterVec,
     /// Runs canceled and evicted for exceeding the per-run disk usage cap.
     pub disk_evictions_total: IntCounter,
+    /// Reads of a remote job repeated from the same cursor (`reason`: `unavailable`|`transport`).
+    pub sandbox_read_retries_total: IntCounterVec,
 }
 
 impl Default for RunnerMetrics {
@@ -102,6 +104,15 @@ impl RunnerMetrics {
         ))
         .expect("daimyo_molecule_disk_evictions_total");
 
+        let sandbox_read_retries_total = IntCounterVec::new(
+            Opts::new(
+                "daimyo_molecule_sandbox_read_retries_total",
+                "Reads of a running sandbox job repeated from the same cursor after the server or its exec stream failed.",
+            ),
+            &["reason"],
+        )
+        .expect("daimyo_molecule_sandbox_read_retries_total");
+
         registry
             .register(Box::new(active_runs.clone()))
             .expect("register active_runs");
@@ -123,6 +134,9 @@ impl RunnerMetrics {
         registry
             .register(Box::new(disk_evictions_total.clone()))
             .expect("register disk_evictions_total");
+        registry
+            .register(Box::new(sandbox_read_retries_total.clone()))
+            .expect("register sandbox_read_retries_total");
 
         Self {
             registry,
@@ -133,6 +147,7 @@ impl RunnerMetrics {
             model_retries_total,
             model_failovers_total,
             disk_evictions_total,
+            sandbox_read_retries_total,
         }
     }
 
@@ -198,6 +213,10 @@ mod tests {
             .with_label_values(&["moira/strong", "moira/balanced", "quota_429"])
             .inc();
         metrics.disk_evictions_total.inc();
+        metrics
+            .sandbox_read_retries_total
+            .with_label_values(&["unavailable"])
+            .inc();
 
         let resp = router(metrics)
             .oneshot(
@@ -221,6 +240,7 @@ mod tests {
             "daimyo_molecule_model_retries_total{reason=\"concurrency_429\"} 1",
             "daimyo_molecule_model_failovers_total{from=\"moira/strong\",reason=\"quota_429\",to=\"moira/balanced\"} 1",
             "daimyo_molecule_disk_evictions_total 1",
+            "daimyo_molecule_sandbox_read_retries_total{reason=\"unavailable\"} 1",
         ] {
             assert!(text.contains(name), "missing `{name}` in:\n{text}");
         }

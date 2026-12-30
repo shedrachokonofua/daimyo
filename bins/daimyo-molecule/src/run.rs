@@ -2807,6 +2807,7 @@ impl Turn {
             run.reporter
                 .as_ref()
                 .map(|reporter| reporter.generation().to_owned()),
+            Arc::clone(&run.shared.metrics),
         )
         .await;
         struct TunnelGuard(tokio_util::sync::CancellationToken);
