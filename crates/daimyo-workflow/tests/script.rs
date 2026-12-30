@@ -1357,6 +1357,35 @@ async fn a_runner_refused_at_start_fails_the_run_with_its_reason() {
     );
 }
 
+async fn backdate_retry_due(store: &Store, run: &str, path: &str, attempt: i32) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    let row = workflow_steps::get(&mut tx, run, path, attempt)
+        .await
+        .expect("get step")
+        .expect("step exists");
+    let mut input = row.input.expect("step input");
+    let past = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    let due = input
+        .get_mut("settlement")
+        .and_then(|s| s.get_mut("retry_due_at"))
+        .expect("settlement.retry_due_at exists");
+    *due = json!(past);
+    workflow_steps::set_input(&mut tx, run, path, attempt, &input)
+        .await
+        .expect("set input");
+    sqlx::query(
+        "UPDATE workflow_steps SET ended_at = now() - interval '10 seconds' \
+         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3",
+    )
+    .bind(run)
+    .bind(path)
+    .bind(attempt)
+    .execute(&mut *tx)
+    .await
+    .expect("backdate ended_at");
+    tx.commit().await.expect("commit");
+}
+
 #[tokio::test]
 async fn crash_between_admission_and_phase_c_reattaches_on_attempts_1_and_2() {
     let world = World::new(&[
@@ -1365,6 +1394,7 @@ async fn crash_between_admission_and_phase_c_reattaches_on_attempts_1_and_2() {
     ])
     .await;
     world.launcher.set_strict_hash(true);
+    world.launcher.hold("workflow-runner/job");
     world.launcher.hold("siege/echo");
     world
         .mirror("audit", script_spec("await agent('siege/echo', {})"))
@@ -1441,16 +1471,7 @@ async fn crash_between_admission_and_phase_c_reattaches_on_attempts_1_and_2() {
         .expect("retryable failure schedules backoff");
     assert!(!waiting.done);
     assert!(waiting.due_at.is_some());
-    let mut tx = world.store.engine_tx().await.expect("tx");
-    sqlx::query(
-        "UPDATE workflow_steps SET ended_at = now() - interval '10 seconds' \
-         WHERE workflow_run_id = $1 AND step_path = './k' AND attempt = 1",
-    )
-    .bind(&run)
-    .execute(&mut *tx)
-    .await
-    .expect("backdate ended_at");
-    tx.commit().await.expect("commit");
+    backdate_retry_due(&world.store, &run, "./k", 1).await;
 
     // Attempt 2 crashes between start_task commit and Phase C admit, then re-attaches cleanly.
     world.launcher.fail_next_task_state_once();
@@ -1480,6 +1501,7 @@ async fn crash_between_admission_and_phase_c_reattaches_on_attempts_1_and_2() {
 #[tokio::test]
 async fn cancel_during_dispatch_cancels_child_and_reconcile_sweeps_escaped_task() {
     let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
     world.launcher.hold("siege/echo");
     world
         .mirror("audit", script_spec("await agent('siege/echo', {})"))
@@ -1575,6 +1597,7 @@ async fn cancel_during_dispatch_cancels_child_and_reconcile_sweeps_escaped_task(
 #[tokio::test]
 async fn two_concurrent_due_polls_admit_only_one_retry_attempt() {
     let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
     world.launcher.hold("siege/echo");
     world
         .mirror("audit", script_spec("await agent('siege/echo', {})"))
@@ -1620,16 +1643,7 @@ async fn two_concurrent_due_polls_admit_only_one_retry_attempt() {
         .await
         .expect("schedule retry");
     assert!(waiting.due_at.is_some());
-    let mut tx = world.store.engine_tx().await.expect("tx");
-    sqlx::query(
-        "UPDATE workflow_steps SET ended_at = now() - interval '10 seconds' \
-         WHERE workflow_run_id = $1 AND step_path = './r' AND attempt = 1",
-    )
-    .bind(&run)
-    .execute(&mut *tx)
-    .await
-    .expect("backdate");
-    tx.commit().await.expect("commit");
+    backdate_retry_due(&world.store, &run, "./r", 1).await;
 
     let runner_principal = runner(&runner_task);
     let (a, b) = tokio::join!(
@@ -1649,6 +1663,7 @@ async fn two_concurrent_due_polls_admit_only_one_retry_attempt() {
 #[tokio::test]
 async fn sleep_poll_leaves_timer_unfired_for_fire_due_timers() {
     let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
     world
         .mirror("audit", script_spec("await sleep('10s')"))
         .await;
@@ -1700,6 +1715,7 @@ async fn sleep_poll_leaves_timer_unfired_for_fire_due_timers() {
 #[tokio::test]
 async fn admission_refusal_is_persisted_and_emits_failed_event() {
     let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.hold("workflow-runner/job");
     world.launcher.refuse_budget("siege/echo");
     world
         .mirror("audit", script_spec("await agent('siege/echo', {})"))

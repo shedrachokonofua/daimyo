@@ -2094,10 +2094,13 @@ async fn workflow_child_deadline_is_capped_at_workflow_run_deadline_after_queue_
         .await
         .unwrap();
     db.fill().await;
-    assert_eq!(
-        groups::stand(&mut db.conn, &child).await.unwrap(),
-        groups::Standing::Go
-    );
+    match groups::stand(&mut db.conn, &child).await.unwrap() {
+        groups::Standing::Begun { group, waited } => {
+            assert_eq!(group, "agents");
+            assert!(waited >= 7190.0, "expected ~2h wait credit, got {waited}s");
+        }
+        other => panic!("expected Standing::Begun, got {other:?}"),
+    }
 
     let capped: DateTime<Utc> = sqlx::query_scalar("SELECT deadline FROM tasks WHERE id = $1")
         .bind(child.as_str())
@@ -2105,7 +2108,8 @@ async fn workflow_child_deadline_is_capped_at_workflow_run_deadline_after_queue_
         .await
         .unwrap();
     assert!(
-        capped <= run_deadline + Duration::seconds(1),
-        "queue wait credit must not extend workflow child past run.deadline ({capped} > {run_deadline})"
+        capped >= run_deadline - Duration::seconds(5)
+            && capped <= run_deadline + Duration::seconds(1),
+        "queue wait credit must cap workflow child at run.deadline (capped={capped}, run_deadline={run_deadline})"
     );
 }
