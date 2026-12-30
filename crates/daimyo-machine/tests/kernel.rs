@@ -1742,12 +1742,13 @@ fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
     ));
 
     // Late completion from an earlier visit is ignored in supervised mode.
-    h.send(item(
+    let mut late = item(
         EventKind::SandboxPrepared,
         Some("prep"),
         json!({"ok": false, "sourceVisit": 99}),
-    ))
-    .unwrap();
+    );
+    late.author_kind = AuthorKind::Engine;
+    h.send(late).unwrap();
     assert_eq!(h.state(), "preparing");
 
     // Ready event triggers a queued turn (never steered) guarded by podUid.

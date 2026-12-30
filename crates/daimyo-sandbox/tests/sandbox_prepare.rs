@@ -310,12 +310,45 @@ async fn start_kube_server(cluster: Arc<Mutex<FakeCluster>>, git_url: String) ->
 }
 
 async fn serve_conn(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_url: String) {
-    let mut peek_buf = [0u8; 4096];
-    let Ok(n) = stream.peek(&mut peek_buf).await else {
-        return;
+    // Checkout scripts ride in the exec query string, so HTTP headers can start past 4 KiB.
+    const MAX_HEADER_PEEK: usize = 256 * 1024;
+    let mut peek_buf = vec![0u8; MAX_HEADER_PEEK];
+    let mut peeked = 0usize;
+    let mut idle = 0u8;
+    let header_end = loop {
+        let Ok(n) = stream.peek(&mut peek_buf).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if let Some(pos) = peek_buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos);
+        }
+        if n >= MAX_HEADER_PEEK {
+            break None;
+        }
+        if n == peeked {
+            idle += 1;
+            if idle > 40 {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        } else {
+            peeked = n;
+            idle = 0;
+        }
     };
-    let head = String::from_utf8_lossy(&peek_buf[..n]);
-    if head.contains("Upgrade: websocket") || head.contains("upgrade: websocket") {
+    let is_ws = header_end.is_some_and(|end| {
+        let headers = String::from_utf8_lossy(&peek_buf[..end]);
+        headers.split("\r\n").skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("upgrade")
+                    && value.trim().eq_ignore_ascii_case("websocket")
+            })
+        })
+    });
+    if is_ws {
         serve_ws_exec(stream, cluster, git_url).await;
         return;
     }
@@ -383,8 +416,14 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
     let mut slot = "0".to_owned();
     let mut argv = Vec::new();
     let mut has_stdin = false;
-    let helper_path = cluster.lock().unwrap().dir.path().join("fake_exec.py");
-    let helper = format!("python3' '{}'", helper_path.display());
+    let helper_path = cluster
+        .lock()
+        .unwrap()
+        .dir
+        .path()
+        .join("fake_exec.py")
+        .display()
+        .to_string();
     for (k, v) in parsed.query_pairs() {
         match &*k {
             "container" => {
@@ -398,13 +437,15 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
         }
     }
     let slot_work = cluster.lock().unwrap().slot_work(&slot);
-    let mapped: Vec<String> = argv
-        .into_iter()
-        .map(|arg| {
-            arg.replace(EXEC_BIN, &helper)
-                .replace(WORK_DIR, &slot_work.display().to_string())
-        })
-        .collect();
+    let mut mapped = Vec::with_capacity(argv.len() + 1);
+    for arg in argv {
+        if arg == EXEC_BIN {
+            mapped.push("python3".to_owned());
+            mapped.push(helper_path.clone());
+        } else {
+            mapped.push(arg.replace(WORK_DIR, &slot_work.display().to_string()));
+        }
+    }
     let mut child = tokio::process::Command::new(&mapped[0])
         .args(&mapped[1..])
         .env("FAKE_SLOT_WORK", &slot_work)

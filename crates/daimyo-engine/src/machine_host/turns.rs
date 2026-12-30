@@ -251,6 +251,11 @@ fn turn_error(turn: &machines::EndedTurn) -> Option<String> {
         let message = crate::redact::failure_message(message);
         fit_failure_message(&crate::recall_scrub::scrub_secrets(&message))
     });
+    if let Some(message) = message.as_deref()
+        && message.starts_with("sandbox_replaced:")
+    {
+        return Some(message.to_owned());
+    }
     match (turn.failure_reason.as_deref(), message) {
         (Some(reason), Some(message)) => Some(format!("{reason}: {message}")),
         (reason, message) => message.or_else(|| reason.map(str::to_owned)),
@@ -524,6 +529,17 @@ mod tests {
         let error = turn_error(&turn("failed", Some("agent_error"), Some(message))).unwrap();
         for secret in ["live0123456789", "abcdef0123456789", "hunter2"] {
             assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_sandbox_replaced_error_keeps_its_prefix_without_the_task_reason() {
+        let message = "sandbox_replaced: expected pod old-uid, observed new-uid";
+        for reason in ["failed_start", "agent_error"] {
+            assert_eq!(
+                turn_error(&turn("failed", Some(reason), Some(message))).as_deref(),
+                Some(message)
+            );
         }
     }
 }
