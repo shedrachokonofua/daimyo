@@ -88,7 +88,7 @@ pub(super) async fn settle_background_session_spend(
         .map_err(|err| err.to_string())?;
     let never_minted = if close && prior.usd == Decimal::ZERO && row.state.is_terminal() {
         !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'session' AND kind = 'model')",
+            "SELECT EXISTS (SELECT 1 FROM grants_issued WHERE workload_id = $1 AND workload_kind = 'session' AND kind = 'model' AND external_ref IS NOT NULL)",
         )
         .bind(session.as_str())
         .fetch_one(&mut *tx)

@@ -118,6 +118,7 @@ async fn seed_agent(
             model: Some(ModelGrant {
                 models: vec!["claude-sonnet".into()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,

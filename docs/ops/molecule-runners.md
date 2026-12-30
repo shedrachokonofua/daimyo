@@ -162,6 +162,52 @@ spec:
         budgetUsd: 5
 ```
 
+Set `model.gateway: true` on a model grant to route calls through the
+server-configured model gateway instead of LiteLLM. Configure the server with
+`[modelGateway]` in `daimyo.toml` (Helm: `config.modelGateway`):
+
+```toml
+[modelGateway]
+upstream = "https://gateway.example/v1"
+audience = "gateway-audience"
+fundingDomain = "daimyo"
+```
+
+Include the base path required by the gateway (for example `/v1`). Molecule
+appends `/chat/completions` directly to `upstream`.
+
+When `model.gateway` is `true`:
+
+- The host sends a Daimyo task token, not a LiteLLM key. The token `aud` is
+  `modelGateway.audience`. The token carries an `allowance` claim with
+  `cap.unit: "usd"`, `cap.amount: budgetUsd`, and
+  `domain: modelGateway.fundingDomain`.
+- Token `exp` keeps the existing mint deadline plus 5-minute grace rule, so
+  session tokens still renew on the 8-hour window. `allowance.id` combines the
+  org, the owning task or session ID (session ID for turns inside a session),
+  and the grant name. `allowance.exp` uses the permanent task deadline or the
+  stored session `expires_at` plus the same 5-minute grace. Every re-issue keeps
+  the same `id`, `domain`, and `exp`.
+- Molecule (including decision routing) and the sidecar send one request per
+  logical model call. They do not retry, fall back, cool down models, or replay
+  requests. They return the gateway status, error body, and `Retry-After`
+  header unchanged. Streaming responses succeed only at a complete `[DONE]`
+  frame. An error frame, a bare close, or an incomplete final frame fails the
+  call without a second request.
+- A gateway grant creates no LiteLLM key. Daimyo records zero model spend for
+  gateway calls when a task or session turn completes. The model gateway holds
+  the real spend.
+- **Configuration refusals:** A missing `[modelGateway]` server config, or a
+  gateway grant without a positive finite `budgetUsd`, fails closed with an
+  error. It never falls back to LiteLLM.
+- **Shared-limit refusals:** A swarm member, or a workload bound to a shared
+  Daimyo budget (a named `Budget` or a session background jobs budget), fails
+  closed with an error. Daimyo cannot observe gateway spend to enforce shared
+  Daimyo limits.
+- Unflagged grants (`gateway: false`, the default) keep LiteLLM behavior.
+
+Apply the updated Agent and Workflow CRDs before setting `model.gateway: true`.
+
 For a custom LiteLLM decisions alias, set `spec.harness.models.decision`
 and include that alias in a model grant. Apply the updated Agent CRD before
 using this field. The compiler rejects an ungranted override and includes

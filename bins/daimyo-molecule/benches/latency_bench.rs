@@ -124,6 +124,8 @@ fn make_spec(
             upstream: model_url.parse().unwrap(),
             token: SecretString::new("bench-key"),
             fallbacks: Default::default(),
+            gateway: false,
+            models: Vec::new(),
         }],
     );
     LaunchSpec {

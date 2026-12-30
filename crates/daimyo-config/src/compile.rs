@@ -1862,6 +1862,7 @@ mod tests {
             model: Some(ModelGrant {
                 models: vec!["moira/strong".to_owned()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,

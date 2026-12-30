@@ -543,6 +543,14 @@ spec:
                           format: double
                           nullable: true
                           type: number
+                        gateway:
+                          description: |-
+                            Use the server-configured model gateway instead of LiteLLM.
+
+                            When true, the host authenticates with a Daimyo task token carrying an
+                            `allowance` claim, sends one request per logical model call without
+                            retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                          type: boolean
                         models:
                           description: Models the key may call.
                           items:
@@ -2282,6 +2290,14 @@ spec:
                                       format: double
                                       nullable: true
                                       type: number
+                                    gateway:
+                                      description: |-
+                                        Use the server-configured model gateway instead of LiteLLM.
+
+                                        When true, the host authenticates with a Daimyo task token carrying an
+                                        `allowance` claim, sends one request per logical model call without
+                                        retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                                      type: boolean
                                     models:
                                       description: Models the key may call.
                                       items:
@@ -2961,6 +2977,14 @@ spec:
                                             format: double
                                             nullable: true
                                             type: number
+                                          gateway:
+                                            description: |-
+                                              Use the server-configured model gateway instead of LiteLLM.
+
+                                              When true, the host authenticates with a Daimyo task token carrying an
+                                              `allowance` claim, sends one request per logical model call without
+                                              retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                                            type: boolean
                                           models:
                                             description: Models the key may call.
                                             items:
