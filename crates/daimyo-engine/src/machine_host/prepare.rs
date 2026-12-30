@@ -23,7 +23,7 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 use daimyo_types::swarm::SwarmIdentity;
 use daimyo_types::workload::Workload;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 

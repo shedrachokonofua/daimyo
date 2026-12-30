@@ -448,12 +448,7 @@ impl SandboxService {
                 return result;
             }
             Err(err) => {
-                result.fail(
-                    started,
-                    PrepareFailureKind::Allocation,
-                    err.to_string(),
-                    "",
-                );
+                result.fail(started, PrepareFailureKind::Allocation, err.to_string(), "");
                 return result;
             }
         };

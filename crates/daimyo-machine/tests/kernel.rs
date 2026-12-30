@@ -1664,11 +1664,14 @@ fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let def: MachineDef = serde_json::from_value(json!({
         "version": 2,
+        "maxLifetime": "1h",
+        "allowUntyped": true,
         "initial": "preparing",
         "onError": "failed",
         "data": {"initial": {"repo": "'org/app'", "commit": format!("'{commit}'"), "podUid": "''"}},
         "states": {
             "preparing": {
+                "timeout": {"after": "15m", "to": "failed"},
                 "enter": [{
                     "prepareSandbox": {
                         "name": "prep",
@@ -1702,6 +1705,7 @@ fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
                 ]
             },
             "ready": {
+                "timeout": {"after": "15m", "to": "failed"},
                 "busy": {"mode": "steer"},
                 "on": [
                     {"event": {"kind": "turnEnded"}, "to": "done"}

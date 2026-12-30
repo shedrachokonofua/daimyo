@@ -1452,38 +1452,6 @@ spec:
                                     required:
                                     - input
                                     type: object
-                                  recruit:
-                                    description: Recruit a swarm member (#15).
-                                    properties:
-                                      alias:
-                                        description: Optional alias (CEL when it starts with `=`).
-                                        nullable: true
-                                        type: string
-                                      correlation:
-                                        description: |-
-                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
-                                          identifier or small JSON value (up to 4096 encoded bytes).
-                                        nullable: true
-                                        type: string
-                                      name:
-                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
-                                        nullable: true
-                                        type: string
-                                      role:
-                                        description: Role to recruit into.
-                                        type: string
-                                    required:
-                                    - role
-                                    type: object
-                                  releaseLease:
-                                    description: Release a lease (#16).
-                                    properties:
-                                      name:
-                                        description: The name (CEL when it starts with `=`).
-                                        type: string
-                                    required:
-                                    - name
-                                    type: object
                                   prepareSandbox:
                                     description: |-
                                       Prepare the member session's sandbox checkout and run ordered shell
@@ -1522,6 +1490,38 @@ spec:
                                     - checkout
                                     - name
                                     - timeout
+                                    type: object
+                                  recruit:
+                                    description: Recruit a swarm member (#15).
+                                    properties:
+                                      alias:
+                                        description: Optional alias (CEL when it starts with `=`).
+                                        nullable: true
+                                        type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      role:
+                                        description: Role to recruit into.
+                                        type: string
+                                    required:
+                                    - role
+                                    type: object
+                                  releaseLease:
+                                    description: Release a lease (#16).
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
                                     type: object
                                   requestApproval:
                                     description: |-
@@ -3472,38 +3472,6 @@ spec:
                                     required:
                                     - input
                                     type: object
-                                  recruit:
-                                    description: Recruit a swarm member (#15).
-                                    properties:
-                                      alias:
-                                        description: Optional alias (CEL when it starts with `=`).
-                                        nullable: true
-                                        type: string
-                                      correlation:
-                                        description: |-
-                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
-                                          identifier or small JSON value (up to 4096 encoded bytes).
-                                        nullable: true
-                                        type: string
-                                      name:
-                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
-                                        nullable: true
-                                        type: string
-                                      role:
-                                        description: Role to recruit into.
-                                        type: string
-                                    required:
-                                    - role
-                                    type: object
-                                  releaseLease:
-                                    description: Release a lease (#16).
-                                    properties:
-                                      name:
-                                        description: The name (CEL when it starts with `=`).
-                                        type: string
-                                    required:
-                                    - name
-                                    type: object
                                   prepareSandbox:
                                     description: |-
                                       Prepare the member session's sandbox checkout and run ordered shell
@@ -3542,6 +3510,38 @@ spec:
                                     - checkout
                                     - name
                                     - timeout
+                                    type: object
+                                  recruit:
+                                    description: Recruit a swarm member (#15).
+                                    properties:
+                                      alias:
+                                        description: Optional alias (CEL when it starts with `=`).
+                                        nullable: true
+                                        type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      role:
+                                        description: Role to recruit into.
+                                        type: string
+                                    required:
+                                    - role
+                                    type: object
+                                  releaseLease:
+                                    description: Release a lease (#16).
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
                                     type: object
                                   requestApproval:
                                     description: |-
@@ -4246,38 +4246,6 @@ spec:
                                           required:
                                           - input
                                           type: object
-                                        recruit:
-                                          description: Recruit a swarm member (#15).
-                                          properties:
-                                            alias:
-                                              description: Optional alias (CEL when it starts with `=`).
-                                              nullable: true
-                                              type: string
-                                            correlation:
-                                              description: |-
-                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
-                                                identifier or small JSON value (up to 4096 encoded bytes).
-                                              nullable: true
-                                              type: string
-                                            name:
-                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
-                                              nullable: true
-                                              type: string
-                                            role:
-                                              description: Role to recruit into.
-                                              type: string
-                                          required:
-                                          - role
-                                          type: object
-                                        releaseLease:
-                                          description: Release a lease (#16).
-                                          properties:
-                                            name:
-                                              description: The name (CEL when it starts with `=`).
-                                              type: string
-                                          required:
-                                          - name
-                                          type: object
                                         prepareSandbox:
                                           description: |-
                                             Prepare the member session's sandbox checkout and run ordered shell
@@ -4316,6 +4284,38 @@ spec:
                                           - checkout
                                           - name
                                           - timeout
+                                          type: object
+                                        recruit:
+                                          description: Recruit a swarm member (#15).
+                                          properties:
+                                            alias:
+                                              description: Optional alias (CEL when it starts with `=`).
+                                              nullable: true
+                                              type: string
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
+                                              type: string
+                                            role:
+                                              description: Role to recruit into.
+                                              type: string
+                                          required:
+                                          - role
+                                          type: object
+                                        releaseLease:
+                                          description: Release a lease (#16).
+                                          properties:
+                                            name:
+                                              description: The name (CEL when it starts with `=`).
+                                              type: string
+                                          required:
+                                          - name
                                           type: object
                                         requestApproval:
                                           description: |-

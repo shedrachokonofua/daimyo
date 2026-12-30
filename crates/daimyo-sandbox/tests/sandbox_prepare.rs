@@ -36,7 +36,8 @@ use daimyo_types::workload::Workload;
 
 const ORG: &str = "seven30";
 const PODS: &str = "/api/v1/namespaces/seven30-tasks/pods";
-const CLASS_IMAGE: &str = "registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const CLASS_IMAGE: &str =
+    "registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const EXEC_BIN: &str = "/opt/daimyo/bin/daimyo-exec";
 
 /// Stand-in for `daimyo-exec` implementing `start-job`, `read-job`, and `reset`
@@ -162,10 +163,7 @@ struct StaticGitEnv {
 
 #[async_trait]
 impl ExecEnv for StaticGitEnv {
-    async fn env(
-        &self,
-        _ctx: ExecEnvContext<'_>,
-    ) -> daimyo_sandbox::Result<Vec<(String, String)>> {
+    async fn env(&self, _ctx: ExecEnvContext<'_>) -> daimyo_sandbox::Result<Vec<(String, String)>> {
         Ok(vec![("DAIMYO_GIT_URL".to_owned(), self.git_url.clone())])
     }
 }
@@ -365,6 +363,7 @@ async fn serve_conn(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_url
     let _ = stream.flush().await;
 }
 
+#[allow(clippy::result_large_err)]
 async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_url: String) {
     let mut uri = String::new();
     let Ok(socket) =
@@ -512,7 +511,10 @@ fn init_bare_repo(root: &Path) -> (String, String, String) {
     run(&seed, &["add", "."]);
     run(&seed, &["commit", "-m", "v2"]);
     let commit_b = run(&seed, &["rev-parse", "HEAD"]);
-    run(&seed, &["remote", "add", "origin", &bare.display().to_string()]);
+    run(
+        &seed,
+        &["remote", "add", "origin", &bare.display().to_string()],
+    );
     run(&seed, &["push", "origin", "HEAD:refs/heads/main"]);
     (format!("file://{}", root.display()), commit_a, commit_b)
 }
@@ -608,7 +610,7 @@ impl TestEnv {
         let mut tx = self.store.engine_tx().await.unwrap();
         sqlx::query(
             "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, state, owner, idle_ttl_s, max_lifetime_s, expires_at, swarm_id, swarm_alias) \
-             VALUES ($1, $2, 'app', 'dev', '01J00000000000000000000000', 'chat', 'hot', 'user:alice', 60, 3600, now() + interval '1 hour', $3, $4)",
+             VALUES ($1, $2, 'app', 'dev', 'r-1', 'chat', 'hot', 'user:alice', 60, 3600, now() + interval '1 hour', $3, $4)",
         )
         .bind(session_id.as_str())
         .bind(ORG)
@@ -624,7 +626,7 @@ impl TestEnv {
             project: ProjectName::new("app").unwrap(),
             agent: AgentName::new("dev").unwrap(),
             workload: Workload::Session(session_id),
-            revision: RevisionId::new("01J00000000000000000000000").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
             act: None,
             swarm: Some(SwarmIdentity {
                 id: SwarmId::new(&self.swarm_id).unwrap(),
@@ -909,7 +911,8 @@ async fn unpushed_commit_uses_separate_worktree_and_preserves_commit() {
                 repo: "org/app".to_owned(),
                 commit: env.commit_b.clone(),
                 commands: vec![
-                    "test \"$(git -C ../app rev-parse HEAD)\" = \"$(cat /tmp/local_head)\"".to_owned(),
+                    "test \"$(git -C ../app rev-parse HEAD)\" = \"$(cat /tmp/local_head)\""
+                        .to_owned(),
                 ],
             },
         )
@@ -937,7 +940,7 @@ async fn restart_and_replay_deliver_exactly_one_sandbox_prepared_event() {
             host_id: session.clone(),
             def: json!({"version": 2, "initial": "p", "states": {"p": {}}}),
             def_hash: "h".to_owned(),
-            revision: Some("01J00000000000000000000000".to_owned()),
+            revision: Some("r-1".to_owned()),
             snapshot: json!({"state": "p", "visit": 1, "data": {}}),
             state: "p".to_owned(),
             ceiling: json!({}),
@@ -1000,7 +1003,10 @@ async fn restart_and_replay_deliver_exactly_one_sandbox_prepared_event() {
             .await
             .unwrap()
     );
-    let instance = machines::lock(&mut tx, &instance_id).await.unwrap().unwrap();
+    let instance = machines::lock(&mut tx, &instance_id)
+        .await
+        .unwrap()
+        .unwrap();
     let dedupe = format!("prepare:{key}");
     for _ in 0..2 {
         machines::deliver(
@@ -1094,7 +1100,7 @@ async fn queued_turn_with_require_sandbox_holds_slot_past_idle_ttl() {
     let task_id = daimyo_types::ids::TaskId::generate();
     sqlx::query(
         "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, trigger, principal, deadline, session_id, required_sandbox_pod_uid) \
-         VALUES ($1, $2, 'app', 'dev', 'chat', '01J00000000000000000000000', 'pending', '{}'::jsonb, '{}'::jsonb, 'user:alice', now() + interval '1 hour', $3, $4)",
+         VALUES ($1, $2, 'app', 'dev', 'chat', 'r-1', 'pending', '{}'::jsonb, '{}'::jsonb, 'user:alice', now() + interval '1 hour', $3, $4)",
     )
     .bind(task_id.as_str())
     .bind(ORG)
@@ -1177,7 +1183,7 @@ async fn pod_replacement_during_turn_refuses_call_without_reallocation() {
     let task_id = daimyo_types::ids::TaskId::generate();
     sqlx::query(
         "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, trigger, principal, deadline, session_id, required_sandbox_pod_uid) \
-         VALUES ($1, $2, 'app', 'dev', 'chat', '01J00000000000000000000000', 'running', '{}'::jsonb, '{}'::jsonb, 'user:alice', now() + interval '1 hour', $3, 'pod-uid-old')",
+         VALUES ($1, $2, 'app', 'dev', 'chat', 'r-1', 'running', '{}'::jsonb, '{}'::jsonb, 'user:alice', now() + interval '1 hour', $3, 'pod-uid-old')",
     )
     .bind(task_id.as_str())
     .bind(ORG)
