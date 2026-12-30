@@ -12,6 +12,8 @@
 #     kept by `helm.sh/resource-policy: keep`, and render only with
 #     `cnpg.enabled` (S-D3);
 #   - e2e's CNPG values name ceph-rbd (S-D4).
+#   - audit export recovery is off and the storage check absent until their
+#     values are set, on install and on upgrade;
 #   - every container and initContainer meets the PodSecurity `restricted`
 #     profile in its own securityContext, NATS subchart and dev-postgres
 #     included (campaign 2 S3-03);
@@ -275,6 +277,35 @@ for field in 'method: plugin' 'isWALArchiver: true' 'barmanObjectName: "archive"
 done
 if echo "$plugin" | grep -q 'barmanObjectStore'; then
   fail "native archive configuration leaked into plugin mode"
+fi
+
+# --- audit export recovery and storage check (both opt-in) ---------------------
+for release in "" --is-upgrade; do
+  label="${release:-install}"
+  plain="$(render $release)" || fail "$label: the default values do not render"
+  if printf '%s\n' "$plain" | grep -Eq 'reconcile_from|name: storage-check'; then
+    fail "$label: default values turn on audit recovery or the storage check"
+  fi
+  opted="$(render $release --set migrate.storageCheck.bucket=audit-bucket \
+    --set config.auditExport.reconcileFrom=2026-01-01)" \
+    || fail "$label: the audit export values do not render"
+  printf '%s\n' "$opted" | grep -Fqx '    reconcile_from = "2026-01-01"' \
+    || fail "$label: config.auditExport.reconcileFrom does not reach daimyo.toml"
+done
+job="$(render --is-upgrade --set migrate.storageCheck.bucket=audit-bucket \
+  --show-only templates/migrate-job.yaml)"
+order="$(printf '%s\n' "$job" | containers | awk '{ printf "%s ", $1 }')"
+[ "$order" = "wait-for-db render-config storage-check migrate " ] \
+  || fail "storage check: migrate Job containers are '$order'"
+check="$(printf '%s\n' "$job" | awk '/^        - name: storage-check$/ { keep = 1 }
+  /^      containers:$/ { keep = 0 } keep')"
+for want in '- storage-check' '- "audit-bucket"' 'key: AWS_ACCESS_KEY_ID' \
+  'key: AWS_SECRET_ACCESS_KEY' 'mountPath: /etc/daimyo'; do
+  printf '%s\n' "$check" | grep -Fq -- "$want" || fail "storage check: missing '$want'"
+done
+if render --is-upgrade --set migrate.storageCheck.bucket= \
+  --show-only templates/migrate-job.yaml | grep -q 'storage-check'; then
+  fail "storage check: an empty bucket still renders the init container"
 fi
 
 if [ "$failures" -ne 0 ]; then
