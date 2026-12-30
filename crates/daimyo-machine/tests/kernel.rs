@@ -1443,3 +1443,165 @@ fn supervision_handler_errors_settle_the_original_without_effects() {
         assert!(step.transition.is_none() && step.effects.is_empty());
     }
 }
+
+#[test]
+fn timed_out_is_absent_until_fired_persists_overwrites_and_omits_turn_started_when_no_turn() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "studying",
+        "data": {"initial": {"seenBefore": "false", "afterFirst": "{}", "afterSecond": "{}"}},
+        "states": {
+            "studying": {
+                "timeout": {"after": "3h", "to": "recovering"},
+                "on": [
+                    {"event": {"kind": "signal", "name": "check"},
+                     "assign": {"seenBefore": "has(machine.timedOut)"}}
+                ]
+            },
+            "recovering": {
+                "timeout": {"after": "1h", "to": "done"},
+                "on": [
+                    {"event": {"kind": "signal", "name": "read"},
+                     "assign": {"afterFirst": "machine.timedOut"}}
+                ]
+            },
+            "done": {
+                "on": [
+                    {"event": {"kind": "signal", "name": "read"},
+                     "assign": {"afterSecond": "machine.timedOut"}}
+                ]
+            }
+        }
+    }))
+    .unwrap();
+
+    let mut h = Harness::start(def.clone(), Value::Null).unwrap();
+    assert!(!has_timed_out(&def, &h.snapshot));
+    h.send(item(EventKind::Signal, Some("check"), json!({})))
+        .unwrap();
+    assert_eq!(h.data()["seenBefore"], json!(false));
+
+    // Timeout fires with a started turn and excluded queue wait.
+    h.send(item(
+        EventKind::Timeout,
+        None,
+        json!({
+            "state": "studying",
+            "visit": 1,
+            "queueWaitSecs": 12120,
+            "turnStarted": true
+        }),
+    ))
+    .unwrap();
+    assert_eq!(h.state(), "recovering");
+    h.send(item(EventKind::Signal, Some("read"), json!({})))
+        .unwrap();
+    assert_eq!(
+        h.data()["afterFirst"],
+        json!({
+            "state": "studying",
+            "afterSecs": 10800,
+            "queueWaitSecs": 12120,
+            "turnStarted": true
+        })
+    );
+
+    // Second timeout in a visit with no turn overwrites timedOut and omits turnStarted.
+    h.send(item(
+        EventKind::Timeout,
+        None,
+        json!({"state": "recovering", "visit": 2, "queueWaitSecs": 0}),
+    ))
+    .unwrap();
+    assert_eq!(h.state(), "done");
+    h.send(item(EventKind::Signal, Some("read"), json!({})))
+        .unwrap();
+    assert_eq!(
+        h.data()["afterSecond"],
+        json!({
+            "state": "recovering",
+            "afterSecs": 3600,
+            "queueWaitSecs": 0
+        })
+    );
+    assert!(h.data()["afterSecond"].get("turnStarted").is_none());
+
+    // Timeout with an unstarted turn records turnStarted: false.
+    let mut h2 = Harness::start(def, Value::Null).unwrap();
+    h2.send(item(
+        EventKind::Timeout,
+        None,
+        json!({
+            "state": "studying",
+            "visit": 1,
+            "queueWaitSecs": 600,
+            "turnStarted": false
+        }),
+    ))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(h2.snapshot.timed_out.as_ref().unwrap()).unwrap(),
+        json!({
+            "state": "studying",
+            "afterSecs": 10800,
+            "queueWaitSecs": 600,
+            "turnStarted": false
+        })
+    );
+}
+
+fn has_timed_out(def: &MachineDef, snap: &daimyo_machine::eval::Snapshot) -> bool {
+    let scope = daimyo_machine::eval::scope_of(def, snap);
+    daimyo_expr::Expr::compile("has(machine.timedOut)")
+        .unwrap()
+        .eval_bool(&scope, "test")
+        .unwrap()
+}
+
+#[test]
+fn old_snapshot_without_timed_out_loads() {
+    let legacy = json!({
+        "state": "studying",
+        "data": {},
+        "input": null,
+        "visit": 1,
+        "transitions": 0,
+        "turnInFlight": false,
+        "completed": false
+    });
+    let snap: daimyo_machine::eval::Snapshot = serde_json::from_value(legacy).unwrap();
+    assert_eq!(snap.timed_out, None);
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "studying",
+        "states": {"studying": {}}
+    }))
+    .unwrap();
+    assert!(!has_timed_out(&def, &snap));
+}
+
+#[test]
+fn board_links_resolve_from_data_and_survive_retry_serialization() {
+    use daimyo_machine::eval::awaited_item;
+    let expr = "has(data.request) ? data.request : ''";
+    assert_eq!(awaited_item(expr, &json!({})), None);
+    assert_eq!(awaited_item("data.request", &json!({})), None);
+    let def = serde_json::from_value(json!({
+        "initial":"working", "data":{"initial":{"request":"input.id"}},
+        "states":{"working":{"enter":[{"runTurn":{"item":"data.request"}}],
+            "timeout":{"after":"8h","awaitsItem":expr,"to":"expired"}},
+            "expired":{"terminal":true}}
+    }))
+    .unwrap();
+    let h = Harness::start(def, json!({"id":"item-a"})).unwrap();
+    assert_eq!(awaited_item(expr, h.data()).as_deref(), Some("item-a"));
+    let mut pinned = serde_json::to_value(h.turns()[0]).unwrap();
+    assert_eq!(pinned["item"], "item-a");
+    assert_eq!(
+        &serde_json::from_value::<Effect>(pinned.clone()).unwrap(),
+        h.turns()[0]
+    );
+    pinned.as_object_mut().unwrap().remove("item");
+    assert!(matches!(
+        serde_json::from_value::<Effect>(pinned).unwrap(),
+        Effect::RunTurn { item: None, .. }
+    ));
+}

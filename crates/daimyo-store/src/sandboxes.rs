@@ -7,6 +7,7 @@ use sqlx::postgres::PgConnection;
 use daimyo_types::ids::OrgName;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::parse_enum;
 
 /// Who owns a sandbox: the task or session that created it, or an external
@@ -195,6 +196,8 @@ pub struct NewSandbox {
 
 /// Inserts a sandbox row in the `creating` state, naming its pod.
 pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()> {
+    let image = jsonb::text(&sandbox.image);
+    let labels = jsonb::value(&sandbox.labels)?;
     sqlx::query!(
         r#"
         INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, image, expires_at, labels, pod)
@@ -205,9 +208,9 @@ pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()>
         sandbox.class,
         sandbox.owner_kind.as_str(),
         sandbox.owner,
-        sandbox.image,
+        image.as_ref(),
         sandbox.expires_at,
-        sandbox.labels,
+        labels.as_ref(),
         sandbox.pod
     )
     .execute(conn)
@@ -261,16 +264,35 @@ pub async fn transition(
 }
 
 /// Counts an org's sandboxes that hold a concurrency slot (S6; see
-/// [`SandboxState::counts_against_quota`]).
+/// [`SandboxState::counts_against_quota`]), excluding queued swarm pod starts
+/// still waiting on namespace or org quota (no pod has been created yet, so
+/// counting them can deadlock older waiters behind younger ones).
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
-    let count = sqlx::query_scalar!(
+    count_active_by_org_excluding(conn, org, None).await
+}
+
+/// Like [`count_active_by_org`], optionally excluding `exclude_sandbox_id`
+/// while probing quota for that queued launch.
+pub async fn count_active_by_org_excluding(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    exclude_sandbox_id: Option<&str>,
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
         r#"
-        SELECT count(*) AS "count!"
-        FROM sandboxes
-        WHERE org_id = $1 AND state IN ('creating', 'ready', 'deleting')
+        SELECT count(*)
+        FROM sandboxes s
+        WHERE s.org_id = $1
+          AND s.state IN ('creating', 'ready', 'deleting')
+          AND ($2::text IS NULL OR s.id <> $2)
+          AND NOT EXISTS (
+              SELECT 1 FROM swarm_pod_launches l
+              WHERE l.sandbox_id = s.id AND l.waiting_for IN ('quota', 'org')
+          )
         "#,
-        org.as_str()
     )
+    .bind(org.as_str())
+    .bind(exclude_sandbox_id)
     .fetch_one(conn)
     .await?;
     Ok(count)
@@ -370,6 +392,7 @@ pub async fn fail_lost(
     from: SandboxState,
     message: &str,
 ) -> Result<bool> {
+    let message = jsonb::text(message);
     let result = sqlx::query!(
         r#"
         UPDATE sandboxes
@@ -380,7 +403,7 @@ pub async fn fail_lost(
         "#,
         id,
         from.as_str(),
-        message
+        message.as_ref()
     )
     .execute(conn)
     .await?;
@@ -398,6 +421,7 @@ pub async fn finish_deleted_with_reason(
     from: SandboxState,
     reason: &str,
 ) -> Result<bool> {
+    let reason = jsonb::text(reason);
     let result = sqlx::query(
         r#"
         UPDATE sandboxes
@@ -409,7 +433,7 @@ pub async fn finish_deleted_with_reason(
     )
     .bind(id)
     .bind(from.as_str())
-    .bind(reason)
+    .bind(reason.as_ref())
     .execute(conn)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -439,6 +463,7 @@ pub async fn upsert_class(
     generation: i64,
     ready: bool,
 ) -> Result<bool> {
+    let spec = jsonb::value(spec)?;
     let done = sqlx::query!(
         r#"
         INSERT INTO sandbox_classes (org_id, name, spec, generation, ready, updated_at)
@@ -452,7 +477,7 @@ pub async fn upsert_class(
         "#,
         org_id,
         name,
-        spec,
+        spec.as_ref(),
         generation,
         ready
     )

@@ -260,6 +260,7 @@ struct Fixture {
     issuer: TestIssuer,
     /// The task-token issuer the fixture's task tokens come from.
     task_issuer: Arc<TaskTokenIssuer>,
+    nats: NatsRouter,
     /// The NATS status `/readyz` reports; tests feed it probe outcomes.
     nats_health: Arc<daimyo_api::NatsHealth>,
     /// The engine dependencies the router runs over, for the in-process gauges.
@@ -469,6 +470,7 @@ impl Fixture {
             issuer,
             task_issuer,
             nats_health,
+            nats,
             engine: deps,
         }
     }
@@ -936,35 +938,38 @@ async fn external_session_token_reads_active_turn_but_not_session_history() {
 }
 
 /// The E2E K5c regression: with NATS unavailable, `/readyz` still answers
-/// ready within 100 ms. It reports the background checker's last probe (fed
-/// here, while the real NATS is up) instead of probing NATS itself.
+/// ready. It reports the background checker's last probe (fed here, while the
+/// real NATS is up) instead of probing NATS itself: a handler that asked NATS
+/// would answer "ok", not the recorded failure. No latency bound, which would
+/// measure the runner.
 #[tokio::test]
 async fn readyz_answers_promptly_while_nats_is_unavailable() {
     let fixture = Fixture::new().await;
+    let client = fixture.nats.default_client();
+    client.flush().await.unwrap();
+    let stats = client.statistics();
+    let sent = || {
+        stats
+            .out_messages
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = sent();
     fixture
         .nats_health
         .record(Err("connection refused".to_owned()));
-    // The first call opens the pool's database connection.
-    let warm = fixture.call(request("GET", "/readyz", None, None)).await;
-    assert_eq!(warm.status(), StatusCode::OK);
-
-    let started = std::time::Instant::now();
     let response = fixture.call(request("GET", "/readyz", None, None)).await;
-    let elapsed = started.elapsed();
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
     assert_eq!(body["status"], json!("ready"));
     assert_eq!(body["checks"]["database"], json!("ok"));
     assert_eq!(body["checks"]["nats"], json!("unavailable"));
     assert_eq!(body["checks"]["natsError"], json!("connection refused"));
-    assert!(
-        elapsed < std::time::Duration::from_millis(100),
-        "readyz took {elapsed:?} with NATS unavailable"
-    );
 
     fixture.nats_health.record(Ok(()));
     let body = json_body(fixture.call(request("GET", "/readyz", None, None)).await).await;
     assert_eq!(body["checks"]["nats"], json!("ok"));
+    client.flush().await.unwrap();
+    assert_eq!(sent(), before, "readiness must not send a NATS probe");
 }
 
 /// The 2026-10-31 outage: `/readyz` probed through the engine pool, so a
@@ -8104,17 +8109,34 @@ async fn standalone_schedule_checks_invocation_before_waiting_for_the_project_lo
         .execute(&mut *lock)
         .await
         .unwrap();
-    let denied = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        fixture.call(request(
-            "PUT",
-            &standalone_schedule_path("hourly"),
-            Some(&token),
-            Some(standalone_schedule_spec()),
-        )),
-    )
+    // A slow request alone says nothing about lock ordering. Keep our
+    // transaction open until the denial and check for a real lock waiter.
+    let response = fixture.call(request(
+        "PUT",
+        &standalone_schedule_path("hourly"),
+        Some(&token),
+        Some(standalone_schedule_spec()),
+    ));
+    let denied = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::pin!(response);
+        loop {
+            tokio::select! {
+                answer = &mut response => break answer,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+            let blocked = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE locktype = 'advisory' AND NOT granted
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+            assert!(!blocked, "authorization waited for the project lock");
+        }
+    })
     .await
-    .expect("invocation denial must not wait for an unrelated project write");
+    .expect("schedule request did not finish");
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     assert!(managed.object("Schedule", "hourly").is_none());
 }

@@ -13,16 +13,18 @@
 //! in one container: `daimyo-exec target` scans, puts, removes and pulls
 //! files there under the member's own Landlock policy.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 
 use daimyo_archive::journal::{EXCLUDED_WORKSPACE_DIRS, EXCLUDED_WORKSPACE_PATHS};
-use daimyo_exec::WORK_DIR;
 use daimyo_exec::proto::{Entry, TargetReply, TargetRequest};
+use daimyo_exec::{
+    WORK_DIR,
+    marker::{self, Marker},
+};
 use daimyo_store::Store;
 use daimyo_store::sandboxes::SandboxRow;
 use daimyo_store::swarm_sandbox_slots::{self as slots, Slot};
@@ -30,7 +32,7 @@ use daimyo_store::vfs::{self, Decided, MountRow};
 use daimyo_types::ids::OrgName;
 use daimyo_vfs::backends::journal::{DEFAULT_PREFIX, JournalBackend};
 use daimyo_vfs::rows::{mount_row, new_version, table_from_rows};
-use daimyo_vfs::tarball::{TarFile, TarWriter, read_tar};
+use daimyo_vfs::tarball::TarFile;
 use daimyo_vfs::{
     Exclusions, FileKind, FileMeta, Filter, MaterializationTarget, TargetTree, VersionId, VfsError,
     WorkspaceBackend,
@@ -45,9 +47,6 @@ use crate::manifest::{self, EXEC_BIN};
 
 /// The agent's view of the work root, where member mounts live.
 const WORK_MOUNT: &str = "/work";
-/// The most bytes of file bodies one `put` or `pull` carries, past which only
-/// a single larger file takes it.
-pub(super) const BODY_BATCH: usize = 16 * 1024 * 1024;
 /// The most JSON bytes of paths one `pull` or `remove` names, so that the
 /// request fits [`super::swarm_sandbox::INLINE_STDIN_MAX`].
 const PATH_BATCH: usize = 24 * 1024;
@@ -104,11 +103,11 @@ async fn store_archive(
                     upload.write(&data);
                     sent += data.len() as u64;
                 }
-                ExecEvent::Stderr { data, encoding } => super::swarm_sandbox::push_capped(
+                ExecEvent::Stderr { data, encoding } => super::swarm_sandbox::push_tail_capped(
                     &mut stderr,
                     &super::swarm_sandbox::chunk(data, encoding),
                     8192,
-                    &mut false,
+                    &mut 0u64,
                 ),
                 ExecEvent::Exit { exit_code, .. } => exit = exit_code,
             }
@@ -182,6 +181,27 @@ fn sandbox_err(err: VfsError) -> SandboxError {
     SandboxError::Exec(format!("workspace: {err}"))
 }
 
+/// Cuts `paths` into requests of at most [`PATH_BATCH`]. The backend already
+/// bounds the bodies behind them.
+fn batches(paths: Vec<String>) -> Vec<Vec<String>> {
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut named = 0;
+    for path in paths {
+        let name = serde_json::to_string(&path).map_or(path.len(), |json| json.len()) + 1;
+        match batches.last_mut() {
+            Some(batch) if named + name <= PATH_BATCH => {
+                named += name;
+                batch.push(path);
+            }
+            _ => {
+                named = name;
+                batches.push(vec![path]);
+            }
+        }
+    }
+    batches
+}
+
 /// Runs `daimyo-exec target` requests in one container.
 #[async_trait]
 pub trait TargetRunner: Send + Sync {
@@ -194,8 +214,6 @@ pub struct MemberTarget {
     runner: Arc<dyn TargetRunner>,
     root: String,
     location: String,
-    /// File sizes of the last scan, by which `read` cuts its batches.
-    sizes: Mutex<HashMap<String, u64>>,
 }
 
 impl MemberTarget {
@@ -205,35 +223,7 @@ impl MemberTarget {
             runner,
             root,
             location,
-            sizes: Mutex::default(),
         }
-    }
-
-    /// Cuts `paths` into requests of bounded path and body bytes.
-    fn batches(&self, paths: Vec<String>) -> Vec<Vec<String>> {
-        let sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let (mut named, mut body) = (0, 0);
-        for path in paths {
-            let name = serde_json::to_string(&path).map_or(path.len(), |json| json.len()) + 1;
-            let size = sizes
-                .get(&path)
-                .map_or(0, |size| usize::try_from(*size).unwrap_or(usize::MAX));
-            if !batch.is_empty()
-                && (named + name > PATH_BATCH || size.saturating_add(body) > BODY_BATCH)
-            {
-                batches.push(std::mem::take(&mut batch));
-                (named, body) = (0, 0);
-            }
-            named += name;
-            body = size.saturating_add(body);
-            batch.push(path);
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
-        }
-        batches
     }
 
     async fn call(&self, req: TargetRequest) -> daimyo_vfs::Result<TargetReply> {
@@ -263,8 +253,6 @@ impl MaterializationTarget for MemberTarget {
         let TargetReply::Tree { entries } = reply else {
             return Err(vfs_err(&self.location, "a scan answered no tree"));
         };
-        *self.sizes.lock().unwrap_or_else(PoisonError::into_inner) =
-            entries.iter().map(|e| (e.path.clone(), e.size)).collect();
         Ok(entries
             .into_iter()
             .filter(|e| filter.covers_file(&e.path))
@@ -285,39 +273,25 @@ impl MaterializationTarget for MemberTarget {
             .collect())
     }
 
-    async fn write(&self, tar: Vec<u8>) -> daimyo_vfs::Result<()> {
-        let files = read_tar(tar.as_slice(), |_| true)?;
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        for file in files {
-            bytes += file.body.len();
-            batch.push(Entry {
-                path: file.path,
-                executable: file.meta.executable,
-                link: file.meta.link,
-                content: file.body,
-            });
-            if bytes >= BODY_BATCH {
-                self.call(TargetRequest::Put {
-                    root: self.root.clone(),
-                    entries: std::mem::take(&mut batch),
+    async fn write(&self, files: Vec<TarFile>) -> daimyo_vfs::Result<()> {
+        self.call(TargetRequest::Put {
+            root: self.root.clone(),
+            entries: files
+                .into_iter()
+                .map(|file| Entry {
+                    path: file.path,
+                    executable: file.meta.executable,
+                    link: file.meta.link,
+                    content: file.body,
                 })
-                .await?;
-                bytes = 0;
-            }
-        }
-        if !batch.is_empty() {
-            self.call(TargetRequest::Put {
-                root: self.root.clone(),
-                entries: batch,
-            })
-            .await?;
-        }
+                .collect(),
+        })
+        .await?;
         Ok(())
     }
 
     async fn remove(&self, paths: Vec<String>) -> daimyo_vfs::Result<()> {
-        for paths in self.batches(paths) {
+        for paths in batches(paths) {
             self.call(TargetRequest::Remove {
                 root: self.root.clone(),
                 paths,
@@ -327,9 +301,9 @@ impl MaterializationTarget for MemberTarget {
         Ok(())
     }
 
-    async fn read(&self, paths: Vec<String>) -> daimyo_vfs::Result<Vec<u8>> {
-        let mut tar = TarWriter::new();
-        for paths in self.batches(paths) {
+    async fn read(&self, paths: Vec<String>) -> daimyo_vfs::Result<Vec<TarFile>> {
+        let mut files = Vec::new();
+        for paths in batches(paths) {
             let reply = self
                 .call(TargetRequest::Pull {
                     root: self.root.clone(),
@@ -339,21 +313,47 @@ impl MaterializationTarget for MemberTarget {
             let TargetReply::Entries { entries } = reply else {
                 return Err(vfs_err(&self.location, "a pull answered no entries"));
             };
-            for entry in entries {
-                let meta = match &entry.link {
+            files.extend(entries.into_iter().map(|entry| TarFile {
+                meta: match &entry.link {
                     Some(target) => FileMeta::symlink(target),
                     None => FileMeta::file(&entry.content, entry.executable),
-                };
-                tar.append(&TarFile {
-                    path: entry.path,
-                    meta,
-                    body: entry.content,
-                    mtime: 0,
-                })?;
-            }
+                },
+                path: entry.path,
+                body: entry.content,
+                mtime: 0,
+            }));
         }
-        tar.finish()
+        Ok(files)
     }
+}
+
+pub(super) fn identity(slot: &Slot) -> Option<Marker> {
+    slot.marker_binding.map(|binding| Marker {
+        sandbox: slot.sandbox_id.clone(),
+        slot: slot.slot,
+        binding,
+    })
+}
+
+fn marker_args(mode: &str, id: &Marker) -> [String; 3] {
+    [
+        mode.into(),
+        marker::PATH.into(),
+        serde_json::to_string(id).expect("slot identity is JSON"),
+    ]
+}
+
+/// Prefix the helper itself, inside all stdin and timeout wrappers.
+pub(super) fn checked(mut argv: Vec<String>, expected: Option<&Marker>) -> Vec<String> {
+    if let Some(id) = expected {
+        if argv[0] == "tar" {
+            argv[0] = "archive".into();
+            argv.insert(0, EXEC_BIN.into());
+        }
+        debug_assert_eq!(argv[0], EXEC_BIN);
+        argv.splice(1..1, marker_args("check-slot", id));
+    }
+    argv
 }
 
 /// `daimyo-exec target` in one member container, over `pods/exec`, under
@@ -362,15 +362,17 @@ pub(super) struct ExecRunner {
     pub(super) service: SandboxService,
     pub(super) pod: SandboxRow,
     pub(super) slot: i32,
+    pub(super) expected: Option<Marker>,
 }
 
 #[async_trait]
 impl TargetRunner for ExecRunner {
     async fn run(&self, req: TargetRequest) -> std::result::Result<TargetReply, String> {
         let input = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        drop(req);
         let mut argv = vec![EXEC_BIN.to_owned(), "target".to_owned()];
         argv.extend(["--work".to_owned(), WORK_DIR.to_owned()]);
-        let argv = crate::exec::bounded_argv(argv, TARGET_TIMEOUT);
+        let argv = crate::exec::bounded_argv(checked(argv, self.expected.as_ref()), TARGET_TIMEOUT);
         let (argv, input) = super::swarm_sandbox::inline_stdin_argv(argv, input);
         let stdout = self
             .service
@@ -389,6 +391,78 @@ impl TargetRunner for ExecRunner {
 }
 
 impl SandboxService {
+    /// Only this server-only invocation can confirm a loss. Exit codes
+    /// and output from member commands are not trustworthy.
+    pub(super) async fn intact(&self, pod: &SandboxRow, slot: &Slot) -> Result<bool> {
+        let Some(expected) = identity(slot) else {
+            return Ok(true);
+        };
+        let cmd = checked(vec![EXEC_BIN.into()], Some(&expected));
+        let (exit, out, err) = self
+            .exec_output(pod, slot.slot, cmd, vec![], Duration::from_secs(15), 256)
+            .await?;
+        match exit {
+            Some(0) if out == b"present\n" => Ok(true),
+            Some(marker::LOST) if err.is_empty() => Ok(false),
+            _ => Err(SandboxError::Exec(format!(
+                "slot check exited {exit:?}: {}",
+                String::from_utf8_lossy(&err)
+            ))),
+        }
+    }
+
+    async fn install_identity(&self, pod: &SandboxRow, slot: &mut Slot) -> Result<()> {
+        slot.marker_binding = Some(slot.generation);
+        let mut cmd = vec![EXEC_BIN.into()];
+        cmd.extend(marker_args(
+            "mark-slot",
+            &identity(slot).expect("binding just set"),
+        ));
+        let (exit, _, err) = self
+            .exec_output(pod, slot.slot, cmd, vec![], Duration::from_secs(15), 256)
+            .await?;
+        match exit {
+            Some(0) => Ok(()),
+            // A pod keeps the binary it started with. Any release answers an
+            // unknown command with its usage, whose text changes between releases.
+            Some(daimyo_exec::EXIT_SETUP) if err.starts_with(b"daimyo-exec: usage:") => {
+                slot.marker_binding = None;
+                Ok(())
+            }
+            _ => Err(SandboxError::Exec(format!(
+                "slot marker write exited {exit:?}: {}",
+                String::from_utf8_lossy(&err)
+            ))),
+        }
+    }
+
+    /// The slot row, report, jobs and live writer epochs change together.
+    pub(super) async fn invalidate(&self, org: &OrgName, slot: &Slot) -> Result<Option<Slot>> {
+        let mut tx = self.store.org_tx(org).await?;
+        let Some(lost) = slots::lose_workspace(&mut tx, slot).await? else {
+            return Ok(None);
+        };
+        let session = slot.session_id.as_deref().expect("lost slot has holder");
+        vfs::lock_table(&mut tx, org.as_str(), session).await?;
+        for row in vfs::mounts(&mut tx, org.as_str(), session).await? {
+            let here = location(&slot.sandbox_id, slot.slot, session, &row.path);
+            if live_here(&row, &here) {
+                vfs::release_live(
+                    &mut tx,
+                    org.as_str(),
+                    session,
+                    &row.path,
+                    &here,
+                    row.live_epoch.unwrap_or_default(),
+                )
+                .await?;
+            }
+        }
+        daimyo_store::session_jobs::lose_remote_commands(&mut tx, session).await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        Ok(Some(lost))
+    }
+
     /// Runs `argv` in the slot's container with `stdin` and no hidden
     /// variables; its stdout (failing on a nonzero exit or on more than
     /// `cap` bytes).
@@ -401,6 +475,27 @@ impl SandboxService {
         timeout: Duration,
         cap: usize,
     ) -> Result<Vec<u8>> {
+        let (exit, stdout, stderr) = self
+            .exec_output(pod, slot, argv, stdin, timeout, cap)
+            .await?;
+        if exit != Some(0) {
+            return Err(SandboxError::Exec(format!(
+                "daimyo-exec exited {exit:?}: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
+        }
+        Ok(stdout)
+    }
+
+    async fn exec_output(
+        &self,
+        pod: &SandboxRow,
+        slot: i32,
+        argv: Vec<String>,
+        stdin: Vec<u8>,
+        timeout: Duration,
+        cap: usize,
+    ) -> Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
         let org = OrgName::new(&pod.org_id).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", pod.org_id.clone(), source)
         })?;
@@ -425,20 +520,20 @@ impl SandboxService {
             crate::exec::exec_framed(target, &req, &[], stdin.into(), timeout).await?
         };
         let (mut stdout, mut stderr, mut exit) = (Vec::new(), Vec::new(), None);
-        let mut over = false;
+        let mut dropped = 0u64;
         while let Some(event) = events.next().await {
             match event? {
                 ExecEvent::Stdout { data, encoding } => {
-                    super::swarm_sandbox::push_capped(
+                    super::swarm_sandbox::push_tail_capped(
                         &mut stdout,
                         &super::swarm_sandbox::chunk(data, encoding),
                         cap,
-                        &mut over,
+                        &mut dropped,
                     );
                 }
                 ExecEvent::Stderr { data, encoding } => {
-                    let mut ignored = false;
-                    super::swarm_sandbox::push_capped(
+                    let mut ignored = 0u64;
+                    super::swarm_sandbox::push_tail_capped(
                         &mut stderr,
                         &super::swarm_sandbox::chunk(data, encoding),
                         8192,
@@ -448,18 +543,12 @@ impl SandboxService {
                 ExecEvent::Exit { exit_code, .. } => exit = exit_code,
             }
         }
-        if over {
+        if dropped > 0 {
             return Err(SandboxError::Exec(format!(
                 "daimyo-exec answered over {cap} bytes"
             )));
         }
-        if exit != Some(0) {
-            return Err(SandboxError::Exec(format!(
-                "daimyo-exec exited {exit:?}: {}",
-                String::from_utf8_lossy(&stderr).trim()
-            )));
-        }
-        Ok(stdout)
+        Ok((exit, stdout, stderr))
     }
 
     /// The org's workspace backend, or `None` when the server keeps no
@@ -529,7 +618,10 @@ impl SandboxService {
             container: &container,
         };
         let req = ExecRequest {
-            command: crate::exec::bounded_argv(rescue_argv(), RESCUE_TIMEOUT),
+            command: crate::exec::bounded_argv(
+                checked(rescue_argv(), identity(slot).as_ref()),
+                RESCUE_TIMEOUT,
+            ),
             cwd: None,
             env: Vec::new(),
             timeout_seconds: Some(RESCUE_TIMEOUT.as_secs()),
@@ -584,6 +676,7 @@ impl SandboxService {
                 service: self.clone(),
                 pod: pod.clone(),
                 slot: slot.slot,
+                expected: identity(slot),
             }),
             root,
             location(&pod.id, slot.slot, session, &mount.path),
@@ -598,9 +691,45 @@ impl SandboxService {
         session: &str,
         pod: &SandboxRow,
         slot: &Slot,
-    ) -> Result<usize> {
-        // A slot prepared by a previous server may already contain edits.
-        // Adopt it on its next call or sync without ever restoring over it.
+        probe: bool,
+    ) -> Result<Slot> {
+        let mut current = slot.clone();
+        let mut lost = false;
+        if probe && !self.intact(pod, slot).await? {
+            match self.invalidate(org, slot).await? {
+                Some(invalidated) => {
+                    current = invalidated;
+                    lost = true;
+                }
+                // Another call recorded this loss first. Continue with its row.
+                None => {
+                    let mut tx = self.store.org_tx(org).await?;
+                    current = slots::held_by(&mut tx, &slot.swarm_id, session)
+                        .await?
+                        .filter(|s| s.sandbox_id == slot.sandbox_id && s.slot == slot.slot)
+                        .ok_or_else(|| SandboxError::Exec("workspace binding changed".into()))?;
+                }
+            }
+        }
+        let result = self.restore_mounts(org, session, pod, current).await;
+        if lost {
+            let outcome = match &result {
+                Ok((_, true)) => "restored",
+                Ok(_) => "no_version",
+                Err(_) => "failed",
+            };
+            log_loss(slot, outcome);
+        }
+        result.map(|(current, _)| current)
+    }
+
+    async fn restore_mounts(
+        &self,
+        org: &OrgName,
+        session: &str,
+        pod: &SandboxRow,
+        mut slot: Slot,
+    ) -> Result<(Slot, bool)> {
         if slot.prepared
             && ((self.workspace_stores.is_none() && self.workspace_bucket.is_none())
                 || session_mounts(&self.store, org, session)
@@ -608,21 +737,30 @@ impl SandboxService {
                     .iter()
                     .any(|r| r.path == WORK_MOUNT))
         {
-            return Ok(0);
+            return Ok((slot, false));
         }
-        let backend = self.workspace_backend(org).await?;
-        if slot.prepared && backend.is_none() {
-            return Ok(0);
-        }
-        prepare_workspace(
-            &self.store,
-            org,
-            session,
-            slot,
-            backend.as_deref(),
-            &|row, rel| self.target_of(pod, slot, session, row, rel),
-        )
-        .await
+        let guard = workspace_guard(&self.store, session).await?;
+        let result = tokio::select! {
+            biased;
+            ()=guard.lost()=>Err(SandboxError::Exec("workspace preparation lock lost".into())),
+            result=async {
+                let mut tx=self.store.org_tx(org).await?;
+                slot=slots::held_by(&mut tx,&slot.swarm_id,session).await?.filter(|s|s.sandbox_id==pod.id && s.generation==slot.generation && s.slot==slot.slot && s.state==slots::SlotState::Bound).ok_or_else(||SandboxError::Exec("workspace binding changed".into()))?;
+                drop(tx);
+                let backend=self.workspace_backend(org).await?;
+                if !slot.prepared { self.install_identity(pod,&mut slot).await?; }
+                let (mounts,restored)=restore_plan(&self.store,org,session,&slot,backend.as_deref(),&|row,rel|self.target_of(pod,&slot,session,row,rel)).await?;
+                if !slot.prepared {
+                    if !self.intact(pod,&slot).await?{return Err(SandboxError::Exec("slot emptied during restore".into()))}
+                    publish(&self.store,org,&slot,restored).await?;
+                    slot.prepared=true;
+                    tracing::info!(%org,swarm=%slot.swarm_id,%session,sandbox=%pod.id,slot=slot.slot,mounts,marker=slot.marker_binding.is_some(),"materialized a member's workspace in its container");
+                }
+                Ok((slot,restored))
+            }=>result,
+        };
+        guard.release().await?;
+        result
     }
 
     /// Snapshots and commits every writable mount whose live copy is still
@@ -682,6 +820,7 @@ type TargetOf<'a> = dyn Fn(&MountRow, String) -> MemberTarget + Send + Sync + 'a
 
 /// Serialize the destructive restore with other preparers and the reset
 /// worker across replicas. No SQL transaction spans target or bucket I/O.
+#[cfg(test)]
 async fn prepare_workspace(
     store: &Store,
     org: &OrgName,
@@ -739,6 +878,11 @@ fn workspace_row(org: &OrgName, session: &str, rows: &[MountRow]) -> Result<Moun
     Ok(mount_row(org.as_str(), mount))
 }
 
+pub(super) fn log_loss(slot: &Slot, restore: &str) {
+    tracing::warn!(org=%slot.org_id,swarm=%slot.swarm_id,session=slot.session_id.as_deref().unwrap_or_default(),sandbox=%slot.sandbox_id,slot=slot.slot,restore,"swarm slot files lost");
+}
+
+#[cfg(test)]
 async fn materialize(
     store: &Store,
     org: &OrgName,
@@ -747,6 +891,21 @@ async fn materialize(
     backend: Option<&dyn WorkspaceBackend>,
     target_of: &TargetOf<'_>,
 ) -> Result<usize> {
+    let (mounts, restored) = restore_plan(store, org, session, slot, backend, target_of).await?;
+    if !slot.prepared && mounts > 0 || (!slot.prepared && backend.is_none()) {
+        publish(store, org, slot, restored).await?;
+    }
+    Ok(mounts)
+}
+
+async fn restore_plan(
+    store: &Store,
+    org: &OrgName,
+    session: &str,
+    slot: &Slot,
+    backend: Option<&dyn WorkspaceBackend>,
+    target_of: &TargetOf<'_>,
+) -> Result<(usize, bool)> {
     let mut tx = store.org_tx(org).await?;
     let prepared = slots::lock_preparation(&mut tx, slot, session)
         .await?
@@ -755,7 +914,7 @@ async fn materialize(
     let mut rows = vfs::mounts(&mut tx, org.as_str(), session).await?;
     let seed = backend.is_some() && !rows.iter().any(|r| r.path == WORK_MOUNT);
     if prepared && !seed {
-        return Ok(0);
+        return Ok((0, false));
     }
     if seed {
         let root = workspace_row(org, session, &rows)?;
@@ -801,16 +960,21 @@ async fn materialize(
             .await
             .map_err(sandbox_err)?;
     }
-    if !prepared {
-        let mut tx = store.org_tx(org).await?;
-        if !slots::mark_prepared(&mut tx, &slot.sandbox_id, slot.slot, slot.generation).await? {
-            return Err(SandboxError::Exec(
-                "workspace binding changed during restore".into(),
-            ));
-        }
-        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok((
+        plan.len(),
+        plan.iter().any(|(_, _, version, _)| version.is_some()),
+    ))
+}
+
+async fn publish(store: &Store, org: &OrgName, slot: &Slot, restored: bool) -> Result<()> {
+    let mut tx = store.org_tx(org).await?;
+    if !slots::prepared_workspace(&mut tx, slot, restored).await? {
+        return Err(SandboxError::Exec(
+            "workspace binding changed during restore".into(),
+        ));
     }
-    Ok(plan.len())
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    Ok(())
 }
 
 /// Snapshots and commits, fenced by its epoch, every writable mount of
@@ -1044,24 +1208,20 @@ pub(super) mod tests {
         // A change there becomes a new version a local sync reproduces;
         // build outputs in the container stay out of it.
         member
-            .write({
-                let mut tar = TarWriter::new();
-                tar.append(&TarFile {
+            .write(vec![
+                TarFile {
                     path: "app/lib.rs".into(),
                     meta: FileMeta::file(b"pub fn f() {}\n", false),
                     body: b"pub fn f() {}\n".to_vec(),
                     mtime: 0,
-                })
-                .unwrap();
-                tar.append(&TarFile {
+                },
+                TarFile {
                     path: "app/target/x".into(),
                     meta: FileMeta::file(b"junk", false),
                     body: b"junk".to_vec(),
                     mtime: 0,
-                })
-                .unwrap();
-                tar.finish().unwrap()
-            })
+                },
+            ])
             .await
             .unwrap();
         member.remove(vec!["run.sh".into()]).await.unwrap();

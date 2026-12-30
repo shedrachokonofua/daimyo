@@ -6,6 +6,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 
 /// Marks `task_id` as `task_mode = 'command'` and stores its frozen `CommandTaskSpec`.
 pub async fn set_command_spec(
@@ -13,8 +14,7 @@ pub async fn set_command_spec(
     task_id: &TaskId,
     spec: &CommandTaskSpec,
 ) -> Result<()> {
-    let encoded = serde_json::to_value(spec)
-        .map_err(|err| StoreError::from(sqlx::Error::Decode(Box::new(err))))?;
+    let encoded = jsonb::encode(spec)?;
     sqlx::query(
         "UPDATE tasks
          SET task_mode = 'command',

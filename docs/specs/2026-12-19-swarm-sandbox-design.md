@@ -236,6 +236,36 @@ as harness scratch paths.
   request that asked for it is gone (a checkpoint waits only 20 seconds). The
   next sync of the session waits for it and then saves what is new.
 
+## Emptied slots
+
+A VM restart can empty a slot volume. A container restart keeps it.
+
+- **Marker.** Preparation writes `/workspace/.daimyo-slot` with the sandbox,
+  slot and binding number. A member cannot write `/workspace`. Every checked
+  `daimyo-exec` call compares the marker before it creates a folder.
+- **Loss.** A server-run check confirms a missing or different marker. The
+  server then saves nothing, marks the slot unprepared and records one report
+  per swarm and session. It restores the last saved version.
+- **Report.** `Start`, `Exec`, `Read`, `Write`, `Glob` and `Grep` return the
+  report once, as a failure, and do not run. A `Read` of a file named
+  `AGENTS.md` does not: the runner reads it by itself and hides errors. Other
+  calls, syncs and releases never close the report. It stays open while the
+  restore fails.
+- **Release.** A lost slot is reset and freed without a save. The report stays
+  with the session, so the member gets it on the next binding.
+- **Saved release.** After the save (or the rescue archive), the server marks
+  the releasing slot unprepared, then resets it. The reset deletes the marker.
+  A failed or interrupted reset is retried without a save or a marker check,
+  so it reports no loss.
+- **No marker.** Slots prepared before the rollout, and pods with an older
+  `daimyo-exec`, behave as before. An emptied slot without a marker therefore
+  loses saved files. The next turn-end sync or release saves the emptied folder
+  as a new committed version and records no loss. A restore of that version
+  does not bring the saved file back. This also applies to slots prepared
+  before the rollout, until they are prepared again with a marker. The test
+  `control_without_a_marker_a_save_after_emptying_loses_the_saved_file` shows
+  it on a slot without a marker on the current code.
+
 ## Calls
 
 Two routes, both for the swarm's own member sessions only (workload token

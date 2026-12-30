@@ -120,18 +120,7 @@ impl GrantsFile {
     /// Whether this grants file carries any ref-scoped Git write grant that
     /// requires a sidecar advertising `scoped-git-writes` (§8.6, 1.5).
     pub fn has_scoped_git_write(&self) -> bool {
-        self.grants.iter().any(|g| {
-            matches!(
-                g,
-                IssuedGrant::Git {
-                    access: GitAccess::Write,
-                    refs,
-                    expected_old_sha,
-                    fast_forward_only,
-                    ..
-                } if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only
-            )
-        })
+        self.grants.iter().any(IssuedGrant::is_scoped_git_write)
     }
 
     /// Returns a copy of this grants file with every scoped Git write grant
@@ -139,18 +128,7 @@ impl GrantsFile {
     /// credentials at pod startup (§8.6, 1.5).
     pub fn without_scoped_git_writes(&self) -> Self {
         let mut copy = self.clone();
-        copy.grants.retain(|g| {
-            !matches!(
-                g,
-                IssuedGrant::Git {
-                    access: GitAccess::Write,
-                    refs,
-                    expected_old_sha,
-                    fast_forward_only,
-                    ..
-                } if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only
-            )
-        });
+        copy.grants.retain(|g| !g.is_scoped_git_write());
         copy
     }
 
@@ -353,6 +331,14 @@ pub enum IssuedGrant {
             skip_serializing_if = "std::ops::Not::not"
         )]
         fast_forward_only: bool,
+        /// Whether Git push options (`push-options` capability on
+        /// `git-receive-pack`) are allowed. Defaults to allowed when omitted.
+        #[serde(
+            default,
+            rename = "allowPushOptions",
+            skip_serializing_if = "Option::is_none"
+        )]
+        allow_push_options: Option<bool>,
     },
     /// An HTTP API credential, proxied on port 15004.
     Http {
@@ -475,6 +461,27 @@ impl fmt::Display for SecretString {
     }
 }
 
+impl IssuedGrant {
+    /// Whether this grant is a scoped Git write grant requiring proxy-side
+    /// `git-receive-pack` validation (`scoped-git-writes`, §8.6, 1.5).
+    pub fn is_scoped_git_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Git {
+                access: GitAccess::Write,
+                refs,
+                expected_old_sha,
+                fast_forward_only,
+                allow_push_options,
+                ..
+            } if refs.is_some()
+                || expected_old_sha.is_some()
+                || *fast_forward_only
+                || *allow_push_options == Some(false)
+        )
+    }
+}
+
 impl Serialize for SecretString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
@@ -581,6 +588,7 @@ mod tests {
                     refs: Some(vec!["refs/heads/cicada/action-1".into()]),
                     expected_old_sha: None,
                     fast_forward_only: false,
+                    allow_push_options: Some(false),
                 },
                 IssuedGrant::Http {
                     name: "gitlab-issues".into(),
@@ -595,8 +603,11 @@ mod tests {
             ],
         );
         let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("\"allowPushOptions\":false"), "{json}");
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
+        assert!(back.has_scoped_git_write());
+        assert_eq!(back.without_scoped_git_writes().grants.len(), 1);
         let debug = format!("{file:?}");
         assert!(!debug.contains("glpat-secret"), "Debug must mask: {debug}");
         assert!(!debug.contains("glpat-issues"), "Debug must mask: {debug}");

@@ -129,7 +129,7 @@ pub async fn reconcile(
     .bind(effect)
     .bind(ok)
     .bind(actor)
-    .bind(evidence)
+    .bind(crate::jsonb::text(evidence).as_ref())
     .fetch_optional(conn)
     .await?
     .ok_or(StoreError::StaleState)?;
@@ -186,7 +186,7 @@ pub enum WorkspaceRestore {
 /// Enqueue once while holding the session lock.
 pub async fn stage(conn: &mut PgConnection, id: &str, work: &WorkspaceRestore) -> Result<()> {
     sqlx::query("INSERT INTO session_restoring(session_id,org_id,work) SELECT id,org_id,$2 FROM sessions WHERE id=$1")
-        .bind(id).bind(sqlx::types::Json(work)).execute(conn).await?;
+        .bind(id).bind(crate::jsonb::encode(work)?).execute(conn).await?;
     Ok(())
 }
 

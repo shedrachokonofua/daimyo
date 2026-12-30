@@ -6,6 +6,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 use crate::mirror::Origin;
 
 /// A mirrored `Agent` row.
@@ -49,6 +50,7 @@ pub async fn upsert(
     generation: i64,
     origin: Origin,
 ) -> Result<bool> {
+    let spec = jsonb::value(spec)?;
     let done = sqlx::query!(
         r#"
         INSERT INTO agents (org_id, project, name, spec, generation, next_revision, origin)
@@ -71,7 +73,7 @@ pub async fn upsert(
         org_id,
         project,
         name,
-        spec,
+        spec.as_ref(),
         generation,
         origin.as_str()
     )
@@ -245,7 +247,7 @@ pub async fn set_labels(
     )
     .bind(org_id)
     .bind(name)
-    .bind(labels)
+    .bind(jsonb::value(labels)?.as_ref())
     .bind(generation)
     .execute(conn)
     .await?;

@@ -11,6 +11,7 @@
 pub mod caps;
 pub mod edges;
 pub mod eval;
+pub mod refusal;
 pub mod testing;
 pub mod triggers;
 pub mod validate;
@@ -19,6 +20,7 @@ pub use eval::{
     Arrival, Decision, Effect, HostContext, InboxItem, Settled, Settlement, Snapshot, TraceEntry,
     evaluate, settle, start,
 };
+pub use refusal::{Cause, Refusal};
 pub use validate::{Environment, Issue, Severity, validate};
 mod contracts;
 mod groups;

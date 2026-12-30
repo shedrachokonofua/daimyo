@@ -600,3 +600,34 @@ async fn step_tasks_report_the_revision_each_task_pinned() {
         ]
     );
 }
+
+#[tokio::test]
+async fn recovery_skips_only_known_active_tasks() {
+    use daimyo_types::{ids::TaskId, task::TaskState};
+
+    let (_url, mut conn) = fresh_conn().await;
+    let id = TaskId::generate();
+    sqlx::query(
+        "INSERT INTO workflow_steps (workflow_run_id, org_id, step_path, step_id, step_type, state, task_id)
+         VALUES ('run','org','build','build','agent','running',$1),
+                ('run','org','check','check','script','running',$1),
+                ('run','org','done','done','agent','succeeded',$1)",
+    )
+    .bind(id.as_str()).execute(&mut conn).await.unwrap();
+    let candidates = workflow_steps::task_reconcile_candidates;
+    assert_eq!(
+        candidates(&mut conn).await.unwrap().len(),
+        2,
+        "missing task must reach the launcher"
+    );
+    for state in TaskState::ALL {
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, trigger, principal, deadline)
+             VALUES ($1,'org','project','agent','turn','r1',$2,'{}','{}','user:test',now())
+             ON CONFLICT (id) DO UPDATE SET state=excluded.state",
+        )
+        .bind(id.as_str()).bind(state.to_string()).execute(&mut conn).await.unwrap();
+        let count = candidates(&mut conn).await.unwrap().len();
+        assert_eq!(count, if state.is_terminal() { 2 } else { 0 }, "{state}");
+    }
+}

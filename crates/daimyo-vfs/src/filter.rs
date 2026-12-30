@@ -84,6 +84,17 @@ impl Filter {
         }
     }
 
+    /// The tagged cache directory `path` marks, if this filter leaves such
+    /// directories out: `<dir>/CACHEDIR.TAG` (<https://bford.info/cachedir/>),
+    /// which cargo and others write whatever the directory is called. The
+    /// root itself is never one.
+    pub fn cache_tagged_by<'a>(&self, path: &'a str) -> Option<&'a str> {
+        match self.exclusions {
+            Exclusions::Workspace => path.strip_suffix("/CACHEDIR.TAG"),
+            Exclusions::None => None,
+        }
+    }
+
     fn is_nested(&self, relative: &str) -> bool {
         self.nested.iter().any(|nested| {
             relative == nested
@@ -93,6 +104,9 @@ impl Filter {
         })
     }
 }
+
+/// How a file that marks its directory as a cache begins.
+pub const CACHE_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// Splits a workspace-relative path into its normal components, refusing
 /// anything that could leave the root (`..`, absolute, empty, NUL).

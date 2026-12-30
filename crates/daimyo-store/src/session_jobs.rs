@@ -21,6 +21,7 @@ use daimyo_types::jobs::{
 use daimyo_types::task::TaskState;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::parse_id;
 use crate::tasks::TaskRow;
 
@@ -246,7 +247,7 @@ async fn load_native(
     ))
     .bind(session.as_str())
     .bind(generation)
-    .bind(native_id)
+    .bind(jsonb::text(native_id).as_ref())
     .fetch_optional(conn)
     .await?;
     row.map(job_from).transpose()
@@ -597,11 +598,12 @@ pub async fn mark_delivery_refused(
     if ids.is_empty() {
         return Ok(0);
     }
+    let reason = jsonb::text(reason);
     let refused = sqlx::query!(
         "UPDATE session_job_deliveries          SET state = 'refused', claimed_by = NULL, claimed_at = NULL,              refused_reason = $3, refused_at = now()          WHERE session_id = $1 AND id = ANY($2::text[]) AND state IN ('pending', 'claimed')          RETURNING job_id",
         session.as_str(),
         ids as &[&str],
-        reason
+        reason.as_ref()
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -613,7 +615,7 @@ pub async fn mark_delivery_refused(
         "UPDATE session_jobs          SET delivery_error = $3, updated_at = now()          WHERE session_id = $1 AND id = ANY($2::text[])",
         session.as_str(),
         &job_ids as &[&str],
-        reason
+        reason.as_ref()
     )
     .execute(&mut *conn)
     .await?;
@@ -745,12 +747,13 @@ pub async fn acknowledge(
 /// Claimed completions stay claimed: a turn that already holds them must
 /// finish or be reconciled by its owner. Returns how many rows changed.
 pub async fn suppress(conn: &mut PgConnection, session: &SessionId, reason: &str) -> Result<u64> {
+    let reason = jsonb::text(reason);
     let result = sqlx::query!(
         "UPDATE session_job_deliveries \
          SET state = 'suppressed', suppressed_reason = $2 \
          WHERE session_id = $1 AND state = 'pending'",
         session.as_str(),
-        reason
+        reason.as_ref()
     )
     .execute(conn)
     .await?;
@@ -909,7 +912,7 @@ pub async fn register_agent_call(
             value: job.id.clone(),
         });
     }
-    let id = scoped_job_id(session, &job.generation, &job.native_id);
+    let id = scoped_job_id(session, &job.generation, &jsonb::text(&job.native_id));
     if let Some(existing) = load_job(conn, session, &id).await? {
         return Ok(existing);
     }
@@ -1000,8 +1003,8 @@ pub async fn settle_agent_call(
     .bind(session.as_str())
     .bind(&id)
     .bind(state_text(state))
-    .bind(summary)
-    .bind(Value::String(result))
+    .bind(jsonb::text_opt(summary.as_deref()).as_deref())
+    .bind(jsonb::value(&Value::String(result))?.as_ref())
     .fetch_one(&mut *conn)
     .await?;
     let job = job_from(updated)?;
@@ -1116,12 +1119,13 @@ async fn event_job(
     generation: &str,
     event_id: &str,
 ) -> Result<Option<BackgroundJob>> {
+    let event_id = jsonb::text(event_id);
     let job_id = sqlx::query_scalar!(
         "SELECT job_id FROM session_job_events \
          WHERE session_id = $1 AND generation = $2 AND event_id = $3",
         session.as_str(),
         generation,
-        event_id
+        event_id.as_ref()
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -1137,6 +1141,7 @@ async fn parent_exists(
     generation: &str,
     parent: &str,
 ) -> Result<bool> {
+    let parent = jsonb::text(parent);
     let exists = sqlx::query_scalar!(
         r#"SELECT EXISTS (
                SELECT 1 FROM session_jobs
@@ -1144,7 +1149,7 @@ async fn parent_exists(
            ) AS "exists!""#,
         session.as_str(),
         generation,
-        parent
+        parent.as_ref()
     )
     .fetch_one(conn)
     .await?;
@@ -1162,9 +1167,11 @@ async fn insert_job(
         .and_then(|cursor| i64::try_from(cursor).ok());
     let output = job.output_snapshot.as_ref();
     let output_base = output.and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok());
-    let output_text = output.map(|snapshot| snapshot.text.as_str());
+    let output_text = output.map(|snapshot| jsonb::text(&snapshot.text));
     let output_eof = output.is_some_and(|snapshot| snapshot.eof);
-    let id = scoped_job_id(session, &job.generation, &job.native_id);
+    let native_id = jsonb::text(&job.native_id);
+    let id = scoped_job_id(session, &job.generation, &native_id);
+    let result = jsonb::value_opt(job.result.as_ref())?;
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "INSERT INTO session_jobs ( ",
         "id, org_id, session_id, generation, native_id, revision, kind, mode, ",
@@ -1180,27 +1187,27 @@ async fn insert_job(
     .bind(org)
     .bind(session.as_str())
     .bind(&job.generation)
-    .bind(&job.native_id)
+    .bind(native_id.as_ref())
     .bind(kind_text(job.kind))
     .bind(mode_text(job.mode))
     .bind(&job.origin_task)
     .bind(i32::try_from(job.origin_turn).unwrap_or(i32::MAX))
-    .bind(&job.parent_tool_call_id)
-    .bind(&job.parent_job_id)
-    .bind(&job.label)
+    .bind(jsonb::text(&job.parent_tool_call_id).as_ref())
+    .bind(jsonb::text_opt(job.parent_job_id.as_deref()).as_deref())
+    .bind(jsonb::text(&job.label).as_ref())
     .bind(state_text(job.state))
     .bind(job.created_at)
     .bind(job.started_at)
     .bind(job.ended_at)
-    .bind(&job.command)
-    .bind(&job.cwd)
+    .bind(jsonb::text_opt(job.command.as_deref()).as_deref())
+    .bind(jsonb::text_opt(job.cwd.as_deref()).as_deref())
     .bind(job.exit_code)
-    .bind(&job.summary)
-    .bind(&job.result)
+    .bind(jsonb::text_opt(job.summary.as_deref()).as_deref())
+    .bind(result.as_deref())
     .bind(cursor)
-    .bind(&job.delivery_error)
+    .bind(jsonb::text_opt(job.delivery_error.as_deref()).as_deref())
     .bind(output_base)
-    .bind(output_text)
+    .bind(output_text.as_deref())
     .bind(output_eof)
     .bind(
         job.child_task
@@ -1240,6 +1247,8 @@ async fn advance(
             .output_snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.eof);
+    let output_text = output_text.map(jsonb::text);
+    let result = jsonb::value_opt(next.result.as_ref())?;
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET ",
         "revision = revision + 1, state = CASE WHEN state = 'stopping' AND $3 = 'running' THEN 'stopping' ELSE $3 END, mode = COALESCE($4, mode), ",
@@ -1257,18 +1266,18 @@ async fn advance(
     .bind(&existing.id)
     .bind(state_text(next.state))
     .bind(mode_text(next.mode))
-    .bind(&next.label)
+    .bind(jsonb::text(&next.label).as_ref())
     .bind(next.started_at)
     .bind(next.ended_at.or(terminal_stamp(next)))
-    .bind(&next.command)
-    .bind(&next.cwd)
+    .bind(jsonb::text_opt(next.command.as_deref()).as_deref())
+    .bind(jsonb::text_opt(next.cwd.as_deref()).as_deref())
     .bind(next.exit_code)
-    .bind(&next.summary)
-    .bind(&next.result)
+    .bind(jsonb::text_opt(next.summary.as_deref()).as_deref())
+    .bind(result.as_deref())
     .bind(cursor)
-    .bind(&next.delivery_error)
+    .bind(jsonb::text_opt(next.delivery_error.as_deref()).as_deref())
     .bind(output_base)
-    .bind(output_text)
+    .bind(output_text.as_deref())
     .bind(output_eof)
     .fetch_one(conn)
     .await?;
@@ -1300,6 +1309,8 @@ async fn enrich(
             .output_snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.eof);
+    let output_text = output_text.map(jsonb::text);
+    let result = jsonb::value_opt(next.result.as_ref())?;
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET ",
         "revision = revision + 1, ",
@@ -1315,15 +1326,15 @@ async fn enrich(
     ))
     .bind(session.as_str())
     .bind(&existing.id)
-    .bind(&next.summary)
-    .bind(&next.result)
+    .bind(jsonb::text_opt(next.summary.as_deref()).as_deref())
+    .bind(result.as_deref())
     .bind(cursor)
     .bind(next.exit_code)
-    .bind(&next.command)
-    .bind(&next.cwd)
+    .bind(jsonb::text_opt(next.command.as_deref()).as_deref())
+    .bind(jsonb::text_opt(next.cwd.as_deref()).as_deref())
     .bind(state_text(existing.state))
     .bind(output_base)
-    .bind(output_text)
+    .bind(output_text.as_deref())
     .bind(output_eof)
     .fetch_one(conn)
     .await?;
@@ -1368,7 +1379,12 @@ fn validate_output_window(
     };
     let existing_end = snapshot_end(existing)?;
     let next_end = snapshot_end(next)?;
-    if next.base_cursor < existing.base_cursor || next_end < existing_end {
+    // The stored tail holds three-byte U+FFFD where the report held a one-byte
+    // NUL, so the reported end can be this far behind the stored one.
+    let replaced = existing.text.matches('\u{FFFD}').count() as u64;
+    if next.base_cursor < existing.base_cursor
+        || next_end < existing_end.saturating_sub(2 * replaced)
+    {
         return Err(StoreError::InvalidValue {
             entity: "session job output snapshot",
             value: format!(
@@ -1401,6 +1417,7 @@ async fn record_event(
     report: &JobReport,
     job_id: &str,
 ) -> Result<()> {
+    let event_id = jsonb::text(&report.event_id);
     sqlx::query!(
         "INSERT INTO session_job_events (session_id, org_id, generation, event_id, job_id) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -1408,7 +1425,7 @@ async fn record_event(
         session.as_str(),
         org,
         report.generation,
-        report.event_id,
+        event_id.as_ref(),
         job_id
     )
     .execute(conn)
@@ -1540,4 +1557,182 @@ pub async fn has_non_native_deliveries(
     .fetch_one(conn)
     .await?;
     Ok(exists)
+}
+
+/// Registers a durable remote sandbox command job under [`daimyo_types::jobs::ENGINE_GENERATION`]
+/// so it survives runner restarts, prevents slot parking/release while live, and
+/// wakes cold sessions on completion. Idempotent by `(session, engine, native_id)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn register_remote_command(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    native_id: &str,
+    command: &str,
+    cwd: &str,
+    tool_call_id: &str,
+    label: &str,
+) -> Result<BackgroundJob> {
+    let id = scoped_job_id(session, daimyo_types::jobs::ENGINE_GENERATION, native_id);
+    if let Some(existing) = load_job(conn, session, &id).await? {
+        return Ok(existing);
+    }
+    let now = Utc::now();
+    let job = BackgroundJob {
+        id,
+        session: session.clone(),
+        generation: daimyo_types::jobs::ENGINE_GENERATION.to_owned(),
+        native_id: native_id.to_owned(),
+        revision: 1,
+        kind: JobKind::Command,
+        mode: None,
+        origin_task: "remote".to_owned(),
+        origin_turn: 0,
+        parent_tool_call_id: if tool_call_id.is_empty() {
+            native_id.to_owned()
+        } else {
+            tool_call_id.to_owned()
+        },
+        parent_job_id: None,
+        label: if label.is_empty() {
+            command.chars().take(80).collect()
+        } else {
+            label.to_owned()
+        },
+        state: JobState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        command: Some(command.to_owned()),
+        cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+        child_task: None,
+    };
+    insert_job(conn, session, org, &job).await
+}
+
+/// Settles a durable remote sandbox command job (idempotent; terminal rows stay
+/// terminal), creates a delivery row (suppressed if session closed), appends
+/// `daimyo.session.job.v1`, and wakes cold sessions.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_remote_command(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    native_id: &str,
+    state: JobState,
+    exit_code: Option<i32>,
+    summary: &str,
+    output_cursor: Option<u64>,
+) -> Result<Option<BackgroundJob>> {
+    let Some((session_state, _)) = crate::sessions::lock_state(conn, session).await? else {
+        return Ok(None);
+    };
+    let Some(row) = crate::sessions::get(conn, session).await? else {
+        return Ok(None);
+    };
+    let id = scoped_job_id(session, daimyo_types::jobs::ENGINE_GENERATION, native_id);
+    let Some(existing) = load_job(conn, session, &id).await? else {
+        return Ok(None);
+    };
+    if existing.state.is_terminal() {
+        return Ok(Some(existing));
+    }
+    let updated = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs SET state = $3, revision = revision + 1, ",
+        "ended_at = COALESCE(ended_at, now()), exit_code = $4, summary = $5, ",
+        "output_cursor = COALESCE($6, output_cursor), updated_at = now() ",
+        "WHERE session_id = $1 AND id = $2 AND state IN ('running', 'stopping') ",
+        "RETURNING ",
+        job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(&id)
+    .bind(state_text(state))
+    .bind(exit_code)
+    .bind(summary)
+    .bind(output_cursor.and_then(|c| i64::try_from(c).ok()))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(updated) = updated else {
+        return Ok(None);
+    };
+    let job = job_from(updated)?;
+    if session_state.is_terminal() {
+        sqlx::query(
+            "INSERT INTO session_job_deliveries (id, org_id, session_id, job_id, state, suppressed_reason) \
+             VALUES ($1, $2, $3, $4, 'suppressed', 'closed') ON CONFLICT (job_id) DO NOTHING",
+        )
+        .bind(format!("del-{}", job.id))
+        .bind(&row.org_id)
+        .bind(session.as_str())
+        .bind(&job.id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        ensure_delivery(conn, session, &row.org_id, &job).await?;
+    }
+    append_job_event(conn, &row, &job).await?;
+    crate::log_wake::notify_session(conn, session.as_str()).await?;
+    crate::log_wake::notify_work(conn, "sessions").await?;
+    Ok(Some(job))
+}
+
+/// Whether `session` has any live engine-owned remote command job.
+pub async fn has_live_remote_commands(conn: &mut PgConnection, session: &str) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM session_jobs \
+             WHERE session_id = $1 AND generation = 'engine' AND kind = 'command' \
+               AND state IN ('running', 'stopping'))",
+    )
+    .bind(session)
+    .fetch_one(conn)
+    .await?;
+    Ok(exists)
+}
+
+/// Live engine-owned remote command jobs across orgs, for the sweeper to poll
+/// and settle when cold, when their sandbox pod died, or when their container
+/// job directory disappeared. Returns `(org_id, session_id, native_id, created_at)`.
+pub async fn live_remote_commands(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<(String, String, String, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "SELECT org_id, session_id, native_id, created_at FROM session_jobs \
+         WHERE generation = 'engine' AND kind = 'command' \
+           AND state IN ('running', 'stopping') \
+         ORDER BY created_at LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Finish all supervised commands that lost their volume, including their logs.
+pub async fn lose_remote_commands(conn: &mut PgConnection, session: &str) -> Result<()> {
+    let ids:Vec<String>=sqlx::query_scalar("SELECT native_id FROM session_jobs WHERE session_id=$1 AND generation='engine' AND kind='command' AND state IN ('running','stopping')")
+    .bind(session).fetch_all(&mut *conn).await?;
+    if !ids.is_empty() {
+        let session = SessionId::new(session)
+            .map_err(|e| crate::StoreError::invalid_id("session", session.to_owned(), e))?;
+        for id in ids {
+            settle_remote_command(
+                conn,
+                &session,
+                &id,
+                JobState::Lost,
+                None,
+                "lost: sandbox restarted",
+                None,
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }

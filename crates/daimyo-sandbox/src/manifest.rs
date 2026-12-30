@@ -9,9 +9,10 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-use daimyo_types::crd::{Resources, SwarmSharedSpec};
+use daimyo_types::crd::{GrantSpec, Resources, SwarmSharedSpec};
 use daimyo_types::ids::OrgName;
 use daimyo_types::nix::{self, NixConfig};
+use daimyo_types::tool_policy::ToolPolicy;
 
 use crate::service::SandboxConfig;
 
@@ -44,8 +45,14 @@ const EXEC_BIN_DIR: &str = "/opt/daimyo/bin";
 const EXEC_BIN_VOLUME: &str = "daimyo-exec";
 /// Where the exec image (the sidecar image) holds the static `daimyo-exec`.
 pub const EXEC_IMAGE_BIN: &str = "/daimyo-exec";
+/// Where the exec image (the sidecar image) holds `daimyo-sidecar`.
+pub const SIDECAR_IMAGE_BIN: &str = "/daimyo-sidecar";
 /// The init container copying `daimyo-exec` into [`EXEC_BIN_VOLUME`].
 const INSTALL_EXEC_CONTAINER: &str = "install-exec";
+/// Network-namespace peer container in a swarm pod that runs outbound
+/// `daimyo-sidecar tunnel` exec sessions so member dev servers on loopback are
+/// reachable via Deskplane without installing TLS binaries into slot images.
+pub const TUNNEL_CONTAINER: &str = "tunnel";
 
 /// The container of member slot `slot`.
 pub fn slot_container(slot: u32) -> String {
@@ -90,6 +97,9 @@ pub struct PodRequest<'a> {
     pub nix: bool,
     /// `SandboxClassSpec.runtimeClassName`; the server's when absent.
     pub runtime_class: Option<&'a str>,
+    /// Whether the sandbox or swarm holds a remote browser grant, enabling
+    /// [`REMOTE_BROWSER_ENV`] defaults unless overridden by `env`.
+    pub remote_browser: bool,
     /// A swarm's swarm pod instead of a single-container sandbox.
     pub swarm_pod: Option<SwarmPodLayout<'a>>,
 }
@@ -221,9 +231,18 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
         install.resources = None;
         init.push(install);
     }
-    let containers = (0..layout.containers)
+    let mut containers: Vec<Container> = (0..layout.containers)
         .map(|slot| slot_spec(req, cfg, layout, slot, nix_cfg.is_some()))
         .collect();
+    containers.push(Container {
+        name: TUNNEL_CONTAINER.to_owned(),
+        image: Some(cfg.exec_image.clone()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(vec![SIDECAR_IMAGE_BIN.to_owned(), "hold".to_owned()]),
+        security_context: Some(restricted_security_context()),
+        resources: None,
+        ..Container::default()
+    });
     let mut volumes = vec![Volume {
         name: EXEC_BIN_VOLUME.to_owned(),
         empty_dir: Some(EmptyDirVolumeSource {
@@ -276,7 +295,7 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
             priority_class_name: (!cfg.priority_class.is_empty())
                 .then(|| cfg.priority_class.clone()),
             // A container whose init dies comes back with a fresh root
-            // filesystem; its work volume and the pod stay.
+            // filesystem. Its volume survives container death, not necessarily a VM restart.
             restart_policy: Some("Always".to_owned()),
             automount_service_account_token: Some(false),
             active_deadline_seconds: Some(req.ttl_seconds.max(1)),
@@ -316,6 +335,80 @@ fn cache_volume(name: &str) -> String {
 /// `HOME` of every member container: inside its own work volume, so a
 /// member's release wipes it.
 pub const SLOT_HOME: &str = "/workspace/home";
+/// Env var carrying the container's zero-based slot index in the swarm pod.
+pub const SLOT_INDEX_ENV: &str = "DAIMYO_SLOT_INDEX";
+/// Env var carrying the slot's loopback port offset (`slot * SLOT_PORT_STRIDE`).
+pub const PORT_OFFSET_ENV: &str = "DAIMYO_PORT_OFFSET";
+/// Env var carrying the slot's non-colliding loopback base port
+/// (`SLOT_PORT_BASE + slot * SLOT_PORT_STRIDE`).
+pub const SLOT_PORT_BASE_ENV: &str = "DAIMYO_SLOT_PORT_BASE";
+/// Starting base port for slot 0 (above common dev ports, below Linux ephemeral ports).
+pub const SLOT_PORT_BASE: u32 = 20_000;
+/// Port spacing reserved for each member slot in a swarm pod's shared loopback namespace.
+pub const SLOT_PORT_STRIDE: u32 = 100;
+
+/// Standard environment variables suppressing local browser binary downloads
+/// when a sandbox or swarm member holds a remote browser grant. Individual
+/// entries may be overridden by `SandboxClassSpec.env`.
+pub const REMOTE_BROWSER_ENV: [(&str, &str); 3] = [
+    ("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1"),
+    ("PUPPETEER_SKIP_DOWNLOAD", "true"),
+    ("CYPRESS_INSTALL_BINARY", "0"),
+];
+
+/// Grant name conventionally used for a dedicated Deskplane browser MCP grant.
+const DESKPLANE_BROWSER_MCP_GRANT: &str = "deskplane-browser";
+
+/// Reports whether `grants` declares remote browser access using existing
+/// grant primitives: an outbound `tunnel` grant (`deskplane-tunnel.v1`), a
+/// non-denied `deskplane-browser` MCP grant, or an MCP allowlist entry that
+/// explicitly permits `open_browser_sandbox` or `browser_*`.
+///
+/// Generic wildcard allowlists (`"*"` or omitted `tools`) on unrelated MCP
+/// grants intentionally do not match.
+pub fn has_remote_browser_grant(grants: &[GrantSpec]) -> bool {
+    grants.iter().any(|grant| {
+        if grant.tunnel.is_some() {
+            return true;
+        }
+        let Some(mcp) = &grant.mcp else {
+            return false;
+        };
+        if grant.name == DESKPLANE_BROWSER_MCP_GRANT {
+            return mcp.tools.as_ref().is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.entry().policy != ToolPolicy::Deny)
+            });
+        }
+        mcp.tools.as_ref().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                let entry = tool.entry();
+                entry.policy != ToolPolicy::Deny
+                    && (entry.name == "open_browser_sandbox" || entry.name.starts_with("browser_"))
+            })
+        })
+    })
+}
+
+fn push_remote_browser_defaults(env: &mut Vec<EnvVar>, class_env: &BTreeMap<String, String>) {
+    for (name, value) in REMOTE_BROWSER_ENV {
+        if !class_env.contains_key(name) {
+            env.push(EnvVar {
+                name: name.to_owned(),
+                value: Some(value.to_owned()),
+                ..EnvVar::default()
+            });
+        }
+    }
+}
+
+fn is_slot_managed_env(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME" | SLOT_INDEX_ENV | PORT_OFFSET_ENV | SLOT_PORT_BASE_ENV
+    )
+}
 
 fn slot_spec(
     req: &PodRequest<'_>,
@@ -327,18 +420,30 @@ fn slot_spec(
     let mut env: Vec<EnvVar> = req
         .env
         .iter()
-        .filter(|(name, _)| !(has_nix && nix::is_managed_env(name)) && name.as_str() != "HOME")
+        .filter(|(name, _)| !(has_nix && nix::is_managed_env(name)) && !is_slot_managed_env(name))
         .map(|(name, value)| EnvVar {
             name: name.clone(),
             value: Some(value.clone()),
             ..EnvVar::default()
         })
         .collect();
-    env.push(EnvVar {
-        name: "HOME".to_owned(),
-        value: Some(SLOT_HOME.to_owned()),
-        ..EnvVar::default()
-    });
+    if req.remote_browser {
+        push_remote_browser_defaults(&mut env, req.env);
+    }
+    let port_offset = slot.saturating_mul(SLOT_PORT_STRIDE);
+    let port_base = SLOT_PORT_BASE.saturating_add(port_offset);
+    for (name, value) in [
+        ("HOME", SLOT_HOME.to_owned()),
+        (SLOT_INDEX_ENV, slot.to_string()),
+        (PORT_OFFSET_ENV, port_offset.to_string()),
+        (SLOT_PORT_BASE_ENV, port_base.to_string()),
+    ] {
+        env.push(EnvVar {
+            name: name.to_owned(),
+            value: Some(value),
+            ..EnvVar::default()
+        });
+    }
     let mut mounts: Vec<_> = slot_volumes(slot)
         .map(|(name, path)| VolumeMount {
             name,
@@ -431,6 +536,9 @@ fn container(req: &PodRequest<'_>, cfg: &SandboxConfig, has_nix: bool) -> Contai
             ..EnvVar::default()
         })
         .collect();
+    if req.remote_browser {
+        push_remote_browser_defaults(&mut env, req.env);
+    }
     let mut mounts = vec![VolumeMount {
         name: WORKSPACE_VOLUME.to_owned(),
         mount_path: WORKSPACE_MOUNT.to_owned(),

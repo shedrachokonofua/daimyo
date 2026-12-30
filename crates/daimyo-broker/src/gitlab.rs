@@ -82,9 +82,9 @@ struct User {
     email: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Member {
-    access_level: u8,
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(crate) struct Member {
+    pub(crate) access_level: u8,
 }
 
 #[derive(Deserialize)]
@@ -248,7 +248,12 @@ impl GitlabAdmin {
         Ok(Self::decode::<Id>(response, &call).await?.id)
     }
 
-    async fn member(&self, kind: MemberOf, id: u64, user: u64) -> Result<Option<Member>> {
+    pub(crate) async fn member(
+        &self,
+        kind: MemberOf,
+        id: u64,
+        user: u64,
+    ) -> Result<Option<Member>> {
         let call = format!("GET {}/{id}/members/{user}", kind.resource());
         let response = self
             .send(
@@ -269,16 +274,16 @@ impl GitlabAdmin {
         Self::decode(response, &call).await.map(Some)
     }
 
-    /// Adds missing direct access. Existing membership is untouched; callers
-    /// must use `set_member_level` only for journaled Daimyo-owned membership.
-    pub async fn ensure_member(
+    /// Adds missing direct access using a known GitLab group/project id.
+    /// Existing membership is untouched; callers must use `set_member_level`
+    /// only for journaled Daimyo-owned membership.
+    pub async fn ensure_member_by_id(
         &self,
         kind: MemberOf,
-        path: &str,
+        id: u64,
         user: u64,
         level: u8,
     ) -> Result<Membership> {
-        let id = self.resolve_id(kind, path).await?;
         if let Some(member) = self.member(kind, id, user).await? {
             return Ok(Membership {
                 gitlab_id: id,
@@ -310,6 +315,19 @@ impl GitlabAdmin {
             added: true,
             access_level: level,
         })
+    }
+
+    /// Adds missing direct access. Existing membership is untouched; callers
+    /// must use `set_member_level` only for journaled Daimyo-owned membership.
+    pub async fn ensure_member(
+        &self,
+        kind: MemberOf,
+        path: &str,
+        user: u64,
+        level: u8,
+    ) -> Result<Membership> {
+        let id = self.resolve_id(kind, path).await?;
+        self.ensure_member_by_id(kind, id, user, level).await
     }
 
     /// Changes access only after the caller establishes ownership in its journal.

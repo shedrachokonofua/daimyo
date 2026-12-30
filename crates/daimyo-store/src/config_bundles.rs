@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// One immutable version of a config bundle.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +25,7 @@ pub async fn upsert_version(
     version: i32,
     contents: &Value,
 ) -> Result<()> {
+    let contents = jsonb::value(contents)?;
     sqlx::query!(
         r#"
         INSERT INTO config_bundles (org_id, name, version, contents)
@@ -33,7 +35,7 @@ pub async fn upsert_version(
         org_id,
         name,
         version,
-        contents
+        contents.as_ref()
     )
     .execute(conn)
     .await?;

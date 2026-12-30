@@ -297,7 +297,20 @@ async fn start(
     // Without a cluster the loopback client fails every pod call as 503
     // `unavailable` through the service's Problems, so the API still serves.
     let git_proxy_base = git_proxy_base(&config)?;
-    let sandbox = sandbox_service(&config, store, &issuer, git_proxy_base.as_ref()).await;
+    let git_grants = git_proxy_base.as_ref().map(|_| {
+        Arc::new(daimyo_api::git_proxy::WorkloadGitGrants::from_parts(
+            store.share(),
+            backend.clone(),
+        ))
+    });
+    let sandbox = sandbox_service(
+        &config,
+        store,
+        &issuer,
+        git_proxy_base.as_ref(),
+        git_grants.clone(),
+    )
+    .await;
     let deps = Arc::new(EngineDeps {
         store: store.share(),
         live: Some(nats.clone()),
@@ -398,7 +411,7 @@ async fn start(
         // The git proxy has a listener of its own, serving `/v1/git/` and
         // nothing else: sandboxes may reach it while the API stays closed
         // to them (§10.3).
-        if let Some(proxy) = git_proxy(&config, &deps, store, &signer)? {
+        if let Some(proxy) = git_proxy(&config, git_grants.clone(), store, &signer)? {
             let addr = config
                 .sandbox
                 .git_proxy
@@ -1047,7 +1060,7 @@ fn default_git_proxy_base(public: &Url, listen: &str) -> Result<Url, Error> {
 /// The `/v1/git/` proxy the git listener serves, when enabled (§10.3).
 fn git_proxy(
     config: &Config,
-    deps: &Arc<daimyo_engine::EngineDeps>,
+    git_grants: Option<Arc<daimyo_api::git_proxy::WorkloadGitGrants>>,
     store: &Store,
     signer: &Arc<dyn Signer>,
 ) -> Result<Option<Arc<daimyo_api::git_proxy::GitProxy>>, Error> {
@@ -1070,9 +1083,12 @@ fn git_proxy(
         reqwest::Client::new(),
         daimyo_identity::TaskTokenVerifier::new(config.public_base_url.clone(), signer.clone()),
     ));
+    let grants = git_grants.ok_or_else(|| {
+        Error::Usage("sandbox.gitProxy is enabled without a git proxy base URL".to_string())
+    })?;
     let proxy = daimyo_api::git_proxy::GitProxy::new(
         authenticator,
-        Arc::new(daimyo_api::git_proxy::WorkloadGitGrants::new(deps.clone())),
+        grants,
         Arc::new(daimyo_api::git_proxy::StoreLeaseFence::new(store.share())),
         ca.as_deref(),
     )
@@ -1085,6 +1101,7 @@ async fn sandbox_service(
     store: &Store,
     issuer: &Arc<TaskTokenIssuer>,
     git_proxy_base: Option<&Url>,
+    git_grants: Option<Arc<daimyo_api::git_proxy::WorkloadGitGrants>>,
 ) -> Arc<daimyo_sandbox::SandboxService> {
     let kube = kube::Client::try_default().await.unwrap_or_else(|err| {
         tracing::warn!(error = %err, "no kubernetes cluster reachable; sandbox pods are unavailable");
@@ -1165,11 +1182,15 @@ async fn sandbox_service(
     let Some(base) = git_proxy_base else {
         return Arc::new(service);
     };
-    let hook: Arc<dyn daimyo_sandbox::ExecEnv> = Arc::new(daimyo_api::git_proxy::GitExecEnv::new(
+    let mut exec_env = daimyo_api::git_proxy::GitExecEnv::new(
         issuer.clone(),
         base.clone(),
         Arc::new(daimyo_api::git_proxy::StoreLeaseFence::new(store.share())),
-    ));
+    );
+    if let Some(grants) = git_grants {
+        exec_env = exec_env.with_grants(grants);
+    }
+    let hook: Arc<dyn daimyo_sandbox::ExecEnv> = Arc::new(exec_env);
     let scope = config
         .sandbox
         .git_proxy

@@ -155,6 +155,10 @@ impl Sessions {
             return Ok(Rewind { session, turn });
         }
 
+        // A refusal must not stop the pod serving an existing turn. A replay
+        // above can still return its result while the next turn runs.
+        require_idle_turns(&mut tx, id).await?;
+
         // Background jobs outlive a reply: stopping the pod would lose them
         // mid-flight, and a claimed delivery belongs to its turn. An opted-in
         // session with live jobs or claimed deliveries refuses the rewind
@@ -251,11 +255,8 @@ impl Sessions {
                 Problem::new(ProblemKind::Conflict).with_detail("machine attachment changed")
             );
         }
-        if sessions::busy(&mut tx, id).await.map_err(unavailable)? {
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-                "session {id} has a turn running or queued; interrupt it before rewinding"
-            )));
-        }
+        // A turn could have been queued while the pod was stopping.
+        require_idle_turns(&mut tx, id).await?;
         // Re-checked under the row lock: a job registered or a delivery
         // claimed while the pod stopped still refuses the rewind.
         if crate::session::jobs::rewind_blocked(&mut tx, id).await? {
@@ -520,6 +521,15 @@ impl Sessions {
             .await?;
         Ok(Some(turn))
     }
+}
+
+async fn require_idle_turns(conn: &mut sqlx::PgConnection, id: &SessionId) -> Result<(), Problem> {
+    if sessions::busy(conn, id).await.map_err(unavailable)? {
+        return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+            "session {id} has a turn running or queued; interrupt it before rewinding"
+        )));
+    }
+    Ok(())
 }
 
 /// Plans the session's manifest filtered at `to_turn`, the cut a fork makes

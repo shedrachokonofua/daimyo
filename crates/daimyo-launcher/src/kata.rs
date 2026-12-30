@@ -1063,30 +1063,23 @@ impl KataPodBackend {
             .await
     }
 
-    /// Probes `daimyo-sidecar capabilities` with a bounded timeout, treating
-    /// timeout or exec failure as a legacy sidecar (`Ok(false)`) while
-    /// propagating `PodVanished` (R3 New 2).
+    /// Keep the probe bounded for legacy pods. Only revocation may fall
+    /// back to legacy delivery when the probe itself fails.
     async fn probe_scoped_git_with_timeout(
         &self,
         handle: &Handle,
         timeout: Duration,
     ) -> Result<bool, LaunchError> {
-        match tokio::time::timeout(
+        let out = tokio::time::timeout(
             timeout,
             self.exec(handle, &["capabilities".to_owned()], None),
         )
         .await
-        {
-            Ok(Ok(out)) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                Ok(out.status.success()
-                    && text
-                        .split_whitespace()
-                        .any(|cap| cap == "scoped-git-writes"))
-            }
-            Ok(Err(LaunchError::PodVanished(msg))) => Err(LaunchError::PodVanished(msg)),
-            Ok(Err(_)) | Err(_) => Ok(false),
-        }
+        .map_err(|_| LaunchError::ExecTimeout(timeout))??;
+        Ok(out.status.success()
+            && String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .any(|cap| cap == "scoped-git-writes"))
     }
 
     async fn exec_in_container(
@@ -2955,9 +2948,9 @@ mod restore_tests {
 
     /// R3 New 2: a hanging `capabilities` probe (e.g., an `origin/main` sidecar
     /// whose unknown subcommand falls through to `serve` while S3 is unreachable)
-    /// MUST time out cleanly and return `Ok(false)` (legacy) instead of hanging.
+    /// must time out promptly without claiming that a sidecar replied.
     #[tokio::test]
-    async fn kata_capability_probe_times_out_as_legacy() {
+    async fn kata_capability_probe_reports_timeout_without_hanging() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // Accept connections and intentionally never respond.
@@ -2981,13 +2974,13 @@ mod restore_tests {
         }));
 
         let started = std::time::Instant::now();
-        let supported = backend
-            .probe_scoped_git_with_timeout(&handle, Duration::from_millis(150))
-            .await
-            .expect("hanging probe must degrade to Ok(false), not error");
+        let timeout = Duration::from_millis(150);
+        let result = backend
+            .probe_scoped_git_with_timeout(&handle, timeout)
+            .await;
         server.abort();
 
-        assert!(!supported, "timed-out probe must be treated as legacy");
+        assert!(matches!(result, Err(LaunchError::ExecTimeout(d)) if d == timeout));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "probe must return promptly on timeout, elapsed {:?}",

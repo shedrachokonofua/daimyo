@@ -1047,7 +1047,11 @@ fn same_call(row: &WorkflowStepRow, call: &ScriptCall) -> bool {
         "waitEvent" => row.input.as_ref(),
         _ => None,
     };
-    recorded.is_some_and(|recorded| recorded == &call_fingerprint(call))
+    let fingerprint = call_fingerprint(call);
+    // The recorded input is in its stored form, so compare that form.
+    recorded.is_some_and(|recorded| {
+        daimyo_store::jsonb::value(&fingerprint).is_ok_and(|stored| *recorded == *stored)
+    })
 }
 
 /// The canonical record of a call, stored as the step input so a replay can

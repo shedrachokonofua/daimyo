@@ -126,6 +126,7 @@ async fn run() -> Result<(), Error> {
         Some("install-grants") => install_grants::install_grants_command(&args[1..]).await,
         Some("read-result") => result_capture::read_result_command(&args[1..]).await,
         Some("hold") => result_capture::hold_command().await,
+        Some("tunnel") => daimyo_sidecar::tunnel::tunnel_command().await,
         Some("conformance") => serve(conformance::from_env().await?).await,
         _ => serve(SidecarConfig::load(grants_arg(&args).as_deref())?).await,
     }

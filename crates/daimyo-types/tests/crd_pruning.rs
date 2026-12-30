@@ -749,7 +749,7 @@ fn machine_language_survives_agent_pruning() {
     let spec = &version_schema(crd, "v1alpha1").unwrap()["properties"]["spec"];
     let machine = &spec["properties"]["sessions"]["properties"]["machine"];
     let value = serde_json::json!({"initial":"start","derived":{"op":"input.op"},
-        "actionGroups":{"work":{"params":["name"],"actions":[{"runTurn":{"select":{"allowed":["say"],"expr":"local.name"},
+        "actionGroups":{"work":{"params":["name"],"actions":[{"runTurn":{"item":"data.request","select":{"allowed":["say"],"expr":"local.name"},
         "retry":{"attempts":2,"on":["start"],"backoff":{"initial":"1s","max":"5s"}}}}]}},
         "states":{"start":{"on":[{"event":{"kind":"message"},"let":[{"name":"op","value":"derived('op')"}],
         "actions":[{"use":{"group":"work","args":{"name":"local.op"}}}]}]}}});
@@ -758,9 +758,33 @@ fn machine_language_survives_agent_pruning() {
         let value = serde_json::json!({"version":2,"initial":"write","maxLifetime":"1h","onError":"done",
           "inputSchema":{"type":"object","properties":{"revision":{"type":"integer"}}},
           "workflowMemberOutputs":{"builder":{"work":{"type":"string"}}},
-          "states":{"write":{"timeout":{"after":"10m","to":"done"},"enter":[{"call":{
+          "states":{"write":{"timeout":{"after":"10m","to":"done","awaitsItem":"data.request"},"enter":[{"call":{
            "grant":"api","method":"PUT","mutation":{"kind":"deduplicated","generation":generation,
            "resource":"'doc'","operation":"update","inputs":"input"}}}]},"done":{"terminal":true}}});
         check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();
     }
+}
+
+#[test]
+fn compiled_generation_survives_agent_status_pruning() {
+    let crds = chart_crds();
+    let (_, crd) = crds
+        .iter()
+        .find(|(kind, _)| kind == "Agent")
+        .expect("chart CRD");
+    let status = &version_schema(crd, "v1alpha1").expect("served version")["properties"]["status"];
+    let condition = serde_json::json!({"type": "Compiled", "status": "True", "reason": "Valid",
+        "message": "revision compiled", "lastTransitionTime": "2026-01-01T00:00:00Z",
+        "observedGeneration": 52});
+    check_spec::<daimyo_types::crd::Status>(
+        &serde_json::json!({"conditions": [condition]}),
+        status,
+    )
+    .expect("observedGeneration is kept");
+
+    // A condition written before the field existed still parses.
+    let mut old = condition;
+    old.as_object_mut().unwrap().remove("observedGeneration");
+    let old: daimyo_types::crd::Condition = serde_json::from_value(old).unwrap();
+    assert_eq!(old.observed_generation, None);
 }

@@ -11,6 +11,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// One persisted trigger event batch.
 #[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
@@ -123,8 +124,8 @@ pub async fn enqueue_trigger_batch(
     .bind(params.workflow)
     .bind(params.project)
     .bind(params.trigger_index)
-    .bind(params.trigger_key)
-    .bind(params.event)
+    .bind(jsonb::text(params.trigger_key).as_ref())
+    .bind(jsonb::value(params.event)?.as_ref())
     .bind(initial_flush)
     .bind(params.now)
     .bind(params.max_events)

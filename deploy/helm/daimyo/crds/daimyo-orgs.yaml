@@ -201,6 +201,11 @@ spec:
                       - capacity
                       - priorities
                       type: object
+                    preferredOperations:
+                      description: Turn operations served first within the shared capacity, after overdue work.
+                      items:
+                        type: string
+                      type: array
                     projects:
                       description: The projects that may use it.
                       items:
@@ -421,6 +426,14 @@ spec:
                     message:
                       description: Human-readable message.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        The `metadata.generation` this condition was computed from. Only
+                        conditions that name their generation carry it: on an `Agent`,
+                        `Compiled` does.
+                      format: int64
+                      nullable: true
+                      type: integer
                     reason:
                       description: Machine-readable reason, e.g. `ImageNotDigest`.
                       type: string

@@ -35,8 +35,8 @@ struct Cluster {
     room: bool,
     quota_full: bool,
     broken_image: bool,
-    /// Watches fail, so only the backstop sees a change.
-    deaf: bool,
+    /// If set, reject watch requests and signal that the fallback is needed.
+    reject_watches: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Cluster {
@@ -99,7 +99,8 @@ impl Cluster {
                         "metadata": {"resourceVersion": "1"}, "items": listed,
                     }));
                 }
-                if self.deaf {
+                if let Some(failed) = &self.reject_watches {
+                    failed.notify_one();
                     return status(500, "no watches today");
                 }
                 let events: String = listed
@@ -271,7 +272,9 @@ fn call() -> daimyo_exec::proto::Request {
     serde_json::from_value(json!({"op": "glob", "pattern": "**"})).unwrap()
 }
 
-/// Starts a call in the background, as a runner's request to `replica`.
+/// Starts a call in the background, as a runner's request to `replica`. No test
+/// here pauses or advances the clock: a jump also expires the database pool's
+/// acquire timeout under a start that runs in the background, and fails it.
 fn ask(replica: &SandboxService, member: &Principal) -> tokio::task::JoinHandle<Option<Value>> {
     let (replica, member) = (replica.clone(), member.clone());
     tokio::spawn(async move {
@@ -287,6 +290,7 @@ async fn a_start_without_a_node_keeps_its_pod_until_there_is_room() {
     // Two replicas get a call of the same swarm at once.
     let calls = [world.replica(), world.replica()].map(|replica| ask(&replica, &member));
     world.until("no room", &["creating"], &[Some("node")]).await;
+    assert!(calls.iter().all(|call| !call.is_finished()));
     for call in calls {
         assert_eq!(
             call.await.unwrap(),
@@ -305,14 +309,18 @@ async fn a_start_without_a_node_keeps_its_pod_until_there_is_room() {
 
 #[tokio::test]
 async fn a_start_sees_room_without_the_watch() {
+    let failed_watch = Arc::new(tokio::sync::Notify::new());
     let world = World::new(Cluster {
-        deaf: true,
+        reject_watches: Some(failed_watch.clone()),
         ..Cluster::default()
     })
     .await;
     let member = world.member().await;
     let _call = ask(&world.replica(), &member);
     world.until("no room", &["creating"], &[Some("node")]).await;
+    tokio::time::timeout(Duration::from_secs(10), failed_watch.notified())
+        .await
+        .expect("the watch must actually fail before room appears");
     world.cluster.lock().unwrap().room = true;
     world.until("room", &["ready"], &[]).await;
 }
@@ -430,4 +438,202 @@ async fn a_start_that_waiting_cannot_help_fails() {
         .await;
     assert_eq!(call.await.unwrap(), None, "asking again is not enough");
     assert_eq!(world.cluster.lock().unwrap().deleted.len(), 1);
+}
+
+#[tokio::test]
+async fn org_quota_waits_in_queue_without_self_counting_and_reclaims_same_org_only() {
+    let world = World::new(Cluster {
+        room: true,
+        ..Cluster::default()
+    })
+    .await;
+    // Cap ORG to 1 concurrent sandbox.
+    let mut tx = world.store.engine_tx().await.unwrap();
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        ORG,
+        &json!({"quotas": {"concurrentSandboxes": 1}}),
+        2,
+    )
+    .await
+    .unwrap();
+    // Create a second org with a parked pod that must NOT be evicted by ORG's quota waiter.
+    let other_org = "other-org";
+    daimyo_store::orgs::upsert(
+        &mut tx,
+        other_org,
+        &json!({"quotas": {"concurrentSandboxes": 2}}),
+        1,
+    )
+    .await
+    .unwrap();
+    let other_swarm = ulid();
+    let other_sandbox = ulid();
+    let other_session = ulid();
+    sqlx::query(
+        "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at, sandbox, sandbox_pod)
+         VALUES ($1, $2, 'p', 'user:u', 'open', 3600, now() + interval '2 hours', $3, $4)",
+    )
+    .bind(&other_swarm)
+    .bind(other_org)
+    .bind(json!({"class": "vm", "roles": ["builder"]}))
+    .bind(&other_sandbox)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, image, expires_at, labels, pod)
+         VALUES ($1, $2, 'vm', 'principal', 'user:u', 'ready', 'img', now() + interval '1 hour', $3, $4)",
+    )
+    .bind(&other_sandbox)
+    .bind(other_org)
+    .bind(json!({"swarm": other_swarm, "swarmSandbox": true}))
+    .bind(format!("sbx-{other_sandbox}"))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, state,
+         idle_ttl_s, max_lifetime_s, expires_at, swarm_id, swarm_alias)
+         VALUES ($1, $2, 'p', 'builder', 'r-1', 'turn', 'user:u', 'hot', 60, 600,
+                 now() + interval '1 hour', $3, 'builder')",
+    )
+    .bind(&other_session)
+    .bind(other_org)
+    .bind(&other_swarm)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO swarm_sandbox_slots (sandbox_id, slot, swarm_id, org_id, state, session_id, parked_at)
+         VALUES ($1, 0, $2, $3, 'bound', $4, now() - interval '10 minutes')",
+    )
+    .bind(&other_sandbox)
+    .bind(&other_swarm)
+    .bind(other_org)
+    .bind(&other_session)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // First member in ORG gets the 1 allowed pod. The fake cluster does not
+    // implement Kubernetes /exec upgrades, so swarm_sandbox_call fails with
+    // "exec upgrade failed" after place() creates the ready pod and binds slot 0.
+    let m1 = world.member().await;
+    let replica = world.replica();
+    let m1_err = replica
+        .swarm_sandbox_call(&m1, call())
+        .await
+        .expect_err("fake cluster does not implement /exec upgrade");
+    assert_eq!(m1_err.kind, daimyo_types::problem::ProblemKind::Unavailable);
+    assert!(
+        m1_err
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("exec upgrade failed")),
+        "expected exec upgrade failure after placement, got {m1_err:?}"
+    );
+    let m1_sandbox = world
+        .sandboxes()
+        .await
+        .into_iter()
+        .find(|(id, st)| id != &other_sandbox && st == "ready")
+        .expect("m1 pod ready")
+        .0;
+
+    // Second member in ORG hits org quota and queues with waiting_for = 'org'
+    // instead of failing out of place().
+    let m2 = world.member().await;
+    let m2_call = ask(&replica, &m2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let waits = world.waits().await;
+        if waits.iter().any(|w| w.as_deref() == Some("org")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "waits={waits:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!m2_call.is_finished());
+    assert_eq!(m2_call.await.unwrap(), Some(json!(true)));
+
+    // Verify count_active_by_org excludes the waiting 'org' row (no self-counting deadlock).
+    let mut conn = world.store.engine_conn().await.unwrap();
+    let active = sandboxes::count_active_by_org(&mut conn, &OrgName::new(ORG).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(active, 1);
+
+    // Park m1's slot; sweep must reclaim m1's parked pod (same org) and NOT other_org's pod!
+    let m1_slot = slots::held_by(
+        &mut conn,
+        &match &m1 {
+            Principal::Workload { swarm: Some(s), .. } => s.id.to_string(),
+            _ => unreachable!(),
+        },
+        &match &m1 {
+            Principal::Workload {
+                workload: Workload::Session(id),
+                ..
+            } => id.to_string(),
+            _ => unreachable!(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut to_release = slots::to_release(&mut conn, Utc::now() - TimeDelta::minutes(2), 64)
+        .await
+        .unwrap();
+    assert!(
+        to_release.iter().all(|s| s.sandbox_id != other_sandbox),
+        "org waiter must never evict another org's parked pod: {to_release:?}"
+    );
+    // Register a live remote command on m1: park & to_release MUST refuse it!
+    let m1_session = match &m1 {
+        Principal::Workload {
+            workload: Workload::Session(id),
+            ..
+        } => id.clone(),
+        _ => unreachable!(),
+    };
+    daimyo_store::session_jobs::register_remote_command(
+        &mut conn,
+        &m1_session,
+        ORG,
+        "bg-job-1",
+        "sleep 60",
+        "",
+        "tc-1",
+        "sleeper",
+    )
+    .await
+    .unwrap();
+    assert!(!slots::park(&mut conn, &m1_slot).await.unwrap());
+    assert!(
+        slots::begin_release(&mut conn, &m1_slot)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Settle the remote job -> now parking & reclaim succeed for m1_sandbox!
+    daimyo_store::session_jobs::settle_remote_command(
+        &mut conn,
+        &m1_session,
+        "bg-job-1",
+        daimyo_types::jobs::JobState::Succeeded,
+        Some(0),
+        "exit 0",
+        Some(0),
+    )
+    .await
+    .unwrap();
+    assert!(slots::park(&mut conn, &m1_slot).await.unwrap());
+    to_release = slots::to_release(&mut conn, Utc::now() - TimeDelta::minutes(2), 64)
+        .await
+        .unwrap();
+    assert!(to_release.iter().any(|s| s.sandbox_id == m1_sandbox));
+    assert!(to_release.iter().all(|s| s.sandbox_id != other_sandbox));
 }

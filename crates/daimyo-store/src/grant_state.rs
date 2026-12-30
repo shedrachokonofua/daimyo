@@ -10,6 +10,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// Durable revocation/drain state of a workload's grants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +70,7 @@ pub async fn set_task_grants(
     effective_grants: Option<&[GrantSpec]>,
     effective_digest: &str,
 ) -> Result<()> {
-    let grants_json =
-        effective_grants.map(|g| serde_json::to_value(g).expect("GrantSpec serializes"));
+    let grants_json = effective_grants.map(jsonb::encode).transpose()?;
     sqlx::query(
         r#"
         UPDATE tasks
@@ -93,8 +93,7 @@ pub async fn set_session_grants(
     effective_grants: Option<&[GrantSpec]>,
     effective_digest: &str,
 ) -> Result<()> {
-    let grants_json =
-        effective_grants.map(|g| serde_json::to_value(g).expect("GrantSpec serializes"));
+    let grants_json = effective_grants.map(jsonb::encode).transpose()?;
     sqlx::query(
         r#"
         UPDATE sessions

@@ -455,23 +455,15 @@ async fn mirror_agent(
         .and_then(Value::as_str)
         .expect("compiled document carries contentHash")
         .to_owned();
-    let outcome = match find_by_hash(&mut tx, org.as_str(), agent_name.as_str(), &hash).await? {
-        Some(existing) => {
-            // The content did not change, but the attestation gate may have:
-            // an attestation that arrived after compilation flips the stored
-            // row ready here, so a reconcile re-evaluates the gate.
-            let id = parse_revision(existing)?;
-            let stored = daimyo_store::revisions::get(
-                &mut tx,
-                org.as_str(),
-                agent_name.as_str(),
-                id.as_str(),
-            )
+    let existing =
+        daimyo_store::revisions::status_by_hash(&mut tx, org.as_str(), agent_name.as_str(), &hash)
             .await?;
+    let outcome = match existing {
+        Some((existing, was_ready, previous)) => {
+            // An attestation can change readiness without changing the content.
+            let id = parse_revision(existing)?;
             let fresh = serde_json::to_value(&conditions).expect("conditions are JSON");
-            if stored.as_ref().map(|row| row.ready) != Some(ready)
-                || stored.as_ref().map(|row| &row.conditions) != Some(&fresh)
-            {
+            if was_ready != ready || previous != fresh {
                 daimyo_store::revisions::set_ready(
                     &mut tx,
                     org.as_str(),
@@ -992,33 +984,6 @@ async fn bundle_contents(
     .map(|row| row.contents))
 }
 
-/// Walks an agent's revisions from `r-1` upward; agents accumulate few of them.
-///
-/// Retired revisions (a deleted agent's, §6.5) never match: an agent created
-/// again with the same content compiles a fresh revision instead of reviving
-/// a retired one.
-async fn find_by_hash(
-    conn: &mut PgConnection,
-    org: &str,
-    agent: &str,
-    hash: &str,
-) -> Result<Option<String>, daimyo_store::StoreError> {
-    let mut found = None;
-    let mut number = 1u32;
-    while let Ok(id) = RevisionId::from_number(number) {
-        match daimyo_store::revisions::get(conn, org, agent, id.as_str()).await? {
-            Some(row) => {
-                if row.content_hash == hash && row.retired_at.is_none() {
-                    found = Some(row.id);
-                }
-                number += 1;
-            }
-            None => break,
-        }
-    }
-    Ok(found)
-}
-
 async fn alloc_revision(
     conn: &mut PgConnection,
     org: &str,
@@ -1318,7 +1283,7 @@ async fn refresh_unattested_agents(
         if !waiting || !in_org_namespace(&agent) {
             continue;
         }
-        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, None, config).await {
+        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, config).await {
             tracing::warn!(agent = %agent.name_any(), error = %err, "attestation status refresh failed");
         }
     }
@@ -1347,7 +1312,7 @@ async fn refresh_gated_agent(
         if !in_org_namespace(&agent) || !gate_moved(&agent, gate) {
             continue;
         }
-        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, None, config).await {
+        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, config).await {
             tracing::warn!(agent = %agent.name_any(), error = %err, "gated agent status refresh failed");
         }
     }
@@ -2277,7 +2242,8 @@ where
 
 /// Reports an object that does not decode as `K` (or whose reconcile
 /// panicked) on its status: `Ready=False` with reason `InvalidSpec` and the
-/// error as message.
+/// error as message. An `Agent` also reads `Compiled=False` (see
+/// [`patch_invalid`]).
 async fn report_invalid<K>(client: kube::Client, invalid: &Invalid) -> Result<(), ControllerError>
 where
     K: kube::Resource<DynamicType = ()>
@@ -2287,21 +2253,91 @@ where
         + Send
         + 'static,
 {
+    if K::kind(&()) == "Agent" {
+        report_invalid_agent(client, invalid).await?;
+        return Ok(());
+    }
     let api: Api<Watched<K>> = match &invalid.metadata.namespace {
         Some(namespace) => Api::namespaced_with(client, namespace, &()),
         None => Api::all(client),
     };
     let status = Status {
-        conditions: vec![Condition::new(
-            "Ready",
-            "False",
-            compile::reason::INVALID_SPEC,
-            invalid.error.as_str(),
-        )],
+        conditions: vec![invalid_spec("Ready", &invalid.error)],
     };
     let name = invalid.metadata.name.as_deref().unwrap_or_default();
     patch_status(&api, name, invalid.status.as_ref(), status).await?;
     Ok(())
+}
+
+fn same_live_agent(observed: &ObjectMeta, live: &ObjectMeta) -> bool {
+    fn instance(meta: &ObjectMeta) -> Option<&String> {
+        meta.labels.as_ref()?.get(INSTANCE_LABEL)
+    }
+    live.deletion_timestamp.is_none()
+        && live.uid.is_some()
+        && live.uid == observed.uid
+        && live.resource_version.is_some()
+        && live.generation.is_some_and(|generation| generation > 0)
+        && instance(live) == instance(observed)
+}
+
+/// [`report_invalid`] for an `Agent`: the failure is written only onto the
+/// object that failed, at the generation that failed.
+async fn report_invalid_agent(client: kube::Client, invalid: &Invalid) -> Result<(), kube::Error> {
+    let namespace = invalid.metadata.namespace.as_deref().unwrap_or_default();
+    let api: Api<Watched<Agent>> = Api::namespaced_with(client, namespace, &());
+    let name = invalid.metadata.name.as_deref().unwrap_or_default();
+    let mut conflicts = 0;
+    loop {
+        let Some(live) = api.get_opt(name).await? else {
+            return Ok(());
+        };
+        // A newer or recreated object is reported by its own watch event.
+        if !same_live_agent(&invalid.metadata, live.meta())
+            || live.meta().generation != invalid.metadata.generation
+        {
+            return Ok(());
+        }
+        let live = match live {
+            Watched::Invalid(live) => live,
+            // It decodes, but reconciling this generation panicked.
+            Watched::Valid(live) => Invalid {
+                metadata: live.metadata,
+                status: live.status,
+                error: invalid.error.clone(),
+            },
+        };
+        match patch_invalid(&api, &live, &invalid.error).await {
+            Err(error) if is_conflict(&error) && conflicts < STATUS_CONFLICT_RETRIES => {
+                conflicts += 1;
+            }
+            result => {
+                result?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn invalid_spec(r#type: &str, error: &str) -> Condition {
+    Condition::new(r#type, "False", compile::reason::INVALID_SPEC, error)
+}
+
+/// Writes that the live `Agent` neither compiled nor is ready, replacing any
+/// earlier success.
+async fn patch_invalid<K>(api: &Api<K>, live: &Invalid, error: &str) -> Result<bool, kube::Error>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let mut compiled = invalid_spec("Compiled", error);
+    compiled.observed_generation = live.metadata.generation;
+    let status = status_from(&[compiled, invalid_spec("Ready", error)]);
+    patch_observed_status(api, &live.metadata, live.status.as_ref(), status).await
 }
 
 /// Whether `org` carries the confirmation annotation naming it (§6.1).
@@ -2426,7 +2462,6 @@ pub async fn apply_org(
         store,
         &client,
         &config_namespace(&org_name),
-        None,
         config,
         "org",
         |_| true,
@@ -2567,15 +2602,9 @@ pub async fn apply_bundle(
     }
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-    recompile_agents(
-        store,
-        &client,
-        &namespace,
-        Some(&bundle.spec),
-        config,
-        "bundle",
-        |agent| pins_bundle(&agent.spec, &name),
-    )
+    recompile_agents(store, &client, &namespace, config, "bundle", |agent| {
+        pins_bundle(&agent.spec, &name)
+    })
     .await?;
 
     let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
@@ -2590,8 +2619,8 @@ pub async fn apply_bundle(
 }
 
 /// Recompiles this install's live agents in `namespace` that `selected`
-/// keeps, with `bundle` when the caller has it, after a change to the
-/// `trigger` kind they depend on; each status is patched only if it changed.
+/// keeps after a dependency change. Read the pinned bundle from the store:
+/// the live Agent can select a different bundle after this list.
 ///
 /// Each agent compiles from its live spec and generation; the store's
 /// generation guard keeps a concurrent reconcile of a newer generation from
@@ -2602,7 +2631,6 @@ async fn recompile_agents(
     store: &Store,
     client: &kube::Client,
     namespace: &str,
-    bundle: Option<&ConfigBundleSpec>,
     config: &ControllerConfig,
     trigger: &str,
     selected: impl Fn(&Agent) -> bool,
@@ -2616,7 +2644,7 @@ async fn recompile_agents(
         Watched::Valid(agent) if selected(&agent) => Some(agent),
         _ => None,
     }) {
-        match reconcile_live_agent(store, client.clone(), &agent, bundle, config).await {
+        match reconcile_live_agent(store, client.clone(), &agent, config).await {
             Ok((outcome, patched, _)) => tracing::info!(
                 agent = %agent.name_any(),
                 trigger,
@@ -2659,8 +2687,7 @@ pub async fn apply_agent(
     agent: &Agent,
     config: &ControllerConfig,
 ) -> Result<Settled, ControllerError> {
-    let (settled, _patched, outcome) =
-        reconcile_live_agent(store, client, agent, None, config).await?;
+    let (settled, _patched, outcome) = reconcile_live_agent(store, client, agent, config).await?;
     if !matches!(
         outcome,
         ReconcileOutcome::Reserved | ReconcileOutcome::Superseded
@@ -2680,26 +2707,68 @@ pub async fn apply_agent(
     Ok(settled)
 }
 
-/// Compiles `agent` at its live generation (with `bundle` when the caller
-/// has it) and patches its status over the live status if it changed.
+/// How often one reconcile starts over after its status write conflicted.
+const STATUS_CONFLICT_RETRIES: u32 = 3;
+
+/// Compiles the live Agent and patches changed status. The write carries the UID
+/// and resourceVersion that were compiled, so a result never lands on a
+/// changed or recreated object: the conflict starts over from a fresh read.
 /// Returns how the reconcile settled, whether status was patched, and the
-/// compilation outcome. Does not mirror metadata from a refresh's stale list.
+/// compilation outcome ([`ReconcileOutcome::Superseded`] when nothing was
+/// compiled). Does not mirror metadata from a refresh's stale list.
 async fn reconcile_live_agent(
     store: &Store,
     client: kube::Client,
-    agent: &Agent,
-    bundle: Option<&ConfigBundleSpec>,
+    observed: &Agent,
     config: &ControllerConfig,
 ) -> Result<(Settled, bool, ReconcileOutcome), ControllerError> {
-    let namespace = agent.namespace().unwrap_or_default();
+    let mut conflicts = 0;
+    loop {
+        match reconcile_agent_once(store, client.clone(), observed, config).await {
+            Err(ControllerError::Kube(error))
+                if is_conflict(&error) && conflicts < STATUS_CONFLICT_RETRIES =>
+            {
+                conflicts += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn reconcile_agent_once(
+    store: &Store,
+    client: kube::Client,
+    observed: &Agent,
+    config: &ControllerConfig,
+) -> Result<(Settled, bool, ReconcileOutcome), ControllerError> {
+    let namespace = observed.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
-    let name = agent.name_any();
+    let name = observed.name_any();
     let agent_name = AgentName::new(&name).map_err(|source| ControllerError::InvalidId {
         entity: "agent",
         value: name.clone(),
         source,
     })?;
-    let generation = agent.metadata.generation.unwrap_or(1);
+    let api: Api<Watched<Agent>> = Api::namespaced_with(client.clone(), &namespace, &());
+    let gone = (Settled::Done, false, ReconcileOutcome::Superseded);
+    let Some(live) = api.get_opt(&name).await? else {
+        return Ok(gone);
+    };
+    // A recreated or relabelled object has its own watch event.
+    if !same_live_agent(&observed.metadata, live.meta()) {
+        return Ok(gone);
+    }
+    let agent = match &live {
+        Watched::Valid(agent) => agent,
+        Watched::Invalid(invalid) => {
+            let patched = patch_invalid(&api, invalid, &invalid.error).await?;
+            return Ok((Settled::Done, patched, ReconcileOutcome::Superseded));
+        }
+    };
+    let generation = agent
+        .metadata
+        .generation
+        .expect("same_live_agent checked generation");
     let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
     let (outcome, conditions) = reconcile_agent(
         store,
@@ -2708,7 +2777,7 @@ async fn reconcile_live_agent(
         &agent_name,
         generation,
         &agent.spec,
-        bundle,
+        None,
         config,
     )
     .await?;
@@ -2742,9 +2811,18 @@ async fn reconcile_live_agent(
         }
         conditions.extend(network);
     }
-    let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
-    let patched =
-        patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
+    for condition in &mut conditions {
+        if condition.r#type == "Compiled" {
+            condition.observed_generation = agent.metadata.generation;
+        }
+    }
+    let patched = patch_observed_status(
+        &api,
+        &agent.metadata,
+        agent.status.as_ref(),
+        status_from(&conditions),
+    )
+    .await?;
     let settled = if waits_on_dependency(&conditions) {
         Settled::Waiting
     } else {
@@ -2987,25 +3065,13 @@ pub async fn apply_schedule(
                     | crate::schedule_resource::TARGET_NOT_READY
             )
     });
-    if let Some(status) = status_update(live.status.as_ref(), status_from(&conditions)) {
-        let patch = StatusPatch {
-            api_version: "daimyo.shdr.ch/v1alpha1".to_owned(),
-            kind: "Schedule".to_owned(),
-            metadata: ObjectMeta {
-                name: Some(name.clone()),
-                uid: live.metadata.uid.clone(),
-                resource_version: live.metadata.resource_version.clone(),
-                ..ObjectMeta::default()
-            },
-            status: &status,
-        };
-        api.patch_status(
-            &name,
-            &PatchParams::apply("daimyo-config").force(),
-            &Patch::Apply(&patch),
-        )
-        .await?;
-    }
+    patch_observed_status(
+        &api,
+        &live.metadata,
+        live.status.as_ref(),
+        status_from(&conditions),
+    )
+    .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
     Ok(if waiting {
         Settled::Waiting
@@ -3154,22 +3220,71 @@ where
         + Send
         + 'static,
 {
+    let metadata = ObjectMeta {
+        name: Some(name.to_owned()),
+        ..ObjectMeta::default()
+    };
+    apply_status(api, metadata, current, desired).await
+}
+
+/// [`patch_status`], refused with a conflict unless the object still has the
+/// UID and resourceVersion of `observed`, the metadata `desired` was computed
+/// from.
+async fn patch_observed_status<K>(
+    api: &Api<K>,
+    observed: &ObjectMeta,
+    current: Option<&Status>,
+    desired: Status,
+) -> Result<bool, kube::Error>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
+    let metadata = ObjectMeta {
+        name: observed.name.clone(),
+        uid: observed.uid.clone(),
+        resource_version: observed.resource_version.clone(),
+        ..ObjectMeta::default()
+    };
+    apply_status(api, metadata, current, desired).await
+}
+
+async fn apply_status<K>(
+    api: &Api<K>,
+    metadata: ObjectMeta,
+    current: Option<&Status>,
+    desired: Status,
+) -> Result<bool, kube::Error>
+where
+    K: kube::Resource<DynamicType = ()>
+        + Clone
+        + DeserializeOwned
+        + std::fmt::Debug
+        + Send
+        + 'static,
+{
     let Some(status) = status_update(current, desired) else {
         return Ok(false);
     };
+    let name = metadata.name.clone().unwrap_or_default();
     let patch = StatusPatch {
         api_version: K::api_version(&()).to_string(),
         kind: K::kind(&()).to_string(),
-        metadata: ObjectMeta {
-            name: Some(name.to_owned()),
-            ..ObjectMeta::default()
-        },
+        metadata,
         status: &status,
     };
     let params = PatchParams::apply("daimyo-config").force();
-    api.patch_status(name, &params, &Patch::Apply(&patch))
+    api.patch_status(&name, &params, &Patch::Apply(&patch))
         .await
         .map(|_: K| true)
+}
+
+fn is_conflict(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.code == 409)
 }
 
 #[cfg(test)]
@@ -3340,16 +3455,7 @@ pub(crate) mod tests {
         daimyo_store::Store::migrate(&owner).await.unwrap();
         let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
         let mut object = agent(Some("daimyo"), "uid-1", 1);
-        let response = serde_json::to_value(&object).unwrap();
         let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
-        let (client, _requests) = scripted(vec![
-            response.clone(),
-            schedules.clone(),
-            response.clone(),
-            schedules.clone(),
-            response,
-            schedules,
-        ]);
         let config = super::ControllerConfig::default();
         let mut initial_revision = None;
         for thread_operation in [None, Some("chat"), None] {
@@ -3359,7 +3465,9 @@ pub(crate) mod tests {
             } else {
                 labels.remove("orion.shdr.ch/thread");
             }
-            super::apply_agent(&store, client.clone(), &object, &config)
+            let response = serde_json::to_value(&object).unwrap();
+            let (client, _requests) = scripted(vec![response.clone(), response, schedules.clone()]);
+            super::apply_agent(&store, client, &object, &config)
                 .await
                 .unwrap();
             let mut tx = store.engine_tx().await.unwrap();
@@ -3400,7 +3508,9 @@ pub(crate) mod tests {
         let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
         let (client, _requests) = scripted(vec![
             response.clone(),
+            response.clone(),
             schedules.clone(),
+            response.clone(),
             response,
             schedules,
         ]);
@@ -3408,7 +3518,7 @@ pub(crate) mod tests {
         super::apply_agent(&store, client.clone(), &current, &config)
             .await
             .unwrap();
-        super::reconcile_live_agent(&store, client, &stale, None, &config)
+        super::reconcile_live_agent(&store, client, &stale, &config)
             .await
             .unwrap();
         let mut tx = store.engine_tx().await.unwrap();
@@ -3452,6 +3562,7 @@ pub(crate) mod tests {
             .unwrap();
             tx.commit().await.unwrap();
             let (client, _requests) = scripted(vec![
+                serde_json::to_value(&object).unwrap(),
                 serde_json::to_value(&object).unwrap(),
                 json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []}),
             ]);
@@ -4122,14 +4233,22 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_undecodable_agent_is_reported_invalid_spec() {
-        let bad = agent_json("bad", "u2", json!({"newest": true}));
+        let mut bad = agent_json("bad", "u2", json!({"newest": true}));
+        bad["metadata"]["generation"] = json!(52);
+        bad["metadata"]["resourceVersion"] = json!("700");
+        // An earlier spec of this object compiled.
+        bad["status"] = json!({"conditions": [{"type": "Compiled", "status": "True",
+            "reason": "Valid", "message": "revision compiled",
+            "lastTransitionTime": "2026-01-01T00:00:00Z", "observedGeneration": 51}]});
         let Watched::Invalid(invalid) = Watched::<Agent>::decode(&bad) else {
             panic!("the agent must not decode")
         };
-        let (client, mut requests) = scripted(vec![bad]);
+        let (client, mut requests) = scripted(vec![bad.clone(), bad.clone()]);
         report_invalid::<Agent>(client, &invalid)
             .await
             .expect("the status is patched");
+        let get = requests.recv().await.unwrap();
+        assert!(get.starts_with("GET "), "{get}");
         let request = requests.recv().await.unwrap();
         assert!(
             request.starts_with(
@@ -4142,8 +4261,23 @@ pub(crate) mod tests {
             r#""status":"False""#,
             r#""reason":"InvalidSpec""#,
             "unknown field `newest`",
+            r#""type":"Compiled""#,
+            r#""observedGeneration":52"#,
+            r#""uid":"u2""#,
+            r#""resourceVersion":"700""#,
         ] {
             assert!(request.contains(expected), "{expected} in {request}");
+        }
+        assert!(!request.contains(r#""status":"True""#), "{request}");
+
+        // The object that failed is gone or has moved on: nothing is written.
+        for (field, value) in [("generation", json!(53)), ("uid", json!("u3"))] {
+            let mut newer = bad.clone();
+            newer["metadata"][field] = value;
+            let (client, mut requests) = scripted(vec![newer]);
+            report_invalid::<Agent>(client, &invalid).await.unwrap();
+            requests.recv().await.unwrap();
+            assert!(requests.try_recv().is_err(), "{field} changed");
         }
     }
 

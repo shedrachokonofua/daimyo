@@ -71,8 +71,10 @@ pub trait CallExecutor: Send + Sync {
 
 /// Calls claimed per pass.
 const BATCH: i64 = 16;
-/// How long a claim holds: the longest timeout plus a margin.
-const CLAIM: Duration = Duration::from_secs(daimyo_machine::eval::MAX_CALL_TIMEOUT_SECS + 30);
+/// Upper bound for a claim. The store uses each safe read's own timeout.
+const CLAIM: Duration = Duration::from_secs(
+    daimyo_machine::eval::MAX_CALL_TIMEOUT_SECS + machines::CALL_CLAIM_MARGIN.as_secs(),
+);
 /// Longest backoff between attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -215,7 +217,7 @@ async fn run_one(
                 .map_err(unavailable)?;
             return Ok(());
         }
-        prepare(deps, &mut conn, &instance, body).await
+        prepare(deps, conn, &instance, body).await
     };
     let mut mismatch = false;
     let outcome = 'dispatch: {
@@ -264,7 +266,8 @@ async fn run_one(
                     );
                     let inserted=sqlx::query("INSERT INTO machine_operations(org_id,operation_key,resource,identity_spec,request_hash,instance_id,effect_id,status)
                     VALUES($1,$2,$3,$4,$5,$6,$7,'pending') ON CONFLICT DO NOTHING")
-                    .bind(&current.org_id).bind(&dispatch_key).bind(resource).bind(spec).bind(&signature)
+                    .bind(&current.org_id).bind(&dispatch_key).bind(&*daimyo_store::jsonb::text(resource))
+                    .bind(&*daimyo_store::jsonb::value(spec).map_err(unavailable)?).bind(&signature)
                     .bind(&current.id).bind(effect.id).execute(&mut *tx).await.map_err(unavailable)?.rows_affected();
                     if inserted == 0 {
                         let prior:Option<(String,String,Option<Value>,i64)>=sqlx::query_as(
@@ -433,24 +436,32 @@ async fn run_one(
 /// grants narrowed by the state's capabilities alongside the caller identity.
 async fn prepare(
     deps: &Arc<EngineDeps>,
-    conn: &mut PgConnection,
+    mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
     instance: &InstanceRow,
     body: &Value,
 ) -> Result<(Vec<GrantSpec>, Option<i64>, CallCaller), CallFailure> {
     let refused = |e: Problem| Refused(e.detail.unwrap_or_else(|| format!("{:?}", e.kind)));
+    // Authorizations write to a separate pool. Keep engine checkouts local to the reads.
+    let read = || async {
+        deps.store
+            .engine_conn()
+            .await
+            .map_err(|err| Retryable(err.to_string()))
+    };
     let principal: Principal = serde_json::from_value(instance.principal.clone())
         .map_err(|e| Refused(format!("the machine's principal is unreadable: {e}")))?;
-    let caller = crate::admission::caller_context(conn, &principal).await;
+    let caller = crate::admission::caller_context(&mut conn, &principal).await;
     let (grants, call_caller): (Vec<GrantSpec>, CallCaller) = match instance.host_kind.as_str() {
         "swarm" => {
             let id: daimyo_types::ids::SwarmId = instance
                 .host_id
                 .parse()
                 .map_err(|e| Refused(format!("{e}")))?;
-            let row = daimyo_store::swarms::get(conn, &id)
+            let row = daimyo_store::swarms::get(&mut conn, &id)
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .ok_or_else(|| Refused(format!("swarm {id} is gone")))?;
+            drop(conn);
             crate::swarm::authorize_swarm_row(
                 deps,
                 &principal,
@@ -460,7 +471,8 @@ async fn prepare(
             )
             .await
             .map_err(refused)?;
-            let agent = machines::call_grants_from(conn, &instance.id)
+            let mut conn = read().await?;
+            let agent = machines::call_grants_from(&mut conn, &instance.id)
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .ok_or_else(|| Refused("the swarm machine has no grantsFrom".into()))?;
@@ -482,10 +494,11 @@ async fn prepare(
                 .host_id
                 .parse()
                 .map_err(|e| Refused(format!("{e}")))?;
-            let row = daimyo_store::sessions::get(conn, &id)
+            let row = daimyo_store::sessions::get(&mut conn, &id)
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .ok_or_else(|| Refused(format!("session {id} is gone")))?;
+            drop(conn);
             crate::session::authorize_session_row(
                 deps,
                 &principal,
@@ -495,13 +508,14 @@ async fn prepare(
             )
             .await
             .map_err(refused)?;
-            let agent = daimyo_store::agents::get(conn, &row.org_id, &row.agent)
+            let mut conn = read().await?;
+            let agent = daimyo_store::agents::get(&mut conn, &row.org_id, &row.agent)
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .ok_or_else(|| Refused(format!("agent {} is gone", row.agent)))?;
             let live: Vec<GrantSpec> =
                 serde_json::from_value(agent.spec["grants"].clone()).unwrap_or_default();
-            let authority = daimyo_store::grant_state::get_session(conn, &id)
+            let authority = daimyo_store::grant_state::get_session(&mut conn, &id)
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .filter(|a| a.drain_state == daimyo_store::grant_state::GrantDrainState::Active)
@@ -532,7 +546,8 @@ async fn prepare(
     let grants = daimyo_machine::caps::apply_to_grants(&capabilities, &usable).map_err(Refused)?;
     // Never transfer queued work to a newer grant of the same name.
     let token = if let Some(name) = body["fence"].as_str() {
-        let held = daimyo_store::leases::active_token(conn, &instance.id, name)
+        let mut conn = read().await?;
+        let held = daimyo_store::leases::active_token(&mut conn, &instance.id, name)
             .await
             .map_err(|_| Refused("cannot verify the call lease".into()))?;
         Some(
@@ -554,7 +569,7 @@ async fn prepare(
 /// the agent (Cedar `agent::invoke`; an agent declaring none serves `ask`).
 pub(crate) async fn authorize_grants_from(
     deps: &EngineDeps,
-    conn: &mut PgConnection,
+    mut conn: impl std::ops::DerefMut<Target = PgConnection>,
     principal: &Principal,
     swarm: &daimyo_store::swarms::SwarmRow,
     agent: &str,
@@ -563,7 +578,7 @@ pub(crate) async fn authorize_grants_from(
     let name: daimyo_types::ids::AgentName = agent.parse().map_err(|e| {
         Problem::new(ProblemKind::InvalidInput).with_detail(format!("grantsFrom: {e}"))
     })?;
-    let row = daimyo_store::agents::get(conn, &swarm.org_id, agent)
+    let row = daimyo_store::agents::get(&mut conn, &swarm.org_id, agent)
         .await
         .map_err(unavailable)?
         .filter(|row| row.project == swarm.project)
@@ -579,7 +594,9 @@ pub(crate) async fn authorize_grants_from(
     if operations.is_empty() {
         operations.push("ask".to_owned());
     }
-    let caller = crate::admission::caller_context(conn, principal).await;
+    let caller = crate::admission::caller_context(&mut conn, principal).await;
+    // Dispatch gives us a pool connection. Attachment only lends its open transaction.
+    drop(conn);
     for operation in operations {
         let decision = crate::admission::authorize_resource(
             deps,

@@ -44,6 +44,7 @@ pub async fn insert(
     step_path: &str,
     deadline: Option<DateTime<Utc>>,
 ) -> Result<()> {
+    let filter = crate::jsonb::text_opt(filter);
     sqlx::query!(
         r#"
         INSERT INTO event_waits (
@@ -54,7 +55,7 @@ pub async fn insert(
         id,
         org_id,
         subject,
-        filter,
+        filter.as_deref(),
         workflow_run_id,
         step_path,
         deadline

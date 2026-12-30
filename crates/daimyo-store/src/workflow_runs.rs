@@ -17,6 +17,7 @@ use sqlx::{
 };
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 
 /// The lifecycle of a workflow run (§11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +217,9 @@ pub struct NewWorkflowRun {
 
 /// Inserts a workflow run row in the `pending` state, flagged for advance.
 pub async fn insert(conn: &mut PgConnection, run: &NewWorkflowRun) -> Result<()> {
+    let input = jsonb::value(&run.input)?;
+    let trigger = jsonb::value(&run.trigger)?;
+    let act = jsonb::value_opt(run.act.as_ref())?;
     sqlx::query!(
         r#"
         INSERT INTO workflow_runs (
@@ -229,11 +233,11 @@ pub async fn insert(conn: &mut PgConnection, run: &NewWorkflowRun) -> Result<()>
         run.project,
         run.workflow,
         run.generation,
-        run.input,
+        input.as_ref(),
         run.deadline,
-        run.trigger,
+        trigger.as_ref(),
         run.principal,
-        run.act
+        act.as_deref()
     )
     .execute(conn)
     .await?;
@@ -366,8 +370,7 @@ pub async fn claim_for_advance(
             SELECT id
             FROM workflow_runs
             WHERE state IN ('pending', 'running')
-              AND ((needs_advance AND lease_expires_at IS NULL)
-                   OR lease_expires_at < now())
+              AND ((needs_advance AND lease_expires_at IS NULL) OR lease_expires_at < now())
             ORDER BY id
             FOR UPDATE SKIP LOCKED
             LIMIT $3
@@ -417,6 +420,8 @@ pub async fn transition(
             }
         }
     }
+    let failure = jsonb::text_opt(failure);
+    let output = jsonb::value_opt(output)?;
     let result = sqlx::query!(
         r#"
         UPDATE workflow_runs
@@ -430,8 +435,8 @@ pub async fn transition(
         id,
         from.as_str(),
         to.as_str(),
-        failure,
-        output,
+        failure.as_deref(),
+        output.as_deref(),
         ended
     )
     .execute(conn)
@@ -519,7 +524,8 @@ pub async fn next_sequence(conn: &mut PgConnection, id: &str) -> Result<i64> {
 /// Earliest claimable work, including flagged rows temporarily skipped by a lock.
 pub async fn next_advance_expiry(conn: &mut PgConnection) -> Result<Option<DateTime<Utc>>> {
     Ok(sqlx::query_scalar(
-        "SELECT min(CASE WHEN needs_advance AND lease_expires_at IS NULL THEN now() ELSE lease_expires_at END) FROM workflow_runs WHERE state IN ('pending', 'running')",
+        "SELECT min(coalesce(lease_expires_at, now())) FROM workflow_runs
+         WHERE state IN ('pending', 'running') AND (needs_advance OR lease_expires_at IS NOT NULL)",
     )
     .fetch_one(conn)
     .await?)

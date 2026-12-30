@@ -5,6 +5,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// An immutable compiled revision.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +37,7 @@ pub async fn insert(
     content_hash: &str,
     compiled: &Value,
 ) -> Result<()> {
+    let compiled = jsonb::value(compiled)?;
     sqlx::query!(
         r#"
         INSERT INTO revisions (org_id, agent, id, content_hash, compiled)
@@ -46,7 +48,7 @@ pub async fn insert(
         agent,
         id,
         content_hash,
-        compiled
+        compiled.as_ref()
     )
     .execute(conn)
     .await?;
@@ -81,6 +83,26 @@ pub async fn get(
         created_at: row.created_at,
         retired_at: row.retired_at,
     }))
+}
+
+/// Id and gate status of the newest matching revision. Reconciliation also
+/// rechecks unready revisions, but never revives a deleted agent's history.
+pub async fn status_by_hash(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: &str,
+    hash: &str,
+) -> Result<Option<(String, bool, Value)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, ready, conditions FROM revisions
+         WHERE org_id = $1 AND agent = $2 AND content_hash = $3 AND retired_at IS NULL
+         ORDER BY revision_number(id) DESC, id DESC LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(agent)
+    .bind(hash)
+    .fetch_optional(conn)
+    .await?)
 }
 
 /// Reads the newest ready revision of an agent; retired ones never count.
@@ -153,6 +175,7 @@ pub async fn set_ready(
     ready: bool,
     conditions: &Value,
 ) -> Result<()> {
+    let conditions = jsonb::value(conditions)?;
     sqlx::query!(
         r#"
         UPDATE revisions
@@ -163,7 +186,7 @@ pub async fn set_ready(
         agent,
         id,
         ready,
-        conditions
+        conditions.as_ref()
     )
     .execute(conn)
     .await?;
@@ -179,6 +202,7 @@ pub async fn retire_all(
     agent: &str,
     ready_condition: &Value,
 ) -> Result<u64> {
+    let ready_condition = jsonb::value(ready_condition)?;
     let done = sqlx::query!(
         r#"
         UPDATE revisions
@@ -194,7 +218,7 @@ pub async fn retire_all(
         "#,
         org_id,
         agent,
-        ready_condition
+        ready_condition.as_ref()
     )
     .execute(conn)
     .await?;

@@ -801,6 +801,36 @@ async fn the_board_window_keeps_every_unsettled_item() {
 }
 
 #[tokio::test]
+async fn read_claims_follow_their_timeout_and_writes_keep_the_full_lease() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m").await;
+    let mut tx = conn.begin().await.unwrap();
+    for call in [
+        json!({"effect":"call","request":{"method":"GET"},"timeoutSecs":30}),
+        json!({"effect":"call","request":{"method":"GET"},"timeoutSecs":300}),
+        json!({"effect":"call","request":{"method":"POST"},"timeoutSecs":30,"idempotent":true}),
+        json!({"effect":"call","request":{"tool":"write"},"timeoutSecs":30}),
+        json!({"effect":"call","request":{"method":"GET"}}),
+    ] {
+        machines::push_effect(&mut tx, "m", "acme", 1, &call)
+            .await
+            .unwrap();
+    }
+    let claimed = machines::claim_calls(&mut tx, 5, Duration::from_secs(330))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 5);
+    let leases: Vec<i32> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM claimed_until - now())::int FROM machine_effects ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(leases, [60, 330, 330, 330, 330]);
+}
+
+#[tokio::test]
 async fn lost_claims_fence_late_results_and_pause_unverified_mutations() {
     use daimyo_store::execution;
     let (_db, url) = fresh().await;
@@ -1124,4 +1154,255 @@ async fn workflow_chain_leases_survive_handoff_rollback_and_release_once_at_each
             0
         );
     }
+}
+
+async fn swarm_instance(conn: &mut PgConnection, id: &str, host_id: &str, def: serde_json::Value) {
+    assert!(
+        machines::insert(
+            conn,
+            &NewInstance {
+                id: id.to_owned(),
+                org_id: "acme".into(),
+                project: "default".into(),
+                host_kind: "swarm".into(),
+                host_id: host_id.to_owned(),
+                def,
+                def_hash: "h".into(),
+                revision: None,
+                snapshot: json!({"state": "waiting"}),
+                state: "waiting".into(),
+                ceiling: json!({}),
+                principal: json!({}),
+            },
+        )
+        .await
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn deliver_swarm_event_gates_unhandled_external_lifecycle_events() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+
+    // No external handlers at all: swarm.idle and swarm.state are dropped,
+    // while board events still land.
+    let no_ext = json!({
+        "initial": "waiting",
+        "states": {
+            "waiting": {"on": [{"event": {"kind": "board", "name": "done"}}]}
+        }
+    });
+    swarm_instance(&mut conn, "m-no-ext", "sw-no-ext", no_ext).await;
+    machines::deliver_swarm_event(
+        &mut conn,
+        "sw-no-ext",
+        "acme",
+        "swarm.idle",
+        "engine",
+        "engine",
+        &json!({"settledSpendUsd": 0.1}),
+        1,
+    )
+    .await
+    .unwrap();
+    machines::deliver_swarm_event(
+        &mut conn,
+        "sw-no-ext",
+        "acme",
+        "swarm.state",
+        "owner",
+        "user",
+        &json!({"state": "closing"}),
+        2,
+    )
+    .await
+    .unwrap();
+    machines::deliver_swarm_event(
+        &mut conn,
+        "sw-no-ext",
+        "acme",
+        "swarm.item",
+        "worker",
+        "member",
+        &json!({"action": "updated", "item": {"status": "done"}}),
+        3,
+    )
+    .await
+    .unwrap();
+    let got: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, name FROM machine_inbox WHERE instance_id = 'm-no-ext' ORDER BY seq",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(got, vec![("board".to_owned(), Some("done".to_owned()))]);
+
+    // External handlers in a non-initial state still receive matching events,
+    // including glob patterns like `swarm.*`, and skip unmatched ones.
+    let deferred_ext = json!({
+        "initial": "waiting",
+        "states": {
+            "waiting": {"messages": "defer", "on": [{"event": {"kind": "signal", "name": "go"}, "to": "listening"}]},
+            "listening": {"on": [
+                {"event": {"kind": "external", "name": "idle"}},
+                {"event": {"kind": "external", "name": "swarm.*"}}
+            ]}
+        }
+    });
+    swarm_instance(&mut conn, "m-ext", "sw-ext", deferred_ext).await;
+    machines::deliver_swarm_event(
+        &mut conn,
+        "sw-ext",
+        "acme",
+        "swarm.idle",
+        "engine",
+        "engine",
+        &json!({"settledSpendUsd": 0.2}),
+        1,
+    )
+    .await
+    .unwrap();
+    machines::deliver_swarm_event(
+        &mut conn,
+        "sw-ext",
+        "acme",
+        "swarm.state",
+        "owner",
+        "user",
+        &json!({"state": "closed"}),
+        2,
+    )
+    .await
+    .unwrap();
+    let got: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, name FROM machine_inbox WHERE instance_id = 'm-ext' ORDER BY seq",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            ("external".to_owned(), Some("idle".to_owned())),
+            ("external".to_owned(), Some("swarm.closed".to_owned())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn migration_0165_settles_only_stranded_unhandled_external_rows() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+
+    let deliver_ext = async |conn: &mut PgConnection, id: &str, inst: &str, name: &str| {
+        machines::deliver(
+            conn,
+            inst,
+            "acme",
+            &NewItem {
+                id: id.to_owned(),
+                kind: "external".into(),
+                name: Some(name.to_owned()),
+                payload: json!({}),
+                author_kind: "engine".into(),
+                trust: "private".into(),
+                sender: None,
+                hop: 0,
+                dedupe_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    };
+
+    swarm_instance(
+        &mut conn,
+        "m-unhandled",
+        "sw-1",
+        json!({"initial": "w", "states": {"w": {"on": []}}}),
+    )
+    .await;
+    deliver_ext(&mut conn, "u-idle", "m-unhandled", "idle").await;
+    deliver_ext(&mut conn, "u-swarm", "m-unhandled", "swarm.closing").await;
+    deliver_ext(&mut conn, "u-gitlab", "m-unhandled", "gitlab").await;
+    deliver_ext(&mut conn, "u-close-active", "m-unhandled", "closing").await;
+
+    swarm_instance(
+        &mut conn,
+        "m-closed",
+        "sw-2",
+        json!({"initial": "w", "states": {"w": {"on": []}}}),
+    )
+    .await;
+    deliver_ext(&mut conn, "c-closing", "m-closed", "closing").await;
+    sqlx::query("UPDATE machine_instances SET status = 'closed' WHERE id = 'm-closed'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    swarm_instance(
+        &mut conn,
+        "m-exact",
+        "sw-3",
+        json!({"initial": "w", "states": {"w": {"on": [{"event": {"kind": "external", "name": "idle"}}]}}}),
+    )
+    .await;
+    deliver_ext(&mut conn, "h-exact", "m-exact", "idle").await;
+
+    swarm_instance(
+        &mut conn,
+        "m-glob",
+        "sw-4",
+        json!({"initial": "w", "states": {"w": {"on": [{"event": {"kind": "external", "name": "swarm.*"}}]}}}),
+    )
+    .await;
+    deliver_ext(&mut conn, "h-glob", "m-glob", "swarm.closed").await;
+
+    swarm_instance(
+        &mut conn,
+        "m-any",
+        "sw-5",
+        json!({"initial": "w", "states": {"w": {"on": [{"event": {"kind": "external"}}]}}}),
+    )
+    .await;
+    deliver_ext(&mut conn, "h-any", "m-any", "idle").await;
+
+    sqlx::raw_sql(include_str!(
+        "../migrations/0165_settle_unhandled_external_inbox.sql"
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let status_of = async |conn: &mut PgConnection, id: &str| -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, reason FROM machine_inbox WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        status_of(&mut conn, "u-idle").await,
+        (
+            "ignored".to_owned(),
+            Some("no external handler in machine definition".to_owned())
+        )
+    );
+    assert_eq!(
+        status_of(&mut conn, "u-swarm").await,
+        (
+            "ignored".to_owned(),
+            Some("no external handler in machine definition".to_owned())
+        )
+    );
+    assert_eq!(status_of(&mut conn, "u-gitlab").await.0, "pending");
+    assert_eq!(status_of(&mut conn, "u-close-active").await.0, "pending");
+    assert_eq!(
+        status_of(&mut conn, "c-closing").await,
+        ("rejected".to_owned(), Some("host closing".to_owned()))
+    );
+    assert_eq!(status_of(&mut conn, "h-exact").await.0, "pending");
+    assert_eq!(status_of(&mut conn, "h-glob").await.0, "pending");
+    assert_eq!(status_of(&mut conn, "h-any").await.0, "pending");
 }

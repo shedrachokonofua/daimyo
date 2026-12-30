@@ -65,6 +65,7 @@ struct GitlabState {
     next_pat: u64,
     delete_status: u16,
     fail_project: bool,
+    fail_project_member: bool,
 }
 
 #[derive(Clone, Default)]
@@ -128,6 +129,9 @@ impl Respond for FakeGitlab {
                 }
             }
             ("POST", [kind, id, "members"]) | ("PUT", [kind, id, "members", _]) => {
+                if *kind == "projects" && state.fail_project_member {
+                    return ResponseTemplate::new(500);
+                }
                 let level = body["access_level"].as_u64().expect("access level") as u8;
                 state
                     .members
@@ -460,6 +464,49 @@ async fn per_agent_base_url_override_is_refused_before_the_admin_token_is_sent()
 #[tokio::test]
 async fn a_failed_reconcile_undoes_memberships_it_just_added() {
     let mut fix = fixture(true).await;
+    fix.fake.0.lock().unwrap().fail_project_member = true;
+    let result = fix
+        .broker
+        .mint(
+            &fix.store,
+            &mint_context(&context()),
+            None,
+            &[
+                git("group", "seven30/*", GitAccess::Write),
+                git("project", "other/repo", GitAccess::Read),
+            ],
+            &"shape".parse().unwrap(),
+            None,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "the failed project member add fails the mint"
+    );
+    assert_eq!(
+        requests(&fix, "DELETE", "/groups/100/members/42")
+            .await
+            .len(),
+        1
+    );
+    assert!(
+        !fix.fake
+            .0
+            .lock()
+            .unwrap()
+            .members
+            .contains_key(&("groups".into(), 100))
+    );
+    let tracked: i64 = sqlx::query_scalar("SELECT count(*) FROM git_memberships")
+        .fetch_one(&mut fix.conn)
+        .await
+        .unwrap();
+    assert_eq!(tracked, 0);
+}
+
+#[tokio::test]
+async fn missing_desired_project_fails_before_adding_any_membership() {
+    let mut fix = fixture(true).await;
     fix.fake.0.lock().unwrap().fail_project = true;
     let result = fix
         .broker
@@ -476,11 +523,11 @@ async fn a_failed_reconcile_undoes_memberships_it_just_added() {
         )
         .await;
     assert!(result.is_err(), "the missing project fails the mint");
-    assert_eq!(
-        requests(&fix, "DELETE", "/groups/100/members/42")
+    assert!(
+        requests(&fix, "POST", "/groups/100/members")
             .await
-            .len(),
-        1
+            .is_empty(),
+        "path resolution runs before any membership mutation"
     );
     assert!(
         !fix.fake
@@ -627,7 +674,13 @@ async fn readonly_pat_is_reporter_scoped_and_second_mint_reuses_the_user() {
     let mut fix = fixture(true).await;
     let grants = [git("source", "seven30/*", GitAccess::Read)];
     mint(&fix, &context(), &grants).await;
+    assert_eq!(requests(&fix, "GET", "/groups/seven30").await.len(), 1);
     mint(&fix, &context(), &grants).await;
+    assert_eq!(
+        requests(&fix, "GET", "/groups/seven30").await.len(),
+        1,
+        "second mint reuses the stored gitlab_id instead of re-resolving the path"
+    );
     assert_eq!(requests(&fix, "POST", "/users").await.len(), 1);
     let pats = requests(&fix, "POST", "/users/42/personal_access_tokens").await;
     assert_eq!(pats.len(), 2);

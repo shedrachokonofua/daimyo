@@ -4,6 +4,7 @@
 //! `UPDATE` that also appends the task event and the outbox row in the caller's
 //! transaction (§8.1).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -16,6 +17,7 @@ use daimyo_types::principal::task_sub;
 use daimyo_types::task::{FailureReason, TaskState, timeout_message};
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::{parse_enum, parse_id};
 
 /// The states a task can be in without being terminal (§8.1).
@@ -385,17 +387,24 @@ pub async fn list_children(
     .bind(filter.ids)
     .fetch_all(&mut *conn)
     .await?;
-    let mut rows = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(row) = get(&mut *conn, &parse_id("task", id)?).await? {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
+    list(
+        conn,
+        &TaskFilter {
+            ids: Some(&ids),
+            ..*filter
+        },
+    )
+    .await
 }
 
 /// Inserts a task row.
 pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
+    let input = jsonb::value(&task.input)?;
+    let trigger = jsonb::value(&task.trigger)?;
+    let act = jsonb::value_opt(task.act.as_ref())?;
+    let files = jsonb::value(&task.files)?;
+    let outcome = jsonb::value_opt(task.outcome.as_ref())?;
+    let model = jsonb::text_opt(task.model.as_deref());
     sqlx::query!(
         r#"
         INSERT INTO tasks (
@@ -411,21 +420,21 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         task.operation.as_str(),
         task.revision.as_str(),
         task.state.to_string(),
-        task.input,
-        task.trigger,
+        input.as_ref(),
+        trigger.as_ref(),
         task.principal,
-        task.act,
+        act.as_deref(),
         task.deadline,
         task.session_id,
-        task.files,
-        task.outcome,
+        files.as_ref(),
+        outcome.as_deref(),
         task.endpoint,
         task.config_version,
         task.fingerprint,
         task.turn,
         task.parent_turn,
         task.background_call,
-        task.model,
+        model.as_deref(),
         task.reasoning_effort
     )
     .execute(conn)
@@ -471,6 +480,54 @@ pub async fn get_for_update(conn: &mut PgConnection, task: &TaskId) -> Result<Op
     .fetch_optional(conn)
     .await?;
     row.map(|row| task_row!(row)).transpose()
+}
+
+/// Extra fields for the task API, outside the engine's normal working set.
+pub struct TaskDetails {
+    id: String,
+    /// Direct caller.
+    pub parent_task_id: Option<String>,
+    /// Digest of the effective grants.
+    pub effective_grant_digest: Option<String>,
+    /// Version of the effective grants.
+    pub grant_epoch: i64,
+    /// Budget charged by the task.
+    pub budget_id: Option<String>,
+    /// Label in that budget.
+    pub accounting_label: Option<String>,
+    /// Operation in that budget.
+    pub accounting_operation: Option<String>,
+    /// Bound assignment.
+    pub assignment_id: Option<String>,
+    /// Digest of the pinned inputs.
+    pub assignment_digest: Option<String>,
+    /// Execution mode.
+    pub task_mode: String,
+    /// Frozen command, if present.
+    pub command_spec: Option<sqlx::types::Json<daimyo_types::command_task::CommandTaskSpec>>,
+}
+
+/// Read just the visible page, without fetching grant bodies or pinned files.
+pub async fn details(
+    conn: &mut PgConnection,
+    ids: &[String],
+) -> Result<HashMap<String, TaskDetails>> {
+    let rows = sqlx::query_as!(
+        TaskDetails,
+        r#"
+        SELECT t.id AS "id!", t.parent_task_id, t.effective_grant_digest, t.grant_epoch AS "grant_epoch!",
+               t.budget_id, t.accounting_label, t.accounting_operation, t.assignment_id,
+               t.task_mode AS "task_mode!", t.command_spec AS "command_spec?: _",
+               p.assignment_digest AS "assignment_digest?"
+        FROM tasks t
+        LEFT JOIN task_pinned_inputs p ON p.org_id = t.org_id AND p.task_id = t.id
+        WHERE t.id = ANY($1)
+        "#,
+        ids,
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.id.clone(), row)).collect())
 }
 
 /// Lists tasks newest first, filtered and paginated by keyset on the task id.
@@ -626,6 +683,10 @@ pub async fn transition(
             crate::sessions::lock_state(&mut *conn, &parse_id("session", session)?).await?;
         }
     }
+    let result = jsonb::value_opt(patch.result.as_ref())?;
+    let blocked = jsonb::value_opt(patch.blocked.as_ref())?;
+    let backend_handle = jsonb::value_opt(patch.backend_handle.as_ref())?;
+    let failure_message = jsonb::text_opt(patch.failure_message.as_deref());
     let row = sqlx::query!(
         r#"
         UPDATE tasks
@@ -653,15 +714,15 @@ pub async fn transition(
         task.as_str(),
         to.to_string(),
         reason.map(|reason| reason.to_string()),
-        patch.result,
-        patch.blocked,
-        patch.backend_handle,
+        result.as_deref(),
+        blocked.as_deref(),
+        backend_handle.as_deref(),
         patch.lease_owner,
         patch.session_id,
         patch.lease_expires_at,
         patch.ended,
         from.to_string(),
-        patch.failure_message
+        failure_message.as_deref()
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -701,29 +762,13 @@ pub async fn transition(
     // The event carries the sequence the database assigned, so SSE ids and the
     // outbox row agree (§12.5).
     event.sequence = row.sequence;
-    sqlx::query!(
-        r#"
-        INSERT INTO task_events (task_id, org_id, sequence, event)
-        VALUES ($1, $2, $3, $4)
-        "#,
+    crate::task_events::insert(
+        &mut *conn,
         task.as_str(),
-        row.org_id,
-        row.sequence,
-        serde_json::to_value(&event).expect("event is serializable")
+        &row.org_id,
+        &event,
+        Some(subject),
     )
-    .execute(&mut *conn)
-    .await?;
-
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (org_id, subject, event)
-        VALUES ($1, $2, $3)
-        "#,
-        row.org_id,
-        subject,
-        serde_json::to_value(&event).expect("event is serializable")
-    )
-    .execute(&mut *conn)
     .await?;
     // The same transaction, so a listener sees the event the moment it commits.
     crate::log_wake::notify_task(&mut *conn, task.as_str()).await?;
@@ -929,6 +974,7 @@ pub async fn set_backend_handle(
     task: &TaskId,
     handle: &Value,
 ) -> Result<()> {
+    let handle = jsonb::value(handle)?;
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -936,7 +982,7 @@ pub async fn set_backend_handle(
         WHERE id = $1
         "#,
         task.as_str(),
-        handle
+        handle.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1266,6 +1312,7 @@ pub async fn set_a2a_task_id(
     task: &TaskId,
     a2a_task_id: &str,
 ) -> Result<()> {
+    let a2a_task_id = jsonb::text(a2a_task_id);
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -1273,7 +1320,7 @@ pub async fn set_a2a_task_id(
         WHERE id = $1
         "#,
         task.as_str(),
-        a2a_task_id
+        a2a_task_id.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1312,6 +1359,7 @@ pub async fn mark_rejected(
     reason: FailureReason,
     message: &str,
 ) -> Result<()> {
+    let message = jsonb::text(message);
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -1320,7 +1368,7 @@ pub async fn mark_rejected(
         "#,
         task.as_str(),
         reason.to_string(),
-        message
+        message.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1359,6 +1407,7 @@ pub async fn request_cancel(conn: &mut PgConnection, task: &TaskId) -> Result<()
     .fetch_all(&mut *conn)
     .await?;
     for id in &children {
+        crate::log_wake::notify_task(conn, id).await?;
         if id != task.as_str() {
             crate::grant_state::mark_task_revoking(conn, &parse_id("task", id.clone())?).await?;
         }
@@ -1386,6 +1435,7 @@ pub async fn set_cancel_message(
     task: &TaskId,
     message: &str,
 ) -> Result<()> {
+    let message = jsonb::text(message);
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -1393,7 +1443,7 @@ pub async fn set_cancel_message(
         WHERE id = $1
         "#,
         task.as_str(),
-        message
+        message.as_ref()
     )
     .execute(conn)
     .await?;

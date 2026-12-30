@@ -108,7 +108,7 @@ pub async fn handoff(
     // The release_workflow_leases trigger transfers chain grants to this
     // successor without deleting them, including during a rolling upgrade.
     sqlx::query("UPDATE workflow_runs SET state='continued',successor_run_id=$2,ended_at=now(),updated_at=now(),lease_owner=NULL,lease_expires_at=NULL,needs_advance=false,continuation_history=$3 WHERE id=$1")
- .bind(&run.id).bind(&id).bind(json!({"version":version,"generation":generation,"skippedUpgrade":skipped,"path":path})).execute(&mut *c).await.map_err(into_problem)?;
+ .bind(&run.id).bind(&id).bind(&*daimyo_store::jsonb::value(&json!({"version":version,"generation":generation,"skippedUpgrade":skipped,"path":path})).map_err(into_problem)?).execute(&mut *c).await.map_err(into_problem)?;
     sqlx::query("UPDATE workflow_trigger_keys SET active_run_id=$2 WHERE active_run_id=$1")
         .bind(&run.id)
         .bind(&id)
@@ -147,7 +147,10 @@ pub async fn handoff(
         if let Err(error) = signals::validate(&target, &name, &value) {
             sqlx::query("UPDATE workflow_signals SET status='dead_letter',detail=$2 WHERE id=$1")
                 .bind(sid)
-                .bind(json!({"error":error,"on":"continuation"}))
+                .bind(
+                    &*daimyo_store::jsonb::value(&json!({"error":error,"on":"continuation"}))
+                        .map_err(into_problem)?,
+                )
                 .execute(&mut *c)
                 .await
                 .map_err(into_problem)?;

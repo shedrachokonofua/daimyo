@@ -27,6 +27,38 @@ keep it running until Kubernetes killed it after 30 s.
 Nothing to configure. Pool sizes and the grace period are unchanged. During
 the rollout that installs this release, the old pods still stop the old way.
 
+## Compiled generation on Agent status (no migrations)
+
+The `Compiled` condition of an `Agent` carries `observedGeneration`, the
+`metadata.generation` it was computed from. Check one live Agent that is not
+being deleted. Require exactly one `Compiled` condition with `status: "True"`
+and a positive `observedGeneration` equal to `metadata.generation` on that
+object. `Ready` is independent.
+
+1. **All CRDs first.** Every file in `deploy/helm/daimyo/crds/` gains the
+   field in its condition schema. Apply them as "CRDs" below says (on aether
+   through its own CRD resources). The API server drops a field it does not
+   know, so under an old CRD no Agent ever reads as compiled at its generation.
+2. Roll out the server. It adds the field to each Agent as it reconciles it.
+
+A fresh install needs no extra step: apply the CRDs of the release, then
+install as "Fresh install" says. Check an Agent with:
+
+```sh
+kubectl -n org-<org> get agent <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="Compiled")]}'
+```
+
+An older server leaves the field out or behind, so after a rollback a newer
+generation does not read as compiled. The CRDs can stay.
+
+## Emptied sandbox slots (migration 0168)
+
+The migration adds one column, one table and one trigger on
+`swarm_sandbox_slots`. Older servers run beside it. The trigger clears the new
+column when such a server restarts or ends a binding. Slots prepared before the
+rollout have no marker and behave as before. A pod that started with an older
+`daimyo-exec` also gets no marker.
+
 ## Lease groups (migration 0151)
 
 Checklist: `docs/ops/lease-groups-rollout.md`; design:
@@ -1475,6 +1507,7 @@ increases missed-wake recovery latency.
 | Task admission/claim | `w:tasks`; fallback at the backstop (5 s by default). |
 | Task adoption | `w:tasks` plus a lease-expiry scan; wait is the minimum of backstop, adoption interval (default 1 s), and half the lease TTL. |
 | Session hot/retiring claims | `w:sessions`, local supervisor completion, or the minimum of backstop and half the lease TTL; default 5 s. Claim exclusion remains in force until the old supervisor joins. |
+| Board maintenance and swarm expiry | Run at startup, then wait the shorter of the backstop and half the lease TTL between sweeps (5 s by default). Session notifications can start work during a sweep. |
 | Idle session supervision | `w:sessions` for turns, close and eviction requests; fallback bounded by backstop, session lifetime and idle-TTL deadlines. Active lease and backend-health supervision remain independent. |
 | Workflow advance | `w:workflows`; fallback at backstop or the next advance-lease expiry, whichever is earlier. |
 | Workflow timers | `w:timers`; earliest due timer or backstop, whichever is earlier. |

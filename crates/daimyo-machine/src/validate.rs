@@ -481,6 +481,14 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
             }
         }
         if let Some(timeout) = &state.timeout {
+            if let Some(expr) = &timeout.awaits_item {
+                let path = format!("{at}.timeout.awaitsItem");
+                if let Some(refs) = f.references(&path, expr)
+                    && refs.roots.iter().any(|root| root != "data")
+                {
+                    f.error(path, "awaitsItem only has access to data");
+                }
+            }
             if def.states.contains_key(&timeout.to) {
                 out.insert(timeout.to.clone());
             } else {
@@ -696,6 +704,9 @@ fn check_action(
     match action {
         Action::Use(_) => unreachable!("groups expanded before validation"),
         Action::RunTurn(a) => {
+            if let Some(expr) = &a.item {
+                f.pure_cel(&format!("{at}.runTurn.item"), expr);
+            }
             if a.retry.as_ref().is_some_and(|p| !p.valid()) {
                 f.error(
                     format!("{at}.runTurn.retry"),

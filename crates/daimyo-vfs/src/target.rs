@@ -1,11 +1,10 @@
 //! Materialization targets: where a version's files are written.
 //!
 //! [`MaterializationTarget`] is the whole contract a backend needs from a
-//! place files live: scan it, write a tar into it, remove paths, read a tar
-//! out of it. Every exchange is a plain tar so a remote target (a Kata VM
-//! driven over `exec` with `tar -x` / `tar -c` and a hashing walker) can
-//! implement it later without a new wire format. [`LocalDir`] is the local
-//! directory target this slice ships.
+//! place files live: scan it, write files into it, remove paths, read files
+//! out of it. Bodies are held in memory, so the caller bounds how many one
+//! call carries ([`crate::backends::journal::ARCHIVE_BYTES`]). [`LocalDir`]
+//! is the local directory target.
 
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -19,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VfsError};
 use crate::filter::{Filter, clean_relative};
-use crate::tarball::{TarFile, TarWriter, read_tar};
+use crate::tarball::TarFile;
 use crate::version::{FileKind, FileMeta};
 
 /// The covered files of a target, by root-relative path.
@@ -38,17 +37,17 @@ pub trait MaterializationTarget: Send + Sync {
     /// computed from its current bytes.
     async fn scan(&self, filter: &Filter) -> Result<TargetTree>;
 
-    /// Writes every entry of a plain tar, replacing whatever is at each
-    /// path (a directory in the way is removed). Writes are atomic per file.
-    async fn write(&self, tar: Vec<u8>) -> Result<()>;
+    /// Writes every file and link, replacing whatever is at each path (a
+    /// directory in the way is removed). Writes are atomic per file.
+    async fn write(&self, files: Vec<TarFile>) -> Result<()>;
 
     /// Removes the files and links at `paths` (missing ones are ignored),
     /// then any directory those removals left empty.
     async fn remove(&self, paths: Vec<String>) -> Result<()>;
 
-    /// A plain tar of the files and links at `paths` as they are now;
+    /// The files and links at `paths` as they are now, in that order;
     /// missing paths are left out.
-    async fn read(&self, paths: Vec<String>) -> Result<Vec<u8>>;
+    async fn read(&self, paths: Vec<String>) -> Result<Vec<TarFile>>;
 }
 
 /// A local directory as a materialization target.
@@ -137,9 +136,9 @@ impl MaterializationTarget for LocalDir {
         blocking(move || inner.scan(&filter)).await
     }
 
-    async fn write(&self, tar: Vec<u8>) -> Result<()> {
+    async fn write(&self, files: Vec<TarFile>) -> Result<()> {
         let inner = Arc::clone(&self.inner);
-        blocking(move || inner.write(&tar)).await
+        blocking(move || inner.write(&files)).await
     }
 
     async fn remove(&self, paths: Vec<String>) -> Result<()> {
@@ -147,7 +146,7 @@ impl MaterializationTarget for LocalDir {
         blocking(move || inner.remove(&paths)).await
     }
 
-    async fn read(&self, paths: Vec<String>) -> Result<Vec<u8>> {
+    async fn read(&self, paths: Vec<String>) -> Result<Vec<TarFile>> {
         let inner = Arc::clone(&self.inner);
         blocking(move || inner.read(&paths)).await
     }
@@ -276,8 +275,8 @@ impl Inner {
         Ok(Some(dir))
     }
 
-    fn write(&self, tar: &[u8]) -> Result<()> {
-        for file in read_tar(tar, |_| true)? {
+    fn write(&self, files: &[TarFile]) -> Result<()> {
+        for file in files {
             let parts = clean_relative(&file.path)
                 .ok_or_else(|| VfsError::PathEscape(file.path.clone()))?;
             let parent = self.make_parent(&parts)?;
@@ -292,7 +291,7 @@ impl Inner {
                 std::process::id(),
                 TEMP_ID.fetch_add(1, Ordering::Relaxed)
             ));
-            let result = write_one(&file, &temp).and_then(|()| {
+            let result = write_one(file, &temp).and_then(|()| {
                 std::fs::rename(&temp, &leaf)
                     .map_err(|e| VfsError::io(format!("placing {}", leaf.display()), e))
             });
@@ -329,8 +328,8 @@ impl Inner {
         Ok(())
     }
 
-    fn read(&self, paths: &[String]) -> Result<Vec<u8>> {
-        let mut writer = TarWriter::new();
+    fn read(&self, paths: &[String]) -> Result<Vec<TarFile>> {
+        let mut files = Vec::new();
         for path in paths {
             let parts = clean_relative(path).ok_or_else(|| VfsError::PathEscape(path.clone()))?;
             let Some(parent) = self.existing_parent(&parts)? else {
@@ -367,9 +366,9 @@ impl Inner {
             } else {
                 continue;
             };
-            writer.append(&file)?;
+            files.push(file);
         }
-        writer.finish()
+        Ok(files)
     }
 }
 

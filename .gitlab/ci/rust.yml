@@ -21,8 +21,10 @@
           - scripts/prepare-molecule.sh
           - scripts/build-native-images.sh
           - scripts/check-molecule-inputs.sh
+          - scripts/check-migrations.sh
           - scripts/ci-cargo.sh
-          - scripts/ci-test-workspace.sh
+          - scripts/ci-libtest-threads.sh
+          - scripts/ci_rust.py
           - deploy/ci/**/*
           - deploy/conformance/**/*
           - deploy/dev/daimyo.toml
@@ -40,11 +42,8 @@
     - !reference [.rust-shared, rules]
     - changes: [bins/**/*]
 
-# Build and Clippy opt out of archives and use scripts/ci-cargo.sh. The old
-# shared archive could restore 14 GiB of test output into a Clippy job.
-# Cargo re-extracts crate sources from its local archives. Keep compiled
-# libraries and build-script output in test caches,
-# leaving final executables and test binaries out of the cache.
+# Verification jobs archive dependencies for the profile they actually run.
+# Heavy jobs override this with per-job slots independent of runner placement.
 .cargo-job:
   extends: .needs-ci-image
   tags: [build-stack-heavy]
@@ -54,30 +53,33 @@
     - if command -v ld.mold >/dev/null && [ -z "${RUSTFLAGS:-}" ]; then export RUSTFLAGS="-C link-arg=-fuse-ld=mold"; fi
   variables:
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
+    # Runner fetch volumes outlive jobs. Clean temporary targets after
+    # archiving and leave separately mounted slots intact.
+    FF_ENABLE_JOB_CLEANUP: "true"
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
-    CARGO_CACHE_GROUP: build
+    CARGO_CACHE_PROFILE: debug
   cache:
     key:
       files:
         - Cargo.lock
         - rust-toolchain.toml
-      prefix: cargo-v2-$CARGO_CACHE_GROUP
+      # A maintainer's MR can get the same GitLab suffix as main.
+      prefix: cargo-v2-$CI_COMMIT_REF_PROTECTED-$CI_JOB_NAME_SLUG-$CARGO_CACHE_PROFILE
     paths:
       - .cargo-home/registry/index/
       - .cargo-home/registry/cache/
       - .cargo-home/git/db/
-      - .cargo-target/debug/.fingerprint/
-      - .cargo-target/debug/build/
-      - .cargo-target/debug/deps/*.rlib
-      - .cargo-target/debug/deps/*.rmeta
-      - .cargo-target/debug/deps/*.a
-      - .cargo-target/debug/deps/*.so
-      - .cargo-target/debug/deps/*.d
-    policy: pull
+      - .cargo-target/$CARGO_CACHE_PROFILE/.fingerprint/
+      - .cargo-target/$CARGO_CACHE_PROFILE/build/
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.rlib
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.rmeta
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.a
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.so
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.d
+    policy: pull-push
 
-# Both jobs run PostgreSQL 17 with pgvector, RustFS and NATS. The engine
-# job builds a smaller dependency graph, so each job owns its own cache.
+# Service setup is shared by both test partitions and nightly recovery.
 .rust-test-base:
   extends: [.cargo-job, .rust-checks]
   services:
@@ -90,9 +92,6 @@
       alias: minio
       command: ["/data"]
   variables:
-    CARGO_CACHE_GROUP: test
-    # The runner pod has 2 CPUs; host-wide test concurrency starves lease renewals.
-    RUST_TEST_THREADS: "2"
     POSTGRES_USER: daimyo
     POSTGRES_PASSWORD: daimyo
     POSTGRES_DB: daimyo
@@ -110,6 +109,10 @@
     AWS_EC2_METADATA_DISABLED: "true"
   before_script:
     - !reference [.cargo-job, before_script]
+    - |
+      RUST_TEST_THREADS=$(bash scripts/ci-libtest-threads.sh) || exit 1
+      export RUST_TEST_THREADS
+      echo "libtest threads $RUST_TEST_THREADS"
     - export PGPASSWORD="$POSTGRES_PASSWORD"
     # Postgres answers pg_isready once it accepts connections.
     - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done
@@ -136,19 +139,110 @@ fmt:
   script:
     - cargo fmt --all --check
 
+# SQLx initializes a database per test. Reject a version collision once
+# before allocating any of the four heavy Rust jobs.
+rust-preflight:
+  extends: [.small-check, .needs-ci-image, .rust-checks]
+  stage: check
+  script:
+    - python3 scripts/ci_rust.py check
+    - bash scripts/check-migrations.sh
+    - bash scripts/prepare-molecule.sh --print-revision > molecule-rev.txt
+    - python3 scripts/ci_rust.py plan
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - molecule-rev.txt
+
+# Expanded from workflow:rules in .gitlab-ci.yml so tags resolve at pipeline
+# creation (job-level rules:variables do not expand in tags). Never set
+# RUST_HEAVY_TAG at job level or it would override workflow:rules.
+.rust-heavy-tag:
+  tags: [$RUST_HEAVY_TAG]
+  needs: [rust-preflight]
+  retry:
+    max: 1
+    when: runner_system_failure
+
+# Apply only to heavy jobs after their normal setup. Runner 115 has a
+# separate protected Cargo volume and never receives the MR scratch mount.
+.cargo-slot:
+  cache: []
+  variables:
+    AETHER_RUST_TRACKED_MIGRATIONS: crates/daimyo-store/migrations
+    AETHER_RUST_SOURCE_REPO: .daimyo-sources/molecule
+    # Match the host controller. The component adds 8 GiB per active
+    # writer on this mount. Free space already reflects the other lane.
+    AETHER_RUST_MIN_FREE_GIB: "80"
+  before_script:
+    - |
+      case "$CI_COMMIT_REF_PROTECTED" in
+        true)  export AETHER_RUST_CACHE_ROOT=/var/cache/cargo ;;
+        false) export AETHER_RUST_CACHE_ROOT=/ci/tmp ;;
+        *) echo "Unknown runner trust level" >&2; exit 1 ;;
+      esac
+      if [ "${DAIMYO_LOCAL_CACHE:-1}" != 1 ] || ! mountpoint -q "$AETHER_RUST_CACHE_ROOT"; then
+        export AETHER_RUST_CACHE=0
+      else
+        df -Pk "$AETHER_RUST_CACHE_ROOT" | awk 'NR==2 {printf "Cargo slot filesystem free %.1f GiB\n", $4/1048576}'
+      fi
+    - !reference [.aether-rust-cache, before_script]
+    - |
+      if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" != 1 ]; then
+        echo "Cargo using job storage"
+      fi
+
+.cargo-node:
+  extends: [.cargo-job, .rust-checks, .rust-heavy-tag, .cargo-slot]
+  before_script:
+    - !reference [.cargo-job, before_script]
+    - !reference [.cargo-slot, before_script]
+
+.rust-test-node:
+  extends: [.rust-test-base, .rust-heavy-tag, .cargo-slot]
+  before_script:
+    - !reference [.rust-test-base, before_script]
+    - !reference [.cargo-slot, before_script]
+
 clippy:
   stage: check
-  extends: [.cargo-job, .rust-checks]
-  cache: []
+  extends: .cargo-node
   script:
-    - bash scripts/ci-cargo.sh clippy
+    - cargo clippy --workspace --all-targets --locked -- -D warnings
 
 build:
   stage: check
-  extends: [.cargo-job, .rust-checks]
-  cache: []
+  extends: .cargo-node
   script:
-    - bash scripts/ci-cargo.sh build
+    - |
+      set -- --workspace --locked
+      if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" = 1 ]; then
+        unset CARGO_INCREMENTAL
+        set -- "$@" --config profile.dev.package.daimyo-engine.incremental=true \
+          --config profile.dev.package.daimyo-api.incremental=true
+      fi
+      cargo build "$@"
+    - bash scripts/check-molecule-inputs.sh
+
+# The host workspace only consumes Molecule's host crates. Compile the
+# patched WASI guest on MR pin or patch changes, before a protected image
+# build is the first place to exercise it. Molecule CI ships both targets.
+molecule-agent-check:
+  extends: [.cargo-job, .rust-heavy-tag]
+  stage: check
+  image: registry.gitlab.home.shdr.ch/so/molecule/ci@sha256:6b105494bba08a46f6ba2b9ca5e845b74e87e0175b99c45bb8d8b7cc66e182c1
+  cache: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - Cargo.toml
+        - scripts/prepare-molecule.sh
+        - harness/molecule/patches/**/*
+  before_script:
+    - bash scripts/prepare-molecule.sh
+  script:
+    - cd .daimyo-sources/molecule
+    - cargo check --locked --target wasm32-wasip2 -p molecule-agent
 
 # Split by package so Cargo discovers new tests without a CI allowlist.
 # The workspace job used to run the remaining engine tests serially.
@@ -159,23 +253,29 @@ rust-test:
       variables:
         DAIMYO_BIN_TESTS: "1"
   stage: test
-  extends: .rust-test-base
-  # 20 minutes on the fastest node; talos-smith needs more than the default
-  # hour. Goes away with the work that makes this job faster.
+  extends: .rust-test-node
   timeout: 90 minutes
-  cache:
-    policy: pull-push
   script:
-    - bash scripts/ci-test-workspace.sh
+    # A full workspace produces more than the slot's 8 GiB target limit.
+    # Drop workspace outputs under the job's lock. Cargo keeps dependencies.
+    - |
+      result=0
+      python3 scripts/ci_rust.py workspace || result=$?
+      if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" = 1 ] && [ -d "$CARGO_TARGET_DIR" ]; then
+        if [ -L "$CARGO_TARGET_DIR" ] || [ ! -f "$CARGO_TARGET_DIR/CACHEDIR.TAG" ]; then
+          echo "Skipping cleanup of unrecognized Cargo target" >&2
+        elif ! cargo clean --workspace --locked --offline --target-dir "$CARGO_TARGET_DIR"; then
+          echo "Workspace cleanup failed, the next slot check may discard this target" >&2
+        fi
+      fi
+      exit "$result"
 
 rust-test-engine:
   rules: !reference [.rust-shared, rules]
   stage: test
-  extends: .rust-test-base
+  extends: .rust-test-node
   variables:
-    CARGO_CACHE_GROUP: engine
-  cache:
-    policy: pull-push
+    LIBTEST_THREAD_LIMIT: "4"
   script:
     # One failing test must not keep the later test files from running.
-    - cargo test --locked --no-fail-fast -p daimyo-engine
+    - python3 scripts/ci_rust.py engine

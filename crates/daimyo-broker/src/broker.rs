@@ -666,6 +666,7 @@ impl Broker {
                             refs: git_grant.refs.clone(),
                             expected_old_sha: git_grant.expected_old_sha.clone(),
                             fast_forward_only: git_grant.fast_forward_only,
+                            allow_push_options: git_grant.allow_push_options,
                         })
                     }
                     (None, None, Some(http), None, None, None, None) => {
@@ -969,7 +970,11 @@ impl Broker {
         Ok(())
     }
 
-    async fn delete_external(&self, row: &GrantRow, deleted: &mut BTreeSet<String>) -> Result<()> {
+    pub(super) async fn delete_external(
+        &self,
+        row: &GrantRow,
+        deleted: &mut BTreeSet<String>,
+    ) -> Result<()> {
         if let Some(reference) = &row.external_ref {
             // A git, `http` or `mcp` row with a reference shares the task's
             // one per-agent PAT; it is revoked once.

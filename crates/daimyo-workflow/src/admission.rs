@@ -213,7 +213,10 @@ impl WorkflowAdmission {
         if let Some(policy) = trigger_key {
             if let Some(name) = &policy.signal_name {
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-                    .bind(format!("{}/{}/{}", req.org, req.workflow, policy.key))
+                    .bind(&*daimyo_store::jsonb::text(&format!(
+                        "{}/{}/{}",
+                        req.org, req.workflow, policy.key
+                    )))
                     .execute(&mut *tx)
                     .await
                     .map_err(into_problem)?;
@@ -227,7 +230,7 @@ impl WorkflowAdmission {
                         load_view(tx, &existing).await?,
                     )));
                 }
-                if let Some(active)=sqlx::query_scalar::<_,String>("SELECT active_run_id FROM workflow_trigger_keys WHERE org=$1 AND workflow=$2 AND trigger_key=$3 AND active_run_id IS NOT NULL FOR UPDATE").bind(req.org.as_str()).bind(&req.workflow).bind(&policy.key).fetch_optional(&mut *tx).await.map_err(into_problem)?{
+                if let Some(active)=sqlx::query_scalar::<_,String>("SELECT active_run_id FROM workflow_trigger_keys WHERE org=$1 AND workflow=$2 AND trigger_key=$3 AND active_run_id IS NOT NULL FOR UPDATE").bind(req.org.as_str()).bind(&req.workflow).bind(&*daimyo_store::jsonb::text(&policy.key)).fetch_optional(&mut *tx).await.map_err(into_problem)?{
  crate::signals::deliver(tx,&active,&principal.sub(),req.idempotency_key.as_deref(),name,&req.input,true).await?;
  if let Some(key)=&req.idempotency_key{idempotency::insert(tx,req.org.as_str(),IDEMPOTENCY_SCOPE,key,&active).await.map_err(into_problem)?;}
  let view=load_view(tx,&active).await?;

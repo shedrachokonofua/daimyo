@@ -66,6 +66,7 @@ pub async fn acquire_trigger_key(
     now: DateTime<Utc>,
     cooldown_until: Option<DateTime<Utc>>,
 ) -> Result<TriggerKeyAcquire> {
+    let trigger_key = crate::jsonb::text(trigger_key);
     let inserted = sqlx::query(
         r#"
         INSERT INTO workflow_trigger_keys (
@@ -77,7 +78,7 @@ pub async fn acquire_trigger_key(
     )
     .bind(org)
     .bind(workflow)
-    .bind(trigger_key)
+    .bind(trigger_key.as_ref())
     .bind(run_id)
     .bind(now)
     .bind(cooldown_until)
@@ -98,7 +99,7 @@ pub async fn acquire_trigger_key(
     )
     .bind(org)
     .bind(workflow)
-    .bind(trigger_key)
+    .bind(trigger_key.as_ref())
     .fetch_one(&mut *conn)
     .await?;
 
@@ -125,7 +126,7 @@ pub async fn acquire_trigger_key(
     )
     .bind(org)
     .bind(workflow)
-    .bind(trigger_key)
+    .bind(trigger_key.as_ref())
     .bind(run_id)
     .bind(now)
     .bind(cooldown_until)
@@ -161,6 +162,7 @@ pub async fn get(
     workflow: &str,
     trigger_key: &str,
 ) -> Result<Option<WorkflowTriggerKeyRow>> {
+    let trigger_key = crate::jsonb::text(trigger_key);
     let row = sqlx::query_as::<_, WorkflowTriggerKeyRow>(
         r#"
         SELECT org, workflow, trigger_key, active_run_id, last_started_at, cooldown_until
@@ -170,7 +172,7 @@ pub async fn get(
     )
     .bind(org)
     .bind(workflow)
-    .bind(trigger_key)
+    .bind(trigger_key.as_ref())
     .fetch_optional(conn)
     .await?;
     Ok(row)

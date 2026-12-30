@@ -25,8 +25,8 @@ pub async fn set(
         "UPDATE swarms SET roles = $2, roles_principal = $3, updated_at = now() WHERE id = $1",
     )
     .bind(swarm)
-    .bind(roles)
-    .bind(principal)
+    .bind(crate::jsonb::value(roles)?.as_ref())
+    .bind(crate::jsonb::value(principal)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())

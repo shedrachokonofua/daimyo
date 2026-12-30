@@ -158,6 +158,23 @@ fi
 # Off renders no DaemonSet at all.
 [ -z "$(prepull --set prepull.enabled=false)" ] \
   || fail "prepull.enabled=false still renders the DaemonSet"
+# Default updateStrategy rolls every node in parallel so helm --wait does not
+# serialize pulls node by node; overrides work and OnDelete omits rollingUpdate.
+printf '%s\n' "$bare" | grep -Fqx '  updateStrategy:' \
+  || fail "pre-pull DaemonSet omits spec.updateStrategy"
+printf '%s\n' "$bare" | grep -Fqx '    type: RollingUpdate' \
+  || fail "default pre-pull updateStrategy.type is not RollingUpdate"
+printf '%s\n' "$bare" | grep -Eq '^      maxUnavailable: "?100%"?$' \
+  || fail "default pre-pull updateStrategy.rollingUpdate.maxUnavailable is not 100%"
+throttled="$(prepull --set prepull.updateStrategy.rollingUpdate.maxUnavailable=2)"
+printf '%s\n' "$throttled" | grep -Fqx '      maxUnavailable: 2' \
+  || fail "pre-pull ignores prepull.updateStrategy.rollingUpdate.maxUnavailable override"
+on_delete="$(prepull --set prepull.updateStrategy.type=OnDelete)"
+printf '%s\n' "$on_delete" | grep -Fqx '    type: OnDelete' \
+  || fail "pre-pull ignores prepull.updateStrategy.type=OnDelete"
+if printf '%s\n' "$on_delete" | grep -Fq 'rollingUpdate:'; then
+  fail "pre-pull OnDelete strategy still renders rollingUpdate"
+fi
 
 if [ "$failures" -ne 0 ]; then
   printf 'prepull-test: %s failure(s)\n' "$failures" >&2

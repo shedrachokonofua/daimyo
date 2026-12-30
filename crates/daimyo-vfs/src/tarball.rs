@@ -1,10 +1,6 @@
-//! Tar helpers shared by targets and the journal backend.
-//!
-//! Targets exchange plain (uncompressed) tars of workspace-relative paths:
-//! the shape a remote target streams over `exec` (`tar -c` / `tar -x`), and
-//! the shape of a journal state archive before zstd (§8.7).
+//! The tar of a journal state archive, before zstd (§8.7).
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use crate::error::{Result, VfsError};
 use crate::filter::clean_relative;
@@ -85,20 +81,14 @@ pub fn read_tar<R: Read>(reader: R, mut keep: impl FnMut(&str) -> bool) -> Resul
 }
 
 /// Builds a plain tar of files and links.
-pub struct TarWriter {
-    builder: tar::Builder<Vec<u8>>,
+pub struct TarWriter<W: Write> {
+    builder: tar::Builder<W>,
 }
 
-impl Default for TarWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl TarWriter {
-    /// An empty tar.
-    pub fn new() -> TarWriter {
-        let mut builder = tar::Builder::new(Vec::new());
+impl<W: Write> TarWriter<W> {
+    /// An empty tar written to `out`.
+    pub fn new(out: W) -> TarWriter<W> {
+        let mut builder = tar::Builder::new(out);
         builder.mode(tar::HeaderMode::Deterministic);
         TarWriter { builder }
     }
@@ -131,8 +121,8 @@ impl TarWriter {
         }
     }
 
-    /// The finished tar.
-    pub fn finish(self) -> Result<Vec<u8>> {
+    /// Ends the tar and returns what it was written to.
+    pub fn finish(self) -> Result<W> {
         self.builder
             .into_inner()
             .map_err(|e| VfsError::io("finishing a tar", e))
@@ -159,7 +149,7 @@ mod tests {
                 mtime: 7,
             },
         ];
-        let mut writer = TarWriter::new();
+        let mut writer = TarWriter::new(Vec::new());
         for f in &files {
             writer.append(f).unwrap();
         }

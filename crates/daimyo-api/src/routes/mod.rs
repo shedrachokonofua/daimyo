@@ -319,6 +319,10 @@ fn authenticated_routes(
             post(swarms::post_swarm_sandbox_sync),
         )
         .route(
+            "/v1/swarms/{id}/sandbox/tunnel",
+            post(swarms::post_swarm_sandbox_tunnel),
+        )
+        .route(
             "/v1/swarms/{id}/memory-upkeep/{store}",
             axum::routing::put(data_stores::put_swarm_memory_upkeep),
         )

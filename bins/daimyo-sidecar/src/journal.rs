@@ -527,7 +527,7 @@ impl SharedJournal {
             "{}events-{first:012}-{}.jsonl.zst",
             self.sink.prefix, packed.sha256
         );
-        let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
+        let uploaded = put_file(&self.client, &self.sink, &key, &packed).await;
         packed.remove();
         uploaded?;
 
@@ -676,7 +676,7 @@ impl SharedJournal {
             deleted,
         };
         save.stage = SaveStage::Upload;
-        let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
+        let uploaded = put_file(&self.client, &self.sink, &key, &packed).await;
         packed.remove();
         uploaded?;
 
@@ -1129,14 +1129,53 @@ async fn put_object(
     }
 }
 
-/// PUTs one spooled object, streaming it with its precomputed hash and length.
+/// Only the content-addressed event and state objects can be safely replayed
+/// after a lost response. Never replay the mutable manifest here.
 async fn put_file(
     client: &reqwest::Client,
     sink: &JournalSink,
     key: &str,
     packed: &archive::Packed,
-    content_type: &str,
 ) -> Result<(), Error> {
+    let policy = object_store::RetryConfig::default();
+    let started = tokio::time::Instant::now();
+    let mut backoff = policy.backoff.init_backoff;
+    let mut retries = 0;
+    loop {
+        let request = signed_file(sink, key, packed).await?;
+        let (transient, reason) = match client.execute(request).await {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) => {
+                let status = response.status();
+                (
+                    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
+                    format!("returned {status}"),
+                )
+            }
+            Err(error) => (error.is_timeout() || error.is_request(), error.to_string()),
+        };
+        let delay = backoff + crate::jitter(backoff / 4);
+        if !transient
+            || retries >= policy.max_retries
+            || started.elapsed() + delay >= policy.retry_timeout
+        {
+            return Err(Error::Upload(format!("journal PUT {key} {reason}")));
+        }
+        retries += 1;
+        tracing::warn!(%reason, retries, ?delay, "retrying immutable journal upload");
+        tokio::time::sleep(delay).await;
+        backoff = backoff
+            .mul_f64(policy.backoff.base)
+            .min(policy.backoff.max_backoff);
+    }
+}
+
+/// Reopen the spool and sign a fresh request for every attempt.
+async fn signed_file(
+    sink: &JournalSink,
+    key: &str,
+    packed: &archive::Packed,
+) -> Result<reqwest::Request, Error> {
     let file = tokio::fs::File::open(&packed.path)
         .await
         .map_err(|source| Error::Io {
@@ -1145,7 +1184,7 @@ async fn put_file(
         })?;
     // S3 requires the signed payload hash and a known Content-Length, but
     // neither requires retaining the spooled object in memory.
-    let mut request = bare_request(sink, Method::PUT, key, content_type)?;
+    let mut request = bare_request(sink, Method::PUT, key, "application/zstd")?;
     request
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(packed.bytes));
@@ -1153,18 +1192,7 @@ async fn put_file(
     *request.body_mut() = Some(reqwest::Body::wrap_stream(
         tokio_util::io::ReaderStream::new(file),
     ));
-    let response = client
-        .execute(request)
-        .await
-        .map_err(|error| Error::Upload(format!("journal PUT {key}: {error}")))?;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(Error::Upload(format!(
-            "journal PUT {key} returned {}",
-            response.status()
-        )))
-    }
+    Ok(request)
 }
 
 /// One SigV4-signed request against the sink's bucket (§9.1).
@@ -2378,11 +2406,12 @@ mod save_record_tests {
         }
     }
 
-    /// An in-memory S3 that can refuse one kind of PUT.
+    /// An in-memory S3 that can fail a single matching PUT.
     #[derive(Default)]
     struct Store {
         objects: StdMutex<BTreeMap<String, Bytes>>,
-        refuse: StdMutex<Option<&'static str>>,
+        puts: StdMutex<Vec<(String, Bytes)>>,
+        fail_next: StdMutex<Option<(&'static str, std::io::Result<StatusCode>)>>,
         /// Told of a state archive that is then never answered.
         stall: StdMutex<Option<Arc<tokio::sync::Notify>>>,
         /// Advanced by 900 ms when a state archive arrives, after packing.
@@ -2399,7 +2428,7 @@ mod save_record_tests {
                     let store = Arc::clone(&store);
                     let service = service_fn(move |request: Request<Incoming>| {
                         let store = Arc::clone(&store);
-                        async move { Ok::<_, std::convert::Infallible>(store.answer(request).await) }
+                        async move { store.answer(request).await }
                     });
                     tokio::spawn(
                         hyper::server::conn::http1::Builder::new()
@@ -2410,7 +2439,10 @@ mod save_record_tests {
             url.parse().unwrap()
         }
 
-        async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+        async fn answer(
+            &self,
+            request: Request<Incoming>,
+        ) -> std::io::Result<Response<Full<Bytes>>> {
             let method = request.method().clone();
             let path = request.uri().path().to_owned();
             let body = request.into_body().collect().await.unwrap().to_bytes();
@@ -2427,13 +2459,14 @@ mod save_record_tests {
                     stalled.notify_one();
                     std::future::pending::<()>().await;
                 }
-                if self
-                    .refuse
+                self.puts.lock().unwrap().push((path.clone(), body.clone()));
+                if let Some((_, failure)) = self
+                    .fail_next
                     .lock()
                     .unwrap()
-                    .is_some_and(|part| path.contains(part))
+                    .take_if(|(part, _)| path.contains(*part))
                 {
-                    status = StatusCode::FORBIDDEN;
+                    status = failure?;
                 } else {
                     self.objects.lock().unwrap().insert(path, body);
                 }
@@ -2443,10 +2476,10 @@ mod save_record_tests {
                     None => status = StatusCode::NOT_FOUND,
                 }
             }
-            Response::builder()
+            Ok(Response::builder()
                 .status(status)
                 .body(Full::new(answer))
-                .unwrap()
+                .unwrap())
         }
     }
 
@@ -2502,6 +2535,27 @@ mod save_record_tests {
     impl Drop for Pod {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_or_gateway_error_replays_the_same_archive_before_one_manifest_commit() {
+        for failure in [
+            Err(std::io::ErrorKind::ConnectionReset.into()),
+            Ok(StatusCode::BAD_GATEWAY),
+        ] {
+            let pod = Pod::new().await;
+            pod.write("a.txt", "saved");
+            *pod.store.fail_next.lock().unwrap() = Some(("/state/", failure));
+
+            pod.journal.sync().await.unwrap();
+
+            let puts = pod.store.puts.lock().unwrap();
+            assert_eq!(puts.len(), 3);
+            assert!(puts[0].0.contains("/state/"));
+            assert!(!puts[0].1.is_empty());
+            assert_eq!(puts[0], puts[1]);
+            assert!(puts[2].0.ends_with("/manifest.json"));
         }
     }
 
@@ -2587,7 +2641,7 @@ mod save_record_tests {
         for (refused, stage) in [("/state/", "upload"), ("manifest.json", "manifest")] {
             pod.write("a.txt", stage);
             pod.timed(&CPU);
-            *pod.store.refuse.lock().unwrap() = Some(refused);
+            *pod.store.fail_next.lock().unwrap() = Some((refused, Ok(StatusCode::FORBIDDEN)));
 
             let error = pod.journal.sync().await.unwrap_err();
 
@@ -2596,15 +2650,30 @@ mod save_record_tests {
                 "{error:?}"
             );
             let save = log.save();
-            assert_eq!(save["outcome"], "failure", "{save}");
-            assert_eq!(save["failure_stage"], stage, "{save}");
-            assert_eq!(save["save_kind"], "incremental");
-            assert_eq!(save["files_scanned"], 1);
-            assert!(save["bytes_packed"].as_u64().unwrap() > 0, "{save}");
-            assert_eq!(save["duration_us"], 1_300_000, "{save}");
-            assert_eq!(save["cpu_us"], 31_000, "{save}");
-            assert_eq!(save["unavailable_fields"], "[]");
-            assert!(!save.to_string().contains("403"), "{save}");
+            // Only the stage may describe the failure. A timestamp or a byte
+            // count can legitimately contain the digits of the HTTP status.
+            let timestamp = save["timestamp"].as_str().unwrap();
+            chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+            let bytes = save["bytes_packed"].as_u64().unwrap();
+            assert!(bytes > 0, "{save}");
+            assert_eq!(
+                save,
+                json!({
+                    "timestamp": timestamp,
+                    "level": "INFO",
+                    "target": "daimyo_sidecar::measurements",
+                    "event": "workspace_save",
+                    "outcome": "failure",
+                    "failure_stage": stage,
+                    "save_kind": "incremental",
+                    "files_scanned": 1,
+                    "bytes_packed": bytes,
+                    "duration_us": 1_300_000,
+                    "cpu_us": 31_000,
+                    "cpu_scope": "scan_pack_threads",
+                    "unavailable_fields": "[]",
+                })
+            );
             assert_eq!(pod.journal.committed_position(), committed);
             assert_eq!(pod.journal.committed_manifest_sha256(), manifest);
             assert!(pod.journal.manifest_clone().chains[0].increments.is_empty());

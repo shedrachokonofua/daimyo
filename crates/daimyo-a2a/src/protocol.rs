@@ -39,6 +39,8 @@ pub const CODE_INVALID_PARAMS: i64 = -32602;
 pub const CODE_TASK_NOT_FOUND: i64 = -32001;
 /// A2A code: the task is not in a cancelable state.
 pub const CODE_TASK_NOT_CANCELABLE: i64 = -32002;
+/// A2A extension code: the runner is draining and refused a fresh turn.
+pub const CODE_RUNNER_DRAINING: i64 = -32004;
 
 /// Role of a [`Message`] sender.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

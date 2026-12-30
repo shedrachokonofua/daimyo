@@ -4,12 +4,12 @@
 //! molecule's `GrantGit` remote all decide the same two questions from the
 //! same grant fields: which smart-HTTP requests a git grant forwards
 //! ([`route_allows`]), and which ref updates a scoped write grant accepts
-//! ([`GitGrantRule::check_updates`]). Keeping both here means a grant never
+//! ([`GitGrantRule::check_command`]). Keeping both here means a grant never
 //! means one thing on a pod and another on the server.
 
 use crate::crd::GitAccess;
 use crate::git_pattern::{RefPattern, RepoPattern, split_git_path, validate_expected_old_sha};
-use crate::git_receive::{RefUpdate, validate_receive_pack_updates};
+use crate::git_receive::{CommandBlock, PUSH_OPTIONS_REFUSED, validate_receive_pack_updates};
 
 /// The three smart-HTTP endpoints a git grant forwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,19 +91,24 @@ pub struct GitGrantRule {
     pub expected_old_sha: Option<String>,
     /// Require fast-forward updates on the scoped ref.
     pub fast_forward_only: bool,
+    /// Whether Git push options (`push-options` capability on
+    /// `git-receive-pack`) are allowed. Defaults to `true` when omitted.
+    pub allow_push_options: bool,
 }
 
 impl GitGrantRule {
     /// Parses a git grant's fields, refusing the shapes compile and admission
     /// refuse: a ref scope on a read grant, an empty ref list or a scope on a
-    /// namespace pattern, a malformed ref pattern, and an `expectedOldSha`
-    /// that is malformed or not paired with exactly one literal ref.
+    /// namespace pattern, a malformed ref pattern, an `expectedOldSha`
+    /// that is malformed or not paired with exactly one literal ref, and
+    /// `allowPushOptions` on a read grant.
     pub fn parse(
         repo: &str,
         access: GitAccess,
         refs: Option<&[String]>,
         expected_old_sha: Option<&str>,
         fast_forward_only: bool,
+        allow_push_options: Option<bool>,
     ) -> Result<Self, String> {
         let pattern = RepoPattern::parse(repo)?;
         let refs = match refs {
@@ -128,12 +133,16 @@ impl GitGrantRule {
         {
             return Err("git grant has invalid expectedOldSha".to_owned());
         }
+        if allow_push_options.is_some() && access != GitAccess::Write {
+            return Err("git grant allowPushOptions requires write access".to_owned());
+        }
         Ok(Self {
             pattern,
             access,
             refs,
             expected_old_sha: expected_old_sha.map(str::to_owned),
             fast_forward_only,
+            allow_push_options: allow_push_options.unwrap_or(true),
         })
     }
 
@@ -145,6 +154,7 @@ impl GitGrantRule {
             refs,
             expected_old_sha,
             fast_forward_only,
+            allow_push_options,
             ..
         } = grant
         else {
@@ -156,6 +166,7 @@ impl GitGrantRule {
             refs.as_deref(),
             expected_old_sha.as_deref(),
             *fast_forward_only,
+            *allow_push_options,
         ))
     }
 
@@ -164,22 +175,28 @@ impl GitGrantRule {
         self.pattern.matches_repo(request.repo) && !(request.push && self.access == GitAccess::Read)
     }
 
-    /// Whether pushes under this grant must have their ref updates checked.
+    /// Whether pushes under this grant must have their command block checked.
     pub fn is_scoped(&self) -> bool {
-        self.refs.is_some() || self.expected_old_sha.is_some() || self.fast_forward_only
+        self.refs.is_some()
+            || self.expected_old_sha.is_some()
+            || self.fast_forward_only
+            || !self.allow_push_options
     }
 
-    /// Checks the ref updates of one `git-receive-pack` request against this
-    /// grant. `fastForwardOnly` cannot be proven by a proxy that never sees
-    /// the ancestry, so a grant carrying it refuses every push.
-    pub fn check_updates(&self, updates: &[RefUpdate]) -> Result<(), String> {
+    /// Checks one `git-receive-pack` command block against this grant.
+    /// `fastForwardOnly` cannot be proven by a proxy that never sees the
+    /// ancestry, so a grant carrying it refuses every push.
+    pub fn check_command(&self, block: &CommandBlock) -> Result<(), String> {
         if self.fast_forward_only {
             return Err(
                 "git fastForwardOnly cannot be enforced without ancestry verification".to_owned(),
             );
         }
+        if !self.allow_push_options && block.push_options {
+            return Err(PUSH_OPTIONS_REFUSED.to_owned());
+        }
         validate_receive_pack_updates(
-            updates,
+            &block.updates,
             self.refs.as_deref(),
             self.expected_old_sha.as_deref(),
         )
@@ -249,9 +266,11 @@ mod tests {
 
     #[test]
     fn parses_and_enforces_scoped_write_grants() {
+        use crate::git_receive::RefUpdate;
+
         let refs = vec!["refs/heads/cicada/a-1".to_owned()];
-        let rule =
-            GitGrantRule::parse("so/app", GitAccess::Write, Some(&refs), None, false).unwrap();
+        let rule = GitGrantRule::parse("so/app", GitAccess::Write, Some(&refs), None, false, None)
+            .unwrap();
         assert!(rule.is_scoped());
         let ok = RefUpdate {
             old_oid: OLD.into(),
@@ -262,27 +281,67 @@ mod tests {
             refname: "refs/heads/cicada/a-2".into(),
             ..ok.clone()
         };
-        assert!(rule.check_updates(std::slice::from_ref(&ok)).is_ok());
-        assert!(rule.check_updates(&[sibling]).is_err());
+        let cmd = |update: RefUpdate, push_options: bool| CommandBlock {
+            updates: vec![update],
+            push_options,
+        };
+        assert!(rule.check_command(&cmd(ok.clone(), false)).is_ok());
+        assert!(rule.check_command(&cmd(ok.clone(), true)).is_ok());
+        assert!(rule.check_command(&cmd(sibling, false)).is_err());
 
-        let cas =
-            GitGrantRule::parse("so/app", GitAccess::Write, Some(&refs), Some(OLD), false).unwrap();
-        assert!(cas.check_updates(std::slice::from_ref(&ok)).is_ok());
+        let cas = GitGrantRule::parse(
+            "so/app",
+            GitAccess::Write,
+            Some(&refs),
+            Some(OLD),
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(cas.check_command(&cmd(ok.clone(), false)).is_ok());
         let stale = RefUpdate {
             old_oid: NEW.into(),
             ..ok.clone()
         };
-        assert!(cas.check_updates(&[stale]).is_err());
+        assert!(cas.check_command(&cmd(stale, false)).is_err());
 
-        let ff = GitGrantRule::parse("so/app", GitAccess::Write, Some(&refs), None, true).unwrap();
-        assert!(ff.check_updates(&[ok]).is_err());
+        let ff =
+            GitGrantRule::parse("so/app", GitAccess::Write, Some(&refs), None, true, None).unwrap();
+        assert!(ff.check_command(&cmd(ok.clone(), false)).is_err());
+
+        // allowPushOptions: false scopes even an unscoped-ref write grant.
+        let no_opts =
+            GitGrantRule::parse("so/*", GitAccess::Write, None, None, false, Some(false)).unwrap();
+        assert!(no_opts.is_scoped());
+        assert!(no_opts.check_command(&cmd(ok.clone(), false)).is_ok());
+        assert_eq!(
+            no_opts.check_command(&cmd(ok.clone(), true)).unwrap_err(),
+            PUSH_OPTIONS_REFUSED
+        );
+
+        let allow_opts =
+            GitGrantRule::parse("so/*", GitAccess::Write, None, None, false, Some(true)).unwrap();
+        assert!(!allow_opts.is_scoped());
+        assert!(allow_opts.check_command(&cmd(ok, true)).is_ok());
 
         // Shapes compile refuses are refused here too.
-        assert!(GitGrantRule::parse("so/app", GitAccess::Read, Some(&refs), None, false).is_err());
-        assert!(GitGrantRule::parse("so/*", GitAccess::Write, Some(&refs), None, false).is_err());
-        assert!(GitGrantRule::parse("so/app", GitAccess::Write, Some(&[]), None, false).is_err());
-        assert!(GitGrantRule::parse("so/app", GitAccess::Write, None, Some(OLD), false).is_err());
-        let unscoped = GitGrantRule::parse("so/*", GitAccess::Write, None, None, false).unwrap();
+        assert!(
+            GitGrantRule::parse("so/app", GitAccess::Read, Some(&refs), None, false, None).is_err()
+        );
+        assert!(
+            GitGrantRule::parse("so/*", GitAccess::Write, Some(&refs), None, false, None).is_err()
+        );
+        assert!(
+            GitGrantRule::parse("so/app", GitAccess::Write, Some(&[]), None, false, None).is_err()
+        );
+        assert!(
+            GitGrantRule::parse("so/app", GitAccess::Write, None, Some(OLD), false, None).is_err()
+        );
+        assert!(
+            GitGrantRule::parse("so/app", GitAccess::Read, None, None, false, Some(false)).is_err()
+        );
+        let unscoped =
+            GitGrantRule::parse("so/*", GitAccess::Write, None, None, false, None).unwrap();
         assert!(!unscoped.is_scoped());
     }
 }

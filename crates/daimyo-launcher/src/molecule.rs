@@ -31,6 +31,10 @@ use crate::spec::LaunchSpec;
 /// session file routes dispatch on (contract "Handle").
 pub const MOLECULE_RUNTIME: &str = "molecule";
 
+/// Capability token advertised by runners that enforce scoped Git write
+/// grants (`refs`, `expectedOldSha`, `fastForwardOnly`, `allowPushOptions`).
+pub const SCOPED_GIT_WRITES_CAPABILITY: &str = "scoped-git-writes";
+
 /// Connecting to a runner is cluster-local; longer means the pod is gone.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `POST /v1/runs` may restore a workspace or a journal chain (download
@@ -563,7 +567,8 @@ pub enum RunnerError {
     BadBody(String),
 }
 
-/// What a runner answers for a created or found run (`{"bootId","path"}`).
+/// What a runner answers for a created or found run
+/// (`{"bootId","path","capabilities":[...]}`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunInfo {
@@ -572,6 +577,19 @@ pub struct RunInfo {
     pub boot_id: String,
     /// The run's A2A capability path, `/a2a/<workload>/<secret>`.
     pub path: String,
+    /// Capabilities advertised by this runner process (empty on legacy
+    /// runners that predate capability advertisement).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl RunInfo {
+    /// Whether this runner advertises `scoped-git-writes` enforcement.
+    pub fn supports_scoped_git(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|cap| cap == SCOPED_GIT_WRITES_CAPABILITY)
+    }
 }
 
 /// The runner process's unauthenticated health response.
@@ -1069,9 +1087,9 @@ impl Backend for MoleculeBackend {
         handle: &Handle,
         grants: &GrantsFile,
     ) -> Result<(), LaunchError> {
-        if grants.has_scoped_git_write() {
-            return Err(LaunchError::Molecule(
-                "scoped git write grants are unsupported on molecule runtime".to_owned(),
+        if grants.has_scoped_git_write() && !self.sidecar_supports_scoped_git(handle).await? {
+            return Err(LaunchError::Handle(
+                "molecule runner does not advertise scoped-git-writes".to_owned(),
             ));
         }
         let handle = MoleculeHandle::from_json(&handle.0)?;
@@ -1086,8 +1104,14 @@ impl Backend for MoleculeBackend {
             })
     }
 
-    async fn sidecar_supports_scoped_git(&self, _handle: &Handle) -> Result<bool, LaunchError> {
-        Ok(false)
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        let handle = MoleculeHandle::from_json(&handle.0)?;
+        let base = handle.runner_url()?;
+        match self.runners.get_run(&base, &handle.task).await {
+            Ok(info) if info.boot_id == handle.boot_id => Ok(info.supports_scoped_git()),
+            Ok(_) | Err(RunnerError::NotFound(_)) => Err(gone(&handle.task)),
+            Err(error) => Err(LaunchError::Molecule(error.to_string())),
+        }
     }
 
     async fn fetch_inputs(&self, handle: &Handle, files: &Value) -> Result<(), LaunchError> {

@@ -11,9 +11,10 @@ Durable traps for autonomous and interactive agents (this repo has no root `AGEN
 - Reach CI `services:` (`postgres`, `minio`) by their `alias` hostname, never loopback.
 - NATS JetStream runs inside the test job (`127.0.0.1:4222`, monitor `:8222`), not as a service container (the service container intermittently failed to start).
 - Non-shell CI images (e.g., `ci-oci`) require `entrypoint: [""]`. Keep protected image/publish jobs gated by `protected_rules` (default branch/tags), never unprotected MR jobs.
-- CI sets `RUST_TEST_THREADS=2` because runner pods have 2 CPUs and wider concurrency starves lease renewals.
+- Native CI caps workspace tests at two workers and engine tests at four. `scripts/ci-libtest-threads.sh` honors smaller runner and user limits. Check the job's `libtest threads` line.
+- For an unchanged MR checkout, ask `ci_status` for the full SHA, MR IID and `jobs_page=1`. A passing `pilot:dagger-1` covers only budgets and canary. `pilot:dagger-1:workspace` reports a separate nextest run. Check the required jobs independently and rerun affected checks after local edits.
 - Before workspace tests, run `psql "$DAIMYO_TEST_DATABASE_URL" -f deploy/dev/initdb.sql` so API/engine roles exist, and ensure the `s3://daimyo-dev` bucket exists.
-- `scripts/ci-cargo.sh` reuses a locked per-`(project, protected, job)` cache slot in `$TMPDIR` because `/ci/builds` is a fresh `emptyDir` with new mtimes.
+- The heavy Rust jobs use `.cargo-slot` from `.gitlab/ci/rust.yml`. MR slots live under `/ci/tmp`, protected slots under `/var/cache/cargo`. Check for `Rust cache enabled` or the fallback reason before attributing a speedup to reuse.
 
 ## Database, RLS & Migrations
 - `crates/daimyo-store/migrations/` is append-only; check the highest migration number on `origin/main` before adding one. Keep migrations additive for older servers during rollout.

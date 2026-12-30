@@ -14,9 +14,9 @@ use axum::{Json, Router};
 use daimyo_a2a::server::{LagPolicy, decode_params, json_rpc, live_stream, parse_rpc_request, sse};
 use daimyo_a2a::{
     AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_METHOD_NOT_FOUND,
-    CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError, JsonRpcResponse,
-    METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE,
-    MessageSendParams, StreamResult, TaskIdParams, TaskQueryParams,
+    CODE_RUNNER_DRAINING, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError,
+    JsonRpcResponse, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET,
+    METHOD_TASKS_RESUBSCRIBE, MessageSendParams, StreamResult, TaskIdParams, TaskQueryParams,
 };
 use daimyo_launcher::LaunchSpec;
 use daimyo_types::grants::GrantsFile;
@@ -131,6 +131,7 @@ fn located(app: &App, run: &Run) -> Json<Value> {
     Json(json!({
         "bootId": app.pool.boot_id,
         "path": format!("/a2a/{}/{}", run.workload, run.secret),
+        "capabilities": [daimyo_launcher::SCOPED_GIT_WRITES_CAPABILITY],
     }))
 }
 
@@ -401,6 +402,7 @@ enum Reply {
 enum RpcError {
     OkStatus(JsonRpcError),
     Conflict(JsonRpcError),
+    ServiceUnavailable(JsonRpcError),
 }
 
 impl From<JsonRpcError> for RpcError {
@@ -505,6 +507,11 @@ async fn rpc(
             Json(JsonRpcResponse::<Value>::failure(id, error)),
         )
             .into_response(),
+        Err(RpcError::ServiceUnavailable(error)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(JsonRpcResponse::<Value>::failure(id, error)),
+        )
+            .into_response(),
     }
 }
 
@@ -594,6 +601,11 @@ fn task_error(error: RunError) -> RpcError {
             -32003,
             "task is not steerable for this operation",
         )),
+        RunError::Draining => RpcError::ServiceUnavailable(JsonRpcError {
+            code: CODE_RUNNER_DRAINING,
+            message: "the runner is draining and not accepting new turns".to_owned(),
+            data: Some(json!({ "reason": "draining" })),
+        }),
         RunError::Conflict(message) => {
             RpcError::Conflict(JsonRpcError::new(CODE_INVALID_PARAMS, message))
         }
@@ -873,5 +885,204 @@ mod tests {
             err_json["error"]["code"].as_i64(),
             Some(CODE_INVALID_PARAMS)
         );
+    }
+
+    #[tokio::test]
+    async fn draining_rejects_fresh_turn_but_preserves_duplicate_stream_cancel_and_delete() {
+        let tmp = TempDir::new("drain-rpc");
+        let (app, image) = test_app(&tmp);
+        let run = app.pool.create(test_spec(&image)).await.unwrap();
+        let workload = run.workload.clone();
+        let a2a_path = format!("/a2a/{}/{}", run.workload, run.secret);
+        let svc = router(app.clone());
+
+        let task_id = daimyo_types::ids::TaskId::generate();
+        let revision = daimyo_types::ids::RevisionId::from_number(1).unwrap();
+        let deadline = chrono::Utc::now() + chrono::TimeDelta::minutes(5);
+        let make_msg = |msg_id: &str, text: &str| {
+            let tm = daimyo_types::contract::TaskMessage {
+                operation: daimyo_types::ids::OperationName::new("chat").unwrap(),
+                input: json!({ "prompt": text }),
+                task: daimyo_types::contract::TaskContext {
+                    id: task_id.clone(),
+                    org: daimyo_types::ids::OrgName::new("personal").unwrap(),
+                    project: daimyo_types::ids::ProjectName::new("proj").unwrap(),
+                    agent: daimyo_types::ids::AgentName::new("orion").unwrap(),
+                    revision: revision.clone(),
+                    config_version: 1,
+                    deadline,
+                    trigger: daimyo_types::task::TriggerInfo::new(
+                        daimyo_types::task::TriggerKind::Api,
+                        "user",
+                    ),
+                    session: None,
+                    resume: None,
+                    model: None,
+                    reasoning_effort: None,
+                    attribution: std::collections::BTreeMap::new(),
+                },
+            };
+            daimyo_a2a::Message::user_data(msg_id, &tm).unwrap()
+        };
+        let send_rpc = |body: Value| {
+            let svc = svc.clone();
+            let uri = a2a_path.clone();
+            async move {
+                svc.oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_string(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Pre-populate an active task as if it were admitted before drain started.
+        let existing_msg = make_msg("deliv-existing", "in-flight");
+        let existing_data = existing_msg
+            .parts
+            .iter()
+            .find_map(daimyo_a2a::Part::data_value)
+            .unwrap()
+            .clone();
+        let existing_hash = crate::run::canonical_json_hash(&Value::Object(existing_data));
+        let (active_id, cancel_rx) = run
+            .insert_active_test_task("deliv-existing", existing_hash)
+            .await;
+
+        app.pool.begin_drain();
+
+        // 1. Fresh turn on existing run is atomically rejected with 503 + typed draining code.
+        let fresh_msg = make_msg("deliv-fresh", "new turn");
+        let fresh_resp = send_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": METHOD_MESSAGE_STREAM,
+            "params": { "message": fresh_msg }
+        }))
+        .await;
+        assert_eq!(fresh_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let fresh_body = axum::body::to_bytes(fresh_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let fresh_json: Value = serde_json::from_slice(&fresh_body).unwrap();
+        assert_eq!(
+            fresh_json["error"]["code"].as_i64(),
+            Some(super::CODE_RUNNER_DRAINING)
+        );
+        assert_eq!(fresh_json["error"]["data"]["reason"], "draining");
+
+        // 2. Duplicate delivery lookup still replays even while draining.
+        let dup_resp = send_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": METHOD_MESSAGE_STREAM,
+            "params": { "message": existing_msg }
+        }))
+        .await;
+        assert_eq!(dup_resp.status(), StatusCode::OK);
+        let (dup_events, dup_live) = run.start_turn(existing_msg).await.unwrap();
+        assert!(!dup_events.is_empty());
+        assert!(dup_live.is_some());
+
+        // 3. Streaming (`tasks/resubscribe`) and reads (`tasks/get`) still succeed while draining.
+        let (resub_events, resub_live) = run.resubscribe(&active_id).await.unwrap();
+        assert!(!resub_events.is_empty());
+        assert!(resub_live.is_some());
+        let get_resp = send_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": daimyo_a2a::METHOD_TASKS_GET,
+            "params": { "id": active_id }
+        }))
+        .await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_body = axum::body::to_bytes(get_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let get_json: Value = serde_json::from_slice(&get_body).unwrap();
+        assert_eq!(get_json["result"]["id"], active_id);
+
+        // 4. Cancellation (`tasks/cancel`) still succeeds and signals the running task.
+        let cancel_resp = send_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": daimyo_a2a::METHOD_TASKS_CANCEL,
+            "params": { "id": active_id }
+        }))
+        .await;
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        assert!(*cancel_rx.borrow(), "tasks/cancel must signal cancel watch");
+
+        // 5. Cleanup (`DELETE /v1/runs/{workload}`) still succeeds while draining.
+        let del_resp = svc
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/v1/runs/{workload}"))
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+        assert!(app.pool.get(&workload).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_responses_advertise_scoped_git_writes_capability() {
+        let tmp = TempDir::new("capabilities");
+        let (app, image) = test_app(&tmp);
+        let spec = test_spec(&image);
+        let workload = spec.target.workload.to_string();
+        let svc = router(app);
+
+        let create_resp = svc
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/runs")
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&spec).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = axum::body::to_bytes(create_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let created: daimyo_launcher::RunInfo = serde_json::from_slice(&created_bytes).unwrap();
+        assert!(created.supports_scoped_git());
+        assert_eq!(
+            created.capabilities,
+            vec![daimyo_launcher::SCOPED_GIT_WRITES_CAPABILITY.to_owned()]
+        );
+
+        let get_resp = svc
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/runs/{workload}"))
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let located_bytes = axum::body::to_bytes(get_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let located: daimyo_launcher::RunInfo = serde_json::from_slice(&located_bytes).unwrap();
+        assert!(located.supports_scoped_git());
+        assert_eq!(located.capabilities, created.capabilities);
     }
 }

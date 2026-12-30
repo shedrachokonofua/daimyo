@@ -22,9 +22,14 @@
 //!
 //! A snapshot uploads one increment holding only the files whose content,
 //! mode or link target changed (content-compared, not mtime), so unchanged
-//! files, `.git` objects included, are stored once per chain. After
+//! files, `.git` objects included, are stored once per chain. After about
 //! [`COMPACT_AFTER`] increments the next snapshot writes a fresh base, which
 //! bounds what a materialization downloads.
+//!
+//! Bodies pass through memory, so what one snapshot or sync holds must not
+//! grow with the workspace: each archive takes at most [`ARCHIVE_BYTES`] of
+//! them, a larger version is a base and more increments, and all transfers
+//! of the process share [`BODIES`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -35,12 +40,13 @@ use daimyo_archive::ObjectStores;
 use daimyo_archive::journal::{COMPACT_AFTER, Chain, Manifest, StateObject};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::backend::{BackendProfile, Features, Snapshot, SyncReport, WorkspaceBackend};
 use crate::error::{Result, VfsError};
-use crate::filter::Filter;
+use crate::filter::{CACHE_TAG_SIGNATURE, Filter};
 use crate::tarball::{TarFile, TarWriter, read_tar};
-use crate::target::MaterializationTarget;
+use crate::target::{MaterializationTarget, TargetTree};
 use crate::version::{
     Diff, FileIndex, FileKind, IndexEntry, RECORD_FORMAT, VersionId, VersionRecord, diff_indexes,
     diff_metas, sha256_hex,
@@ -51,6 +57,17 @@ pub const DEFAULT_PREFIX: &str = "vfs/";
 
 /// Version records kept in memory before the cache is cleared.
 const RECORD_CACHE: usize = 256;
+
+/// The most file bytes one archive, and one read or write of a target,
+/// carries; a larger file goes alone.
+pub const ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// MiB of file bodies all snapshots and syncs of this process hold at once.
+const BODIES_MIB: u32 = 256;
+static BODIES: Semaphore = Semaphore::const_new(BODIES_MIB as usize);
+
+/// The largest file that may be a cache tag, so checking one is cheap.
+const CACHE_TAG_MAX: u64 = 4096;
 
 /// zstd level of the archives (the sidecar journal's).
 const ZSTD_LEVEL: i32 = 3;
@@ -213,13 +230,14 @@ impl JournalBackend {
         files: &[TarFile],
         deleted: Vec<String>,
     ) -> Result<(StateObject, u64)> {
-        let mut writer = TarWriter::new();
+        let zstd = |e| VfsError::io("compressing an archive", e);
+        let mut writer = TarWriter::new(
+            zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL).map_err(zstd)?,
+        );
         for file in files {
             writer.append(file)?;
         }
-        let tar = writer.finish()?;
-        let compressed = zstd::encode_all(tar.as_slice(), ZSTD_LEVEL)
-            .map_err(|e| VfsError::io("compressing an archive", e))?;
+        let compressed = writer.finish()?.finish().map_err(zstd)?;
         let sha256 = sha256_hex(&compressed);
         let key = self.object_key(&sha256);
         let bytes = compressed.len() as u64;
@@ -235,6 +253,59 @@ impl JournalBackend {
             uploaded,
         ))
     }
+}
+
+/// Room for `bytes` of file bodies among all transfers; a file larger than
+/// all of it waits to be the only one.
+async fn room(bytes: u64) -> SemaphorePermit<'static> {
+    let mib = u32::try_from(bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
+    BODIES
+        .acquire_many(mib.clamp(1, BODIES_MIB))
+        .await
+        .expect("never closed")
+}
+
+/// Cuts `paths` into runs of at most [`ARCHIVE_BYTES`] by `size`, each with
+/// its total.
+fn runs(paths: Vec<String>, size: impl Fn(&str) -> u64) -> Vec<(u64, Vec<String>)> {
+    let mut runs: Vec<(u64, Vec<String>)> = Vec::new();
+    for path in paths {
+        let bytes = size(&path);
+        match runs.last_mut() {
+            Some((total, run)) if total.saturating_add(bytes) <= ARCHIVE_BYTES => {
+                *total += bytes;
+                run.push(path);
+            }
+            _ => runs.push((bytes, vec![path])),
+        }
+    }
+    runs
+}
+
+/// What `filter` covers in `target`: its scan without tagged caches.
+async fn covered(target: &dyn MaterializationTarget, filter: &Filter) -> Result<TargetTree> {
+    let mut tree = target.scan(filter).await?;
+    let tags: Vec<String> = tree
+        .iter()
+        .filter(|(path, meta)| {
+            meta.kind == FileKind::File
+                && meta.size <= CACHE_TAG_MAX
+                && filter.cache_tagged_by(path).is_some()
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    for (bytes, tags) in runs(tags, |path| tree.get(path).map_or(0, |m| m.size)) {
+        let _room = room(bytes).await;
+        for tag in target.read(tags).await? {
+            if tag.body.starts_with(CACHE_TAG_SIGNATURE)
+                && let Some(dir) = filter.cache_tagged_by(&tag.path)
+            {
+                let below = format!("{dir}/");
+                tree.retain(|path, _| !path.starts_with(&below));
+            }
+        }
+    }
+    Ok(tree)
 }
 
 fn decoder<'a>(bytes: &'a [u8], key: &str) -> Result<impl std::io::Read + 'a> {
@@ -282,7 +353,7 @@ impl WorkspaceBackend for JournalBackend {
         let base_record = self.record_or_empty(base).await?;
         let empty = FileIndex::new();
         let base_files = base_record.as_ref().map_or(&empty, |r| &r.files);
-        let tree = source.scan(filter).await?;
+        let tree = covered(source, filter).await?;
         let scanned = diff_metas(base_files.iter().map(|(p, e)| (p, &e.meta)), tree.iter());
         if let Some(base) = base
             && scanned.is_empty()
@@ -295,9 +366,12 @@ impl WorkspaceBackend for JournalBackend {
         }
         // A fresh base when there is nothing to build on or the chain is
         // long enough to compact; otherwise an increment of what changed.
+        // A fresh base may itself take two archives per ARCHIVE_BYTES.
+        let total: u64 = tree.values().map(|meta| meta.size).sum();
+        let spread = usize::try_from(2 * (total / ARCHIVE_BYTES)).unwrap_or(usize::MAX);
         let full = base_record
             .as_ref()
-            .is_none_or(|r| r.chain.increments.len() >= COMPACT_AFTER);
+            .is_none_or(|r| r.chain.increments.len() >= COMPACT_AFTER.saturating_add(spread));
         let mut wanted: Vec<String> = if full {
             tree.keys().cloned().collect()
         } else {
@@ -310,87 +384,85 @@ impl WorkspaceBackend for JournalBackend {
         };
         // Sorted, so equal content packs to equal bytes and one key.
         wanted.sort_unstable();
-        // The archive is built from what the source returns now, and the
-        // index from the same bytes, so a file edited between the scan and
-        // the read is recorded as archived, never as scanned.
-        let wanted_set: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
-        let read = source.read(wanted.clone()).await?;
-        let files: Vec<TarFile> = read_tar(read.as_slice(), |p| wanted_set.contains(p))?;
-        let read_paths: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-
+        // A replay extracts an archive before applying its deletions, so a
+        // deletion nesting with a written path (`a` became `a/b`, or the
+        // reverse) goes first, in an archive of its own.
         let mut uploaded = 0;
-        let mut index;
-        let chain;
-        if full {
-            let (object, up) = self.store_archive(&files, Vec::new()).await?;
-            uploaded += up;
-            index = FileIndex::new();
-            for file in &files {
-                index.insert(
-                    file.path.clone(),
-                    IndexEntry {
-                        meta: file.meta.clone(),
-                        object: object.key.clone(),
-                    },
-                );
-            }
-            chain = Chain {
-                generation: base_record
-                    .as_ref()
-                    .map_or(1, |r| r.chain.generation.saturating_add(1)),
-                base: object,
-                increments: Vec::new(),
-            };
+        let mut objects: Vec<StateObject> = Vec::new();
+        let mut index = if full {
+            FileIndex::new()
         } else {
-            let record = base_record.as_ref().expect("an increment has a base");
-            index = record.files.clone();
-            // Deleted: gone at the scan, or gone by the read.
-            let mut deleted: Vec<String> =
-                scanned
-                    .removed
-                    .iter()
-                    .chain(wanted.iter().filter(|p| {
-                        !read_paths.contains(p.as_str()) && record.files.contains_key(*p)
-                    }))
-                    .cloned()
-                    .collect();
-            deleted.sort_unstable();
-            deleted.dedup();
+            base_files.clone()
+        };
+        let mut deleted: Vec<String> = Vec::new();
+        if !full {
+            deleted.clone_from(&scanned.removed);
             for path in &deleted {
                 index.remove(path);
             }
-            let mut increments = record.chain.increments.clone();
-            // A replay extracts an increment before applying its deletions,
-            // so a deletion nesting with a written path (`a` became `a/b`,
-            // or the reverse) goes first, in an archive of its own.
-            let split = deleted
-                .iter()
-                .any(|d| files.iter().any(|f| nests(d, &f.path)));
-            if split && !files.is_empty() {
+            if deleted.iter().any(|d| wanted.iter().any(|w| nests(d, w))) {
                 let (object, up) = self
                     .store_archive(&[], std::mem::take(&mut deleted))
                     .await?;
                 uploaded += up;
-                increments.push(object);
+                objects.push(object);
             }
-            let (object, up) = self.store_archive(&files, deleted).await?;
+        }
+        // Each archive is built from what the source returns now, and the
+        // index from the same bytes, so a file edited between the scan and
+        // the read is recorded as archived, never as scanned.
+        for (bytes, run) in runs(wanted, |path| tree.get(path).map_or(0, |m| m.size)) {
+            let _room = room(bytes).await;
+            let mut files = source.read(run.clone()).await?;
+            files.retain(|file| run.binary_search(&file.path).is_ok());
+            let read: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            // Gone by the read.
+            for path in run.iter().filter(|p| !read.contains(p.as_str())) {
+                if index.remove(path).is_some() {
+                    deleted.push(path.clone());
+                }
+            }
+            if files.is_empty() {
+                continue;
+            }
+            let (object, up) = self.store_archive(&files, Vec::new()).await?;
             uploaded += up;
-            for file in &files {
+            for file in files {
                 index.insert(
-                    file.path.clone(),
+                    file.path,
                     IndexEntry {
-                        meta: file.meta.clone(),
+                        meta: file.meta,
                         object: object.key.clone(),
                     },
                 );
             }
-            increments.push(object);
-            chain = Chain {
-                generation: record.chain.generation,
-                base: record.chain.base.clone(),
-                increments,
-            };
+            objects.push(object);
         }
+        if !deleted.is_empty() || objects.is_empty() {
+            deleted.sort_unstable();
+            match objects.last_mut() {
+                Some(last) if last.deleted.is_empty() => last.deleted = deleted,
+                _ => {
+                    let (object, up) = self.store_archive(&[], deleted).await?;
+                    uploaded += up;
+                    objects.push(object);
+                }
+            }
+        }
+        let chain = match base_record.as_ref().filter(|_| !full) {
+            Some(record) => {
+                let mut chain = record.chain.clone();
+                chain.increments.append(&mut objects);
+                chain
+            }
+            None => Chain {
+                generation: base_record
+                    .as_ref()
+                    .map_or(1, |r| r.chain.generation.saturating_add(1)),
+                base: objects.remove(0),
+                increments: objects,
+            },
+        };
         let diff = diff_indexes(base_files, &index);
         let record = VersionRecord {
             format: RECORD_FORMAT,
@@ -415,7 +487,7 @@ impl WorkspaceBackend for JournalBackend {
         let record = self.record_or_empty(version).await?;
         let empty = FileIndex::new();
         let files = record.as_ref().map_or(&empty, |r| &r.files);
-        let tree = target.scan(filter).await?;
+        let tree = covered(target, filter).await?;
         let mut report = SyncReport::default();
         let mut by_object: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for (path, entry) in files {
@@ -448,28 +520,35 @@ impl WorkspaceBackend for JournalBackend {
                 key: key.to_owned(),
                 detail: "an index entry names an archive outside the chain".into(),
             })?;
+            let size = |path: &str| files.get(path).map_or(0, |e| e.meta.size);
+            let wanted = paths.into_iter().map(str::to_owned).collect();
+            // One run, except for an archive from before ARCHIVE_BYTES.
+            let runs = runs(wanted, size);
+            let most = runs.iter().map(|(bytes, _)| *bytes).max().unwrap_or(0);
+            let _room = room(most).await;
             let bytes = self.load_object(object).await?;
             report.downloaded_bytes += bytes.len() as u64;
-            let mut writer = TarWriter::new();
-            let mut found = 0;
-            for file in read_tar(decoder(&bytes, key)?, |p| paths.contains(p))? {
-                if files.get(&file.path).map(|e| &e.meta) != Some(&file.meta) {
+            for (_, run) in runs {
+                let found = read_tar(decoder(&bytes, key)?, |p| {
+                    run.binary_search_by(|r| r.as_str().cmp(p)).is_ok()
+                })?;
+                for file in &found {
+                    if files.get(&file.path).map(|e| &e.meta) != Some(&file.meta) {
+                        return Err(VfsError::Corrupt {
+                            key: key.to_owned(),
+                            detail: format!("{} does not match the version index", file.path),
+                        });
+                    }
+                }
+                if found.len() != run.len() {
                     return Err(VfsError::Corrupt {
                         key: key.to_owned(),
-                        detail: format!("{} does not match the version index", file.path),
+                        detail: "the archive lacks files the version index places in it".into(),
                     });
                 }
-                writer.append(&file)?;
-                report.written.push(file.path);
-                found += 1;
+                target.write(found).await?;
+                report.written.extend(run);
             }
-            if found != paths.len() {
-                return Err(VfsError::Corrupt {
-                    key: key.to_owned(),
-                    detail: "the archive lacks files the version index places in it".into(),
-                });
-            }
-            target.write(writer.finish()?).await?;
         }
         report.written.sort_unstable();
         Ok(report)

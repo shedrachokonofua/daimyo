@@ -123,34 +123,61 @@ pub(super) async fn pump_locked(
         serde_json::from_value(instance.principal.clone()).map_err(internal)?;
     let ceiling: Capabilities =
         serde_json::from_value(instance.ceiling.clone()).map_err(internal)?;
-    let rows = machines::pending(conn, &instance.id, PENDING_LIMIT)
-        .await
-        .map_err(unavailable)?;
-    let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PENDING_LIMIT;
-    let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
-    resolve_wakes(deps, conn, &instance, &mut items).await?;
-    let host = HostContext {
-        now: Utc::now(),
-        ceiling,
-    };
-    let decisions = match daimyo_machine::settle(&def, &snap, &items, &host, MAX_STEPS) {
-        Ok(decisions) => decisions,
-        Err(err) => {
-            warn!(instance = %instance.id, error = %err, "machine evaluation failed");
-            if def.supervised() {
-                daimyo_store::supervision::fault(conn, &instance.id, "evaluation", None)
+    let mut after_seq: i64 = 0;
+    let mut skipped_prefix = false;
+    let (decisions, full) = loop {
+        let rows = machines::pending_after(conn, &instance.id, after_seq, PENDING_LIMIT)
+            .await
+            .map_err(unavailable)?;
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PENDING_LIMIT;
+        let last_seq = rows.last().map(|r| r.seq);
+        let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
+        resolve_wakes(deps, conn, &instance, &mut items).await?;
+        let host = HostContext {
+            now: Utc::now(),
+            ceiling: ceiling.clone(),
+        };
+        let decisions = match daimyo_machine::settle(&def, &snap, &items, &host, MAX_STEPS) {
+            Ok(decisions) => decisions,
+            Err(err) => {
+                warn!(instance = %instance.id, error = %err, "machine evaluation failed");
+                if def.supervised() {
+                    daimyo_store::supervision::fault(conn, &instance.id, "evaluation", None)
+                        .await
+                        .map_err(unavailable)?;
+                    return Ok(out);
+                }
+                machines::fail(conn, &instance.id, &err)
                     .await
                     .map_err(unavailable)?;
+                cancel_for(conn, &instance.id, "machine_failed").await?;
                 return Ok(out);
             }
-            machines::fail(conn, &instance.id, &err)
-                .await
-                .map_err(unavailable)?;
-            cancel_for(conn, &instance.id, "machine_failed").await?;
-            return Ok(out);
+        };
+        if !decisions.is_empty() || !full {
+            break (decisions, full);
         }
+        let Some(next) = last_seq else {
+            break (decisions, false);
+        };
+        // Older parked items filled this page without producing a decision;
+        // advance past them so later runnable events are never starved or
+        // livelocked behind PENDING_LIMIT.
+        skipped_prefix = true;
+        after_seq = next;
     };
-    let saturated = decisions.len() >= MAX_STEPS;
+    // Consume this wake under the instance lock, before applying any decisions.
+    // A grant or other delivery during apply sets a fresh wake. No later
+    // decision may erase it. Only a bounded pass needs a follow-up on its own.
+    if !decisions.is_empty() && (skipped_prefix || full || decisions.len() >= MAX_STEPS) {
+        machines::flag(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+    } else {
+        machines::clear_pump(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+    }
     for decision in &decisions {
         if def.supervised() {
             // A local refusal must not leave a half-applied journal, a turn
@@ -205,15 +232,6 @@ pub(super) async fn pump_locked(
         )
         .await?;
     }
-    if full || saturated {
-        machines::flag(conn, &instance.id)
-            .await
-            .map_err(unavailable)?;
-    } else if decisions.is_empty() {
-        machines::clear_pump(conn, &instance.id)
-            .await
-            .map_err(unavailable)?;
-    }
     Ok(out)
 }
 
@@ -251,6 +269,155 @@ pub(super) fn in_transaction_always(effect: &Effect) -> bool {
             | Effect::Failed { .. }
             | Effect::StoreWrite { .. }
     )
+}
+
+/// Whether a destination state still needs a pending turn started in the
+/// previous state. A bare discard handler (no `to`, `assign`, or `actions`)
+/// does not keep the turn.
+fn keeps_pending_turn(state: &daimyo_types::machine::StateDef) -> bool {
+    state.on.iter().any(|h| {
+        h.event.kind == EventKind::TurnEnded
+            && (h.to.is_some() || !h.assign.is_empty() || !h.actions.is_empty())
+    })
+}
+
+/// Cancels every never-started turn requested by `instance` before the current
+/// decision using `tasks::request_cancel`, leaving running/started turns intact.
+/// Keeps `turn_task` and `snapshot.turnInFlight` consistent with what remains:
+/// points `turn_task` at a still-running turn if one exists, keeps `turnInFlight`
+/// true when the same decision issues a new turn, and otherwise clears
+/// `snapshot.turnInFlight` to `false`.
+async fn withdraw_unneeded_turns(
+    conn: &mut PgConnection,
+    instance: &mut InstanceRow,
+    session_id: &str,
+    from: &str,
+    to: &str,
+    decision_issues_turn: bool,
+) -> Result<(), Problem> {
+    let key_prefix = format!("machine:{}:", instance.id);
+    let old_turn_task = instance.turn_task.clone();
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT t.id
+         FROM tasks t
+         WHERE t.session_id = $1
+           AND t.ended_at IS NULL
+           AND t.state = 'pending'
+           AND NOT t.cancel_requested
+           AND (
+               t.id = $2
+               OR EXISTS (
+                   SELECT 1 FROM idempotency_keys k
+                   WHERE k.org_id = t.org_id
+                     AND k.resource_id = t.id
+                     AND left(k.key, length($3)) = $3
+               )
+               OR EXISTS (
+                   SELECT 1 FROM machine_turn_attempts a
+                   WHERE a.task_id = t.id AND a.instance_id = $4
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM leases l
+               WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+           )
+         ORDER BY t.created_at, t.id",
+    )
+    .bind(session_id)
+    .bind(old_turn_task.as_deref())
+    .bind(&key_prefix)
+    .bind(&instance.id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(unavailable)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let message = format!("withdrawn on state exit {from} -> {to}");
+    let mut cleared_pointer = false;
+    for task_id in &pending {
+        let tid: daimyo_types::ids::TaskId = task_id.parse().map_err(internal)?;
+        daimyo_store::tasks::set_cancel_message(conn, &tid, &message)
+            .await
+            .map_err(unavailable)?;
+        daimyo_store::tasks::request_cancel(conn, &tid)
+            .await
+            .map_err(unavailable)?;
+        tracing::info!(
+            instance = %instance.id,
+            task = %task_id,
+            fromState = %from,
+            toState = %to,
+            "machine turn withdrawn"
+        );
+        if instance.turn_task.as_deref() == Some(task_id.as_str()) {
+            cleared_pointer = true;
+        }
+    }
+    if cleared_pointer {
+        let remaining_running: Option<String> = sqlx::query_scalar(
+            "SELECT t.id
+             FROM tasks t
+             WHERE t.session_id = $1
+               AND t.ended_at IS NULL
+               AND (
+                   t.state IN ('admitted', 'starting', 'running')
+                   OR EXISTS (
+                       SELECT 1 FROM leases l
+                       WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+                   )
+               )
+               AND (
+                   t.id = $2
+                   OR EXISTS (
+                       SELECT 1 FROM idempotency_keys k
+                       WHERE k.org_id = t.org_id
+                         AND k.resource_id = t.id
+                         AND left(k.key, length($3)) = $3
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM machine_turn_attempts a
+                       WHERE a.task_id = t.id AND a.instance_id = $4
+                   )
+               )
+             ORDER BY t.created_at DESC, t.id DESC
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(old_turn_task.as_deref())
+        .bind(&key_prefix)
+        .bind(&instance.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(unavailable)?;
+        if let Some(running_id) = remaining_running {
+            machines::set_turn_task(conn, &instance.id, Some(&running_id))
+                .await
+                .map_err(unavailable)?;
+            instance.turn_task = Some(running_id);
+        } else {
+            machines::set_turn_task(conn, &instance.id, None)
+                .await
+                .map_err(unavailable)?;
+            instance.turn_task = None;
+            if !decision_issues_turn {
+                sqlx::query(
+                    "UPDATE machine_instances
+                     SET snapshot = jsonb_set(snapshot, '{turnInFlight}', 'false'::jsonb, true)
+                     WHERE id = $1",
+                )
+                .bind(&instance.id)
+                .execute(&mut *conn)
+                .await
+                .map_err(unavailable)?;
+                instance.snapshot["turnInFlight"] = json!(false);
+            }
+        }
+    }
+    daimyo_store::log_wake::notify_work(conn, "sessions")
+        .await
+        .map_err(unavailable)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -365,7 +532,13 @@ pub(super) async fn apply_decision(
             .iter()
             .find(|s| s.status.as_str() == "dead_letter")
     {
-        daimyo_store::supervision::fault(conn, &instance.id, "deadLetter", Some(&item.id))
+        let cause = item
+            .cause
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(internal)?;
+        daimyo_store::supervision::dead_letter(conn, &instance.id, &item.id, cause.as_ref())
             .await
             .map_err(unavailable)?;
         instance.status = "faulted".into();
@@ -373,6 +546,41 @@ pub(super) async fn apply_decision(
     }
 
     let mut extra = Outbox { seq };
+    // Withdraw never-started turns requested before this decision when leaving
+    // a state visit whose destination does not keep them, or when the machine
+    // fails. Runs before the decision's own effects so a turn issued by this
+    // decision is never touched.
+    if let Host::Session(row) = &*host_row {
+        let decision_issues_turn = decision
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::RunTurn { .. } | Effect::Interrupt { .. }));
+        if let Some((from, to)) = &decision.transition
+            && from != to
+        {
+            let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+            let keeps = def.states.get(to).is_some_and(keeps_pending_turn);
+            if !keeps {
+                withdraw_unneeded_turns(conn, instance, &row.id, from, to, decision_issues_turn)
+                    .await?;
+            }
+        } else if decision
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Failed { .. }))
+        {
+            let from = instance.state.clone();
+            withdraw_unneeded_turns(
+                conn,
+                instance,
+                &row.id,
+                &from,
+                "failed",
+                decision_issues_turn,
+            )
+            .await?;
+        }
+    }
     // A member session's state change reaches its swarm's machine (#11).
     if let (Host::Session(row), Some((from, to))) = (&*host_row, &decision.transition)
         && let (Some(swarm), Some(alias)) = (&row.swarm_id, &row.swarm_alias)
@@ -438,6 +646,7 @@ pub(super) async fn apply_decision(
                 cancel_for(conn, &instance.id, "machine_stopped").await?;
             }
             Effect::RunTurn {
+                item,
                 retry,
                 operation,
                 input,
@@ -481,6 +690,7 @@ pub(super) async fn apply_decision(
                     principal,
                     row,
                     input,
+                    item.as_deref(),
                     *arrival,
                     &key,
                     operation.as_ref(),
@@ -540,6 +750,7 @@ pub(super) async fn apply_decision(
                     principal,
                     row,
                     input,
+                    None,
                     arrival,
                     &key,
                     None,

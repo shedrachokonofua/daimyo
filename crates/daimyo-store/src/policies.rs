@@ -39,6 +39,7 @@ pub async fn upsert(
     created_at: DateTime<Utc>,
     generation: i64,
 ) -> Result<bool> {
+    let text = crate::jsonb::text(text);
     let done = sqlx::query!(
         r#"
         INSERT INTO policies (org_id, name, project, text, created_at, generation, updated_at)
@@ -54,7 +55,7 @@ pub async fn upsert(
         org_id,
         name,
         project,
-        text,
+        text.as_ref(),
         created_at,
         generation
     )

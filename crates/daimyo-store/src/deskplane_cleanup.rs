@@ -7,6 +7,7 @@ use daimyo_types::task::TaskState;
 use daimyo_types::workload::{Workload, WorkloadKind};
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::parse_enum;
 
 /// One exclusively claimed release attempt. Contains identity claims, never a bearer.
@@ -37,6 +38,7 @@ pub async fn upsert(
     release_url: &str,
     claims: &Value,
 ) -> Result<()> {
+    let claims = jsonb::value(claims)?;
     sqlx::query!(
         "INSERT INTO deskplane_cleanup (org_id, workload_id, workload_kind, release_url, claims) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -46,7 +48,7 @@ pub async fn upsert(
         workload.as_str(),
         workload.kind().as_str(),
         release_url,
-        claims,
+        claims.as_ref(),
     )
     .execute(conn)
     .await?;

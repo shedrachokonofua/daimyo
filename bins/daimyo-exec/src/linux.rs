@@ -156,7 +156,10 @@ fn relative_text(root: &Path, path: &Path) -> String {
 /// Serves one file primitive under `work`.
 pub fn serve(work: &Path, req: Request) -> Reply {
     match req {
-        Request::Exec { .. } => Reply::failed("exec is not a file operation"),
+        Request::Exec { .. }
+        | Request::Start { .. }
+        | Request::ReadJob { .. }
+        | Request::StopJob { .. } => Reply::failed("not a file operation"),
         Request::Read { path, max_bytes } => read(work, &path, max_bytes),
         Request::Write {
             path,
@@ -479,6 +482,9 @@ pub enum Outcome {
 pub fn run_grouped(argv: &[OsString], cwd: &Path, timeout: Duration) -> io::Result<Outcome> {
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(cwd);
+    for (k, v) in crate::missing_default_git_env(|k| std::env::var_os(k).is_some(), &[]) {
+        command.env(k, v);
+    }
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         command.pre_exec(|| {

@@ -162,6 +162,7 @@ fn git_grant() -> GrantSpec {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }),
         http: None,
         mcp: None,
@@ -566,6 +567,7 @@ async fn mint_rejects_a_grant_that_sets_two_kinds() {
         refs: None,
         expected_old_sha: None,
         fast_forward_only: false,
+        allow_push_options: None,
     });
 
     let err = fix

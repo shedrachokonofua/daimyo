@@ -538,21 +538,47 @@ pub(crate) async fn pin_workflow_results(
         return Ok(());
     }
     let declared = std::mem::take(&mut def.workflow_member_outputs);
+    let mut literal_assignees = BTreeSet::new();
+    let mut has_dynamic_request = false;
+    for action in daimyo_machine::caps::all_actions(def) {
+        match action {
+            Action::RequestBoardMany(_) => has_dynamic_request = true,
+            Action::RequestBoard(r) => match r.assignee.as_deref() {
+                Some(s) if s.starts_with('=') => has_dynamic_request = true,
+                Some(s) => {
+                    literal_assignees.insert(s.to_owned());
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
     for member in daimyo_store::board_members::list(conn, swarm)
         .await
         .map_err(unavailable)?
     {
-        if !daimyo_machine::caps::all_actions(def).any(
-            |a| matches!(a,Action::RequestBoardMany(_)) || matches!(a,Action::RequestBoard(r) if r.assignee.as_ref().is_some_and(|s|s==&member.alias || s.starts_with('='))),
-        ) {
+        let named =
+            declared.contains_key(&member.alias) || literal_assignees.contains(&member.alias);
+        if !named && !has_dynamic_request {
             continue;
         }
         let Some(row) = daimyo_store::workflows::get(conn, org, &member.workflow)
             .await
             .map_err(unavailable)?
         else {
-            return Err(Problem::new(ProblemKind::InvalidInput)
-                .with_detail("workflow member definition missing"));
+            if named {
+                return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                    "workflow member definition missing: alias {}, workflow {}, organization {org}",
+                    member.alias, member.workflow
+                )));
+            }
+            tracing::warn!(
+                alias = %member.alias,
+                workflow = %member.workflow,
+                organization = %org,
+                "workflow member definition missing; skipping"
+            );
+            continue;
         };
         let workflow: WorkflowSpec = serde_json::from_value(row.spec).map_err(unavailable)?;
         let mut outputs = std::collections::BTreeMap::new();

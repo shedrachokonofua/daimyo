@@ -31,7 +31,7 @@ pub async fn put(
     )
     .bind(swarm)
     .bind(org)
-    .bind(spec)
+    .bind(crate::jsonb::value(spec)?.as_ref())
     .bind(by)
     .execute(conn)
     .await?;

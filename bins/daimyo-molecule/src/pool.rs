@@ -11,6 +11,7 @@ use daimyo_sidecar::inputs::InputFile;
 use daimyo_sidecar::journal::{
     Journal, read_restored_marker, restore_journal, staging_dir, write_restored_marker,
 };
+use futures::StreamExt;
 use molecule_host::hooks::SpawnPolicy;
 use molecule_host::registry::Registry;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,15 @@ const REAP_AFTER_DEADLINE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 /// How often the reaper checks expired runs and per-run disk quotas.
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Headroom reserved after the graceful drain timeout for concurrent
+/// finalization/retirement (20 s inside the chart's 25 s grace margin:
+/// 180 s grace - 5 s preStop - 150 s drain = 25 s).
+const DEFAULT_SHUTDOWN_FINALIZE_BUDGET: Duration = Duration::from_secs(20);
+
+/// Upper bound on concurrent run retirements/flushes during shutdown so a
+/// full 32-slot runner retires in one parallel wave inside the stop budget.
+const DEFAULT_SHUTDOWN_CONCURRENCY: usize = 32;
 
 /// Lifecycle state of one workload slot in [`Pool`].
 enum Slot {
@@ -96,7 +106,7 @@ pub struct Pool {
     cache: Arc<WarmCache>,
     http_client: reqwest::Client,
     runs: Arc<RwLock<HashMap<String, Slot>>>,
-    draining: AtomicBool,
+    draining: Arc<AtomicBool>,
 }
 
 fn occupied_slots(runs: &HashMap<String, Slot>) -> usize {
@@ -189,6 +199,7 @@ impl Pool {
                 usize::try_from(config.max_total_memory_bytes).unwrap_or(usize::MAX),
             )
         });
+        let draining = Arc::new(AtomicBool::new(false));
         Ok(Self {
             boot_id: ulid::Ulid::generate().to_string(),
             shared: Shared {
@@ -206,6 +217,7 @@ impl Pool {
                 cooldowns: Default::default(),
                 metrics,
                 memory_budget,
+                draining: Arc::clone(&draining),
             },
             agents,
             runs_dir: config.runs.clone(),
@@ -215,7 +227,7 @@ impl Pool {
             cache,
             http_client,
             runs: Arc::new(RwLock::new(HashMap::new())),
-            draining: AtomicBool::new(false),
+            draining,
         })
     }
 
@@ -243,11 +255,26 @@ impl Pool {
     }
 
     /// Waits up to `timeout` for all active turns and preparing/retiring slots
-    /// to settle, then flushes durable journals/memory/reports for every
-    /// remaining idle run before process exit.
+    /// to settle, then flushes or force-retires remaining runs concurrently
+    /// against one absolute stop deadline inside the shutdown grace margin.
     pub async fn drain(&self, timeout: Duration) {
+        self.drain_with_budget(
+            timeout,
+            DEFAULT_SHUTDOWN_FINALIZE_BUDGET,
+            DEFAULT_SHUTDOWN_CONCURRENCY,
+        )
+        .await;
+    }
+
+    pub(crate) async fn drain_with_budget(
+        &self,
+        graceful_timeout: Duration,
+        finalize_budget: Duration,
+        max_concurrency: usize,
+    ) {
         self.begin_drain();
-        let deadline = Instant::now() + timeout;
+        let concurrency = max_concurrency.max(1);
+        let graceful_deadline = Instant::now() + graceful_timeout;
         loop {
             let (in_transition, active_runs) = {
                 let guard = self.runs.read().await;
@@ -268,31 +295,73 @@ impl Pool {
                 }
             }
             if in_transition == 0 && busy_turns == 0 {
+                let stop_deadline = tokio::time::Instant::now() + finalize_budget;
+                let count = active_runs.len();
                 tracing::info!(
-                    idle_runs = active_runs.len(),
+                    idle_runs = count,
+                    max_concurrency = concurrency,
                     "all active turns drained; flushing idle runs"
                 );
-                for run in active_runs {
-                    run.flush_for_shutdown().await;
+                let finished = tokio::time::timeout_at(
+                    stop_deadline,
+                    futures::stream::iter(active_runs).for_each_concurrent(
+                        concurrency,
+                        |run| async move {
+                            run.flush_for_shutdown().await;
+                        },
+                    ),
+                )
+                .await
+                .is_ok();
+                if !finished {
+                    tracing::warn!(
+                        idle_runs = count,
+                        finalize_ms = finalize_budget.as_millis() as u64,
+                        "shutdown idle flush hit stop deadline"
+                    );
                 }
                 return;
             }
-            if Instant::now() >= deadline {
-                tracing::warn!(
-                    busy_turns,
-                    in_transition,
-                    "drain timeout reached; canceling and retiring remaining runs"
-                );
+            let now = Instant::now();
+            if now >= graceful_deadline {
+                let stop_deadline = tokio::time::Instant::now() + finalize_budget;
                 let remaining_workloads: Vec<String> = {
                     let guard = self.runs.read().await;
                     guard.keys().cloned().collect()
                 };
-                for workload in remaining_workloads {
-                    self.remove(&workload).await;
+                let count = remaining_workloads.len();
+                tracing::warn!(
+                    busy_turns,
+                    in_transition,
+                    remaining = count,
+                    max_concurrency = concurrency,
+                    finalize_ms = finalize_budget.as_millis() as u64,
+                    "drain timeout reached; canceling and retiring remaining runs in parallel"
+                );
+                let finished = tokio::time::timeout_at(
+                    stop_deadline,
+                    futures::stream::iter(remaining_workloads).for_each_concurrent(
+                        concurrency,
+                        |workload| async move {
+                            self.remove(&workload).await;
+                        },
+                    ),
+                )
+                .await
+                .is_ok();
+                if !finished {
+                    let still_left = self.runs.read().await.len();
+                    tracing::warn!(
+                        still_left,
+                        finalize_ms = finalize_budget.as_millis() as u64,
+                        "shutdown stop deadline expired before all runs finished retiring"
+                    );
                 }
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let sleep_for =
+                Duration::from_millis(200).min(graceful_deadline.saturating_duration_since(now));
+            tokio::time::sleep(sleep_for).await;
         }
     }
 
@@ -2159,6 +2228,69 @@ mod tests {
             "expected Draining error, got {:?}",
             err.err()
         );
+    }
+
+    #[tokio::test]
+    async fn drain_retires_slow_runs_in_parallel_within_stop_deadline() {
+        let tmp = TempDir::new("drain-parallel");
+        let (pool, image) = make_test_pool(&tmp, 4, 0);
+        let mut cancel_rxs = Vec::new();
+        let mut guards = Vec::new();
+        for _ in 0..3 {
+            let session = SessionId::generate();
+            let mut spec = session_spec("personal", &session, None, None, None, None);
+            spec.image = image.clone();
+            let run = pool.create(spec).await.unwrap();
+            let (_, cancel_rx) = run.insert_active_test_task("", [0u8; 32]).await;
+            guards.push(Arc::clone(run.turn_mutex()).lock_owned().await);
+            cancel_rxs.push(cancel_rx);
+        }
+
+        let draining = Arc::clone(&pool);
+        let drain = tokio::spawn(async move {
+            draining
+                .drain_with_budget(Duration::from_millis(30), Duration::from_secs(60), 3)
+                .await;
+        });
+        // Every run is canceled while every turn is still running. Serial
+        // retirement cancels the next run only once the one before it is done,
+        // and that one is waiting for its turn (up to CANCEL_GRACE + 10 s).
+        // The timeout only stops the test; it is shorter than that wait.
+        let all_canceled = futures::future::join_all(cancel_rxs.iter_mut().map(|rx| async move {
+            rx.wait_for(|canceled| *canceled).await.unwrap();
+        }));
+        tokio::time::timeout(Duration::from_secs(5), all_canceled)
+            .await
+            .expect("retirements run in parallel");
+        drop(guards);
+        drain.await.unwrap();
+        assert!(pool.runs.read().await.is_empty(), "retirement must finish");
+    }
+
+    #[tokio::test]
+    async fn drain_bounds_shutdown_at_stop_deadline_when_retire_hangs() {
+        let tmp = TempDir::new("drain-bound");
+        let (pool, image) = make_test_pool(&tmp, 4, 0);
+        let mut guards = Vec::new();
+        for _ in 0..2 {
+            let session = SessionId::generate();
+            let mut spec = session_spec("personal", &session, None, None, None, None);
+            spec.image = image.clone();
+            let run = pool.create(spec).await.unwrap();
+            let _ = run.insert_active_test_task("", [0u8; 32]).await;
+            guards.push(Arc::clone(run.turn_mutex()).lock_owned().await);
+        }
+
+        pool.drain_with_budget(Duration::from_millis(20), Duration::from_millis(150), 2)
+            .await;
+        // Drain gave up at its stop deadline: both retirements are under way
+        // and neither has finished, as their turns are still running. A drain
+        // that waited for them would return with the runs gone.
+        let slots = pool.runs.read().await;
+        assert_eq!(slots.len(), 2, "drain must not wait for a hung retirement");
+        assert!(slots.values().all(|slot| matches!(slot, Slot::Retiring(_))));
+        drop(slots);
+        drop(guards);
     }
 
     #[test]

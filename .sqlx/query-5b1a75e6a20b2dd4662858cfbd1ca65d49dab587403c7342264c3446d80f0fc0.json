@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT s.workflow_run_id, s.task_id AS \"task_id!\"\n        FROM workflow_steps s\n        WHERE s.step_type IN ('agent', 'script') AND s.state = 'running' AND s.task_id IS NOT NULL\n          AND NOT EXISTS (\n              SELECT 1 FROM tasks t\n              WHERE t.id = s.task_id AND t.org_id = s.org_id AND t.state = ANY($1)\n          )\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workflow_run_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "workflow_run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "task_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workflow_steps",
+            "name": "task_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5b1a75e6a20b2dd4662858cfbd1ca65d49dab587403c7342264c3446d80f0fc0"
+}

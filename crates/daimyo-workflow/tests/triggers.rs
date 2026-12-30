@@ -339,6 +339,9 @@ impl World {
             Arc::new(BaselineAuthz),
             self.nats.clone(),
         )
+        // Each poll visits four subscriptions. Keep real JetStream delivery
+        // and redelivery, without waiting a second on each empty pull.
+        .with_fetch_wait(Duration::from_millis(50))
     }
 
     /// Mirrors an agent row carrying `triggers`.

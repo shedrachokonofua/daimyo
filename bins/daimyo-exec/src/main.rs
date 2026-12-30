@@ -23,12 +23,18 @@ mod linux_main {
 
     const USAGE: &str = "usage:
   daimyo-exec install <dest>
+  daimyo-exec mark-slot <marker-file> <json>
+  daimyo-exec check-slot <marker-file> <json> [<subcommand>...]
   daimyo-exec init
   daimyo-exec probe
   daimyo-exec shell --work <dir> [--rw <dir>]... [--read-only] [--home <dir>]
                     [--cwd <rel>] [--nix-develop] [--timeout-ms <n>] -- <script>
   daimyo-exec op --work <dir> [--rw <dir>]... [--read-only]   (JSON request on stdin)
   daimyo-exec target --work <dir> [--rw <dir>]... [--read-only]   (JSON target request on stdin)
+  daimyo-exec start-job --jobs-dir <dir> --work <dir> [--rw <dir>]... [--read-only] [--home <dir>] [--nix-develop]   (JSON Request::Start on stdin)
+  daimyo-exec read-job --jobs-dir <dir> --id <id> --cursor <n> [--wait-ms <n>] [--max-bytes <n>]
+  daimyo-exec stop-job --jobs-dir <dir> --id <id>
+  daimyo-exec supervise --job-dir <dir>
   daimyo-exec reset [--clean <dir>]...";
 
     fn fail(message: impl std::fmt::Display) -> ! {
@@ -43,6 +49,12 @@ mod linux_main {
         cwd: String,
         nix_develop: bool,
         timeout: Option<Duration>,
+        jobs_dir: Option<PathBuf>,
+        job_dir: Option<PathBuf>,
+        job_id: Option<String>,
+        cursor: u64,
+        wait_ms: u64,
+        max_bytes: usize,
         clean: Vec<PathBuf>,
         rest: Vec<OsString>,
     }
@@ -72,6 +84,33 @@ mod linux_main {
                         .unwrap_or_else(|| fail("--timeout-ms is not a number"));
                     out.timeout = Some(Duration::from_millis(ms));
                 }
+                Some("--jobs-dir") => out.jobs_dir = Some(value(&mut args, "--jobs-dir").into()),
+                Some("--job-dir") => out.job_dir = Some(value(&mut args, "--job-dir").into()),
+                Some("--id") => {
+                    out.job_id = Some(
+                        value(&mut args, "--id")
+                            .into_string()
+                            .unwrap_or_else(|_| fail("--id is not UTF-8")),
+                    );
+                }
+                Some("--cursor") => {
+                    out.cursor = value(&mut args, "--cursor")
+                        .to_str()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| fail("--cursor is not a number"));
+                }
+                Some("--wait-ms") => {
+                    out.wait_ms = value(&mut args, "--wait-ms")
+                        .to_str()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| fail("--wait-ms is not a number"));
+                }
+                Some("--max-bytes") => {
+                    out.max_bytes = value(&mut args, "--max-bytes")
+                        .to_str()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(|| fail("--max-bytes is not a number"));
+                }
                 Some("--clean") => out.clean.push(value(&mut args, "--clean").into()),
                 Some("--") => {
                     out.rest = args.collect();
@@ -85,7 +124,38 @@ mod linux_main {
 
     pub fn main() {
         let mut args = std::env::args_os().skip(1);
-        let mode = args.next().and_then(|m| m.into_string().ok());
+        let mut mode = args.next().and_then(|m| m.into_string().ok());
+        // Before require_work, job access, or any member code. Only the
+        // server supplies this prefix. The write mode never dispatches code.
+        if matches!(mode.as_deref(), Some("mark-slot" | "check-slot")) {
+            use daimyo_exec::marker;
+            let path = PathBuf::from(args.next().unwrap_or_else(|| fail(USAGE)));
+            let json = args.next().unwrap_or_else(|| fail(USAGE));
+            let expected =
+                serde_json::from_slice(json.as_encoded_bytes()).unwrap_or_else(|e| fail(e));
+            if mode.as_deref() == Some("mark-slot") {
+                if args.next().is_some() {
+                    fail(USAGE)
+                }
+                marker::install(&path, &expected).unwrap_or_else(|e| fail(e));
+                return;
+            }
+            if !marker::matches(&path, &expected).unwrap_or_else(|e| fail(e)) {
+                std::process::exit(marker::LOST);
+            }
+            mode = args.next().and_then(|m| m.into_string().ok());
+            match mode.as_deref() {
+                None => {
+                    println!("present");
+                    return;
+                }
+                Some("archive") => {
+                    use std::os::unix::process::CommandExt;
+                    fail(std::process::Command::new("tar").args(args).exec());
+                }
+                _ => {}
+            }
+        }
         match mode.as_deref() {
             Some("install") => {
                 let dest: PathBuf = args.next().unwrap_or_else(|| fail(USAGE)).into();
@@ -103,6 +173,31 @@ mod linux_main {
             Some("shell") => shell(parse(args)),
             Some("op") => op(parse(args)),
             Some("target") => target(parse(args)),
+            Some("start-job") => start_job_cmd(parse(args)),
+            Some("read-job") => read_job_cmd(parse(args)),
+            Some("stop-job") => stop_job_cmd(parse(args)),
+            Some("supervise") => {
+                let args = parse(args);
+                let dir = args
+                    .job_dir
+                    .unwrap_or_else(|| fail(format!("--job-dir is required\n{USAGE}")));
+                if let Err(e) = daimyo_exec::jobs::supervise(&dir) {
+                    fail(format!("supervise: {e}"));
+                }
+            }
+            Some("_run") => {
+                let args = parse(args);
+                let [script] = args.rest.as_slice() else {
+                    fail("_run takes one script after --");
+                };
+                daimyo_exec::jobs::exec_confined(
+                    &args.policy,
+                    args.home.as_deref(),
+                    &args.cwd,
+                    args.nix_develop,
+                    script,
+                );
+            }
             Some("reset") => {
                 let args = parse(args);
                 if let Err(e) = daimyo_exec::reset(&args.clean) {
@@ -221,5 +316,82 @@ mod linux_main {
         let mut stdout = std::io::stdout().lock();
         let _ = serde_json::to_writer(&mut stdout, &reply);
         let _ = stdout.write_all(b"\n");
+    }
+
+    fn write_reply(reply: &Reply) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = serde_json::to_writer(&mut stdout, reply);
+        let _ = stdout.write_all(b"\n");
+    }
+
+    fn start_job_cmd(args: Args) {
+        require_work(&args);
+        let jobs_dir = args
+            .jobs_dir
+            .unwrap_or_else(|| PathBuf::from(daimyo_exec::JOBS_DIR));
+        let mut input = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut input) {
+            fail(format!("stdin: {e}"));
+        }
+        let reply = match serde_json::from_slice::<Request>(&input) {
+            Ok(Request::Start {
+                id,
+                command,
+                cwd,
+                env,
+                stdin,
+                timeout_ms,
+                read_only,
+                ..
+            }) => {
+                let meta = daimyo_exec::jobs::JobMeta {
+                    id,
+                    command,
+                    cwd,
+                    timeout_ms,
+                    work: args.policy.work,
+                    rw: args.policy.rw,
+                    read_only: args.policy.read_only || read_only,
+                    home: args.home,
+                    nix_develop: args.nix_develop,
+                    env,
+                };
+                daimyo_exec::jobs::start_job(&jobs_dir, meta, &stdin)
+            }
+            Ok(_) => Reply::failed("start-job expects Request::Start JSON"),
+            Err(e) => Reply::failed(format!("invalid start-job request: {e}")),
+        };
+        write_reply(&reply);
+    }
+
+    fn read_job_cmd(args: Args) {
+        let jobs_dir = args
+            .jobs_dir
+            .unwrap_or_else(|| PathBuf::from(daimyo_exec::JOBS_DIR));
+        let id = args
+            .job_id
+            .unwrap_or_else(|| fail(format!("--id is required\n{USAGE}")));
+        let max_bytes = if args.max_bytes == 0 {
+            64 * 1024
+        } else {
+            args.max_bytes
+        };
+        write_reply(&daimyo_exec::jobs::read_job(
+            &jobs_dir,
+            &id,
+            args.cursor,
+            args.wait_ms,
+            max_bytes,
+        ));
+    }
+
+    fn stop_job_cmd(args: Args) {
+        let jobs_dir = args
+            .jobs_dir
+            .unwrap_or_else(|| PathBuf::from(daimyo_exec::JOBS_DIR));
+        let id = args
+            .job_id
+            .unwrap_or_else(|| fail(format!("--id is required\n{USAGE}")));
+        write_reply(&daimyo_exec::jobs::stop_job(&jobs_dir, &id));
     }
 }
