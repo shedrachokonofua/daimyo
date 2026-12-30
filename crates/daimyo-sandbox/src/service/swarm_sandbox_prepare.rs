@@ -565,7 +565,7 @@ impl SandboxService {
         deadline: Instant,
         mut result: PrepareResult,
     ) -> PrepareResult {
-        let pod_uid = match self.current_pod_uid(&member.org, &pod).await {
+        let pod_uid = match self.current_pod_uid(&member.org, pod).await {
             Ok(Some(uid)) if !uid.is_empty() => uid,
             Ok(_) => {
                 result.fail(
@@ -606,7 +606,7 @@ impl SandboxService {
             );
             return result;
         }
-        match tokio::time::timeout(restore_left, self.prepare(&member, &pod, &slot, false)).await {
+        match tokio::time::timeout(restore_left, self.prepare(member, pod, slot, false)).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 result.fail(
@@ -629,7 +629,7 @@ impl SandboxService {
         }
 
         // Check pod UID before checkout.
-        if self.live_pod_uid(&member.org, &pod).await.as_deref() != Some(pod_uid.as_str()) {
+        if self.live_pod_uid(&member.org, pod).await.as_deref() != Some(pod_uid.as_str()) {
             result.fail(
                 started,
                 PrepareFailureKind::Replaced,
@@ -654,9 +654,9 @@ impl SandboxService {
         let checkout_run = match self
             .run_prepare_shell(
                 principal,
-                &member,
-                &pod,
-                &slot,
+                member,
+                pod,
+                slot,
                 script,
                 WORK_DIR,
                 checkout_left,
@@ -674,7 +674,7 @@ impl SandboxService {
                 return result;
             }
         };
-        if self.live_pod_uid(&member.org, &pod).await.as_deref() != Some(pod_uid.as_str()) {
+        if self.live_pod_uid(&member.org, pod).await.as_deref() != Some(pod_uid.as_str()) {
             let tail = match checkout_run {
                 ShellRun::Finished { output, .. } | ShellRun::Timeout { output } => {
                     String::from_utf8_lossy(&output).into_owned()
@@ -759,7 +759,7 @@ impl SandboxService {
         // Stage 3: Ordered commands inside checkoutPath.
         for (idx, cmd) in req.commands.iter().enumerate() {
             let num = idx + 1;
-            if self.live_pod_uid(&member.org, &pod).await.as_deref() != Some(pod_uid.as_str()) {
+            if self.live_pod_uid(&member.org, pod).await.as_deref() != Some(pod_uid.as_str()) {
                 result.fail(
                     started,
                     PrepareFailureKind::Replaced,
@@ -781,9 +781,9 @@ impl SandboxService {
             let run = match self
                 .run_prepare_shell(
                     principal,
-                    &member,
-                    &pod,
-                    &slot,
+                    member,
+                    pod,
+                    slot,
                     cmd.clone(),
                     &checkout_path,
                     cmd_left,
@@ -826,7 +826,7 @@ impl SandboxService {
                 ShellRun::Finished { outcome, output } => (outcome, output),
             };
             let text = String::from_utf8_lossy(&output).into_owned();
-            if self.live_pod_uid(&member.org, &pod).await.as_deref() != Some(pod_uid.as_str()) {
+            if self.live_pod_uid(&member.org, pod).await.as_deref() != Some(pod_uid.as_str()) {
                 result.commands.push(PrepareCommandResult {
                     head: observed_head.clone(),
                     pod_uid: pod_uid.clone(),
