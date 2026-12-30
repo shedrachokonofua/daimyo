@@ -555,6 +555,10 @@ pub enum TargetReply {
     Tree {
         /// By path.
         entries: Vec<EntryMeta>,
+        /// How many files were read to hash them; the others are proven
+        /// unchanged. Older releases read every file and do not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read: Option<u64>,
     },
     /// What a pull read.
     Entries {

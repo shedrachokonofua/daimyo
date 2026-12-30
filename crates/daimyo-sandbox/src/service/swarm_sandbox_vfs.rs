@@ -250,9 +250,13 @@ impl MaterializationTarget for MemberTarget {
                 skip_paths,
             })
             .await?;
-        let TargetReply::Tree { entries } = reply else {
+        let TargetReply::Tree { entries, read } = reply else {
             return Err(vfs_err(&self.location, "a scan answered no tree"));
         };
+        tracing::debug!(
+            location = %self.location, files = entries.len(), read,
+            "scanned a member's workspace"
+        );
         Ok(entries
             .into_iter()
             .filter(|e| filter.covers_file(&e.path))
@@ -1144,6 +1148,7 @@ pub(super) mod tests {
                             }
                         })
                         .collect(),
+                    read: None,
                 },
                 TargetRequest::Put { entries, .. } => {
                     for e in entries {

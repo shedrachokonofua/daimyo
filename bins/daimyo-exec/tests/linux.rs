@@ -499,8 +499,9 @@ mod target_ops {
                 skip_names: names.iter().map(|s| (*s).into()).collect(),
                 skip_paths: paths.iter().map(|s| (*s).into()).collect(),
             },
+            None,
         ) {
-            TargetReply::Tree { entries } => entries
+            TargetReply::Tree { entries, .. } => entries
                 .into_iter()
                 .map(|e| (e.path, e.size, e.executable, e.link))
                 .collect(),
@@ -529,6 +530,7 @@ mod target_ops {
                     },
                 ],
             },
+            None,
         );
         assert_eq!(put, TargetReply::Done);
         assert_eq!(
@@ -545,13 +547,14 @@ mod target_ops {
             ]
         );
         assert_eq!(scan(&work, "app", &[], &["src"]).len(), 3);
-        let TargetReply::Tree { entries } = target::serve(
+        let TargetReply::Tree { entries, .. } = target::serve(
             &work,
             TargetRequest::Scan {
                 root: "app".into(),
                 skip_names: Vec::new(),
                 skip_paths: Vec::new(),
             },
+            None,
         ) else {
             panic!()
         };
@@ -574,6 +577,7 @@ mod target_ops {
                         entry("src", "now a file", false)
                     ],
                 },
+                None
             ),
             TargetReply::Done
         );
@@ -586,6 +590,7 @@ mod target_ops {
                 root: "app".into(),
                 paths: vec!["latest".into(), "src".into(), "missing".into()],
             },
+            None,
         );
         assert_eq!(
             pulled,
@@ -612,6 +617,7 @@ mod target_ops {
                         "nope/x".into()
                     ],
                 },
+                None
             ),
             TargetReply::Done
         );
@@ -636,7 +642,7 @@ mod target_ops {
         ] {
             assert!(
                 matches!(
-                    target::serve(&work, req.clone()),
+                    target::serve(&work, req.clone(), None),
                     TargetReply::Failed { .. }
                 ),
                 "{req:?}"
@@ -650,12 +656,203 @@ mod target_ops {
                 root: "app".into(),
                 entries: vec![entry("via/secret", "mine", false)],
             },
+            None,
         );
         assert_eq!(
             fs::read_to_string(dir.path().join("outside/secret")).unwrap(),
             "secret alpha\n"
         );
         assert!(work.join("app/via").is_dir());
+    }
+
+    /// Path, hash and executable bit of every file, and how many were read.
+    type Scan = (Vec<(String, String, bool)>, u64);
+
+    /// One scan of the whole work root, as the server runs it.
+    fn save_scan(work: &Path) -> Scan {
+        let mut child = Command::new(BIN)
+            .args(["target", "--work"])
+            .arg(work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"op":"scan","root":""}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        match serde_json::from_slice(&out.stdout).unwrap() {
+            TargetReply::Tree { entries, read } => (
+                entries
+                    .into_iter()
+                    .map(|e| (e.path, e.sha256, e.executable))
+                    .collect(),
+                read.unwrap(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What a scan that reads every file finds.
+    fn full_scan(work: &Path) -> Vec<(String, String, bool)> {
+        let scan = TargetRequest::Scan {
+            root: String::new(),
+            skip_names: Vec::new(),
+            skip_paths: Vec::new(),
+        };
+        match target::serve(work, scan, None) {
+            TargetReply::Tree { entries, .. } => entries
+                .into_iter()
+                .map(|e| (e.path, e.sha256, e.executable))
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Lets the files get old enough to be trusted, then scans.
+    fn settled_scan(work: &Path) -> Scan {
+        std::thread::sleep(std::time::Duration::from_millis(2_300));
+        save_scan(work)
+    }
+
+    fn bash(work: &Path, script: &str) {
+        let status = Command::new("bash")
+            .args(["-ec", script])
+            .current_dir(work)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
+    }
+
+    #[test]
+    fn a_scan_after_no_change_reads_no_file() {
+        if daimyo_exec::landlock_abi().is_none() {
+            eprintln!("skipping: no Landlock");
+            return;
+        }
+        let (_dir, work) = tree();
+        let (files, read) = settled_scan(&work);
+        assert_eq!(read, files.len() as u64);
+        assert_eq!(save_scan(&work), (files, 0));
+    }
+
+    #[test]
+    fn a_scan_finds_every_change_after_a_known_state() {
+        if daimyo_exec::landlock_abi().is_none() {
+            eprintln!("skipping: no Landlock");
+            return;
+        }
+        let changes = [
+            (
+                "an edit of the same size with its old time",
+                "touch -r a t; printf B > a; touch -r t a; rm t",
+            ),
+            ("a mode change", "chmod +x a"),
+            ("a deletion", "rm a"),
+            ("a new file", "printf new > untracked"),
+            ("two files swapped", "mv a t; mv b a; mv t b"),
+            ("a directory swapped", "mv d t; mv e d; mv t e"),
+            ("a file replaced by a link", "rm a; ln -s b a"),
+            (
+                "a restored old copy",
+                "cp -p a t; printf C > a; mv t a; printf D > b",
+            ),
+        ];
+        let (_dir, work) = tree();
+        for (what, script) in changes {
+            bash(
+                &work,
+                "rm -rf ./*; mkdir d e; printf A > a; printf b > b; printf 1 > d/f; printf 2 > e/f",
+            );
+            settled_scan(&work);
+            assert_eq!(save_scan(&work).1, 0, "{what}: known before");
+            let before = full_scan(&work);
+            bash(&work, script);
+            let (files, _) = save_scan(&work);
+            assert_ne!(files, before, "{what}");
+            assert_eq!(files, full_scan(&work), "{what}");
+        }
+    }
+
+    /// A process that outlives its command writes between and during scans.
+    #[test]
+    fn a_scan_never_keeps_a_file_that_may_still_change() {
+        if daimyo_exec::landlock_abi().is_none() {
+            eprintln!("skipping: no Landlock");
+            return;
+        }
+        let (_dir, work) = tree();
+        // Just written: read again until it is old enough.
+        fs::write(work.join("log"), "1").unwrap();
+        save_scan(&work);
+        assert!(save_scan(&work).1 >= 1);
+
+        // Mapped: writes through the mapping need not move the ctime.
+        fs::write(work.join("mapped"), "a".repeat(4096)).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(work.join("mapped"))
+            .unwrap();
+        // SAFETY: a fresh shared mapping of one page of an open file.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                0,
+            )
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let page = page.cast::<u8>();
+        // SAFETY: inside the mapping, which lives until the munmap.
+        unsafe { page.write_volatile(b'b') };
+        let (first, _) = settled_scan(&work);
+        assert_eq!(first, full_scan(&work));
+        unsafe { page.write_volatile(b'c') };
+        let (second, read) = save_scan(&work);
+        assert_eq!(read, 1, "the mapped file alone");
+        assert_ne!(second, first);
+        unsafe {
+            page.write_volatile(b'd');
+            libc::munmap(page.cast(), 4096);
+        }
+        let (third, _) = save_scan(&work);
+        assert_ne!(third, second);
+        assert_eq!(third, full_scan(&work));
+    }
+
+    #[test]
+    fn a_damaged_record_makes_a_scan_read_every_file() {
+        if daimyo_exec::landlock_abi().is_none() {
+            eprintln!("skipping: no Landlock");
+            return;
+        }
+        let (dir, work) = tree();
+        let (files, read) = settled_scan(&work);
+        let records = dir.path().join(".daimyo-hashes");
+        let record = fs::read_dir(&records).unwrap().next().unwrap().unwrap();
+        let whole = fs::read(record.path()).unwrap();
+        for damaged in [&whole[..whole.len() / 2], b""] {
+            fs::write(record.path(), damaged).unwrap();
+            assert_eq!(save_scan(&work), (files.clone(), read));
+        }
+        // Without a place for the record a scan still works.
+        fs::remove_dir_all(&records).unwrap();
+        fs::write(&records, "in the way").unwrap();
+        assert_eq!(save_scan(&work), (files, read));
+
+        // No member command can write the record.
+        fs::remove_file(&records).unwrap();
+        save_scan(&work);
+        let out = shell(&work, &[], "echo {} > ../.daimyo-hashes/forged");
+        assert!(!out.status.success(), "{out:?}");
     }
 
     #[test]

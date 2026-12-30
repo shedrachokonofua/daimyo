@@ -18,6 +18,7 @@ mod linux_main {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use daimyo_exec::hashes::Hashes;
     use daimyo_exec::proto::{Reply, Request, TargetReply, TargetRequest};
     use daimyo_exec::{EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, Outcome, Policy};
 
@@ -308,10 +309,19 @@ mod linux_main {
             {
                 failed("the workspace is read-only for this call".to_owned())
             }
-            Ok(req) => match args.policy.apply() {
-                Err(e) => failed(e),
-                Ok(_) => daimyo_exec::target::serve(&args.policy.work, req),
-            },
+            Ok(req) => {
+                let mut policy = args.policy;
+                let hashes = match &req {
+                    TargetRequest::Scan { root, .. } => Hashes::open(&policy.work, root),
+                    _ => None,
+                };
+                // This process runs no member code, and only it may write there.
+                policy.rw.extend(Hashes::dir(&policy.work));
+                match policy.apply() {
+                    Err(e) => failed(e),
+                    Ok(_) => daimyo_exec::target::serve(&policy.work, req, hashes),
+                }
+            }
         };
         let mut stdout = std::io::stdout().lock();
         let _ = serde_json::to_writer(&mut stdout, &reply);

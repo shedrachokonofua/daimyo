@@ -1511,7 +1511,9 @@ impl SandboxService {
         if !slot.prepared {
             return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
         }
-        let slot = self.prepare(&member, &pod, &slot, true).await?;
+        // The save itself refuses a slot whose files are gone, and that is
+        // then handled below. Only parking, which may save nothing, asks first.
+        let slot = self.prepare(&member, &pod, &slot, park).await?;
         if park {
             let mut tx = self.store.org_tx(&member.org).await?;
             let busy =
