@@ -1847,6 +1847,7 @@ dependencies = [
  "molecule-cli",
  "molecule-host",
  "molecule-mcp",
+ "opentelemetry_sdk",
  "prometheus",
  "rand 0.10.3",
  "reqwest 0.12.28",

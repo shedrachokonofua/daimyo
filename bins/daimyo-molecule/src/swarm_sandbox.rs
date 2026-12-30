@@ -27,6 +27,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::grants::GrantsCell;
+use crate::metrics::RunnerMetrics;
 
 /// Default cap while waiting on an unchanged `releasing` / container-reset 409.
 const RESET_WAIT_FOR: Duration = Duration::from_secs(2 * 60);
@@ -158,6 +159,7 @@ pub struct SwarmSandbox {
     pod_active: AtomicBool,
     pod_notify: tokio::sync::Notify,
     policy: WaitPolicy,
+    metrics: Arc<RunnerMetrics>,
 }
 
 /// Counts a call for as long as it lives, also when it is dropped midway.
@@ -182,10 +184,17 @@ impl Drop for Running<'_> {
 pub async fn for_run(
     grants: Arc<GrantsCell>,
     job_generation: Option<String>,
+    metrics: Arc<RunnerMetrics>,
 ) -> Option<Arc<SwarmSandbox>> {
     let swarm = grants.current().file.swarm.as_ref()?.id.to_string();
     match SwarmSandbox::probe(grants, swarm.clone()).await {
-        Ok(member) => member.map(|sandbox| Arc::new(sandbox.with_job_generation(job_generation))),
+        Ok(member) => member.map(|sandbox| {
+            Arc::new(
+                sandbox
+                    .with_job_generation(job_generation)
+                    .with_metrics(metrics),
+            )
+        }),
         Err(error) => {
             tracing::warn!(%swarm, %error, "could not ask for the member's swarm sandbox");
             None
@@ -238,7 +247,13 @@ impl SwarmSandbox {
             pod_active: AtomicBool::new(false),
             pod_notify: tokio::sync::Notify::new(),
             policy: WaitPolicy::default(),
+            metrics: Arc::new(RunnerMetrics::new()),
         }))
+    }
+
+    fn with_metrics(mut self, metrics: Arc<RunnerMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     #[cfg(test)]
@@ -250,6 +265,12 @@ impl SwarmSandbox {
     /// Sends one call, retrying while the pod starts, waits in queue, or the
     /// container is being reset. Bumps `self.revision` ONLY on HTTP 2xx so
     /// 503/409 queue refusals never trigger wasted `checkpoint()` syncs.
+    ///
+    /// A [`Request::ReadJob`] is also repeated when the request itself fails:
+    /// it changes nothing, and the same cursor yields the same bytes, while
+    /// giving up would stop a healthy job. Other calls are not, since they
+    /// may have taken effect. Reads share the placement budget and the
+    /// caller's deadline; once either is spent the error ends the command.
     async fn call(&self, req: &Request, timeout: Duration) -> anyhow::Result<Reply> {
         self.call_with_deadline(req, timeout, None).await
     }
@@ -263,6 +284,7 @@ impl SwarmSandbox {
         let _running = Running::start(&self.running);
         let started = Instant::now();
         let mut reset_since: Option<(String, Instant)> = None;
+        let mut transport_failures = 0u32;
         loop {
             let attempt_timeout = match overall_deadline {
                 Some(deadline) => {
@@ -303,7 +325,17 @@ impl SwarmSandbox {
                     )
                     .into());
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    self.wait_to_read_again(
+                        req,
+                        err,
+                        started,
+                        overall_deadline,
+                        &mut transport_failures,
+                    )
+                    .await?;
+                    continue;
+                }
             };
             let status = response.status();
             if status.is_success() {
@@ -324,7 +356,20 @@ impl SwarmSandbox {
                 ) {
                     self.revision.fetch_add(1, Ordering::Release);
                 }
-                return Ok(response.json().await?);
+                match response.bytes().await {
+                    Ok(body) => return Ok(serde_json::from_slice(&body)?),
+                    Err(err) => {
+                        self.wait_to_read_again(
+                            req,
+                            err,
+                            started,
+                            overall_deadline,
+                            &mut transport_failures,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
             }
             let problem: Value = response.json().await.unwrap_or(Value::Null);
             let detail = problem["detail"]
@@ -400,8 +445,64 @@ impl SwarmSandbox {
             let delay = Duration::from_secs(after)
                 .clamp(self.policy.min_retry_delay, self.policy.max_retry_delay)
                 .min(remaining);
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                self.note_read_retry(req, "unavailable", &detail);
+            }
             tokio::time::sleep(delay).await;
         }
+    }
+
+    /// Waits before a job read whose request failed is sent again, or hands
+    /// `error` back when `req` is no job read or its time is spent.
+    async fn wait_to_read_again(
+        &self,
+        req: &Request,
+        error: reqwest::Error,
+        started: Instant,
+        overall_deadline: Option<Instant>,
+        failures: &mut u32,
+    ) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let mut remaining = self
+            .policy
+            .placement_wait
+            .saturating_sub(now.saturating_duration_since(started));
+        if let Some(deadline) = overall_deadline {
+            remaining = remaining.min(deadline.saturating_duration_since(now));
+        }
+        if !matches!(req, Request::ReadJob { .. }) || remaining.is_zero() {
+            return Err(error.into());
+        }
+        let delay = self
+            .policy
+            .min_retry_delay
+            .saturating_mul(1 << (*failures).min(10))
+            .min(self.policy.max_retry_delay)
+            .min(remaining);
+        *failures += 1;
+        self.note_read_retry(req, "transport", &error.to_string());
+        tokio::time::sleep(delay).await;
+        Ok(())
+    }
+
+    /// Makes a repeated job read visible: each one is a fault underneath
+    /// that the retry would otherwise hide.
+    fn note_read_retry(&self, req: &Request, reason: &str, error: &str) {
+        let Request::ReadJob { id, cursor, .. } = req else {
+            return;
+        };
+        self.metrics
+            .sandbox_read_retries_total
+            .with_label_values(&[reason])
+            .inc();
+        tracing::warn!(
+            swarm = %self.swarm,
+            job = %id,
+            cursor,
+            reason,
+            error,
+            "reading a sandbox job failed; asking again from the same cursor"
+        );
     }
 
     /// A sync point: the server commits what changed in the member's
@@ -436,13 +537,12 @@ impl SwarmSandbox {
         if park {
             url.set_query(Some("park=true"));
         }
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .timeout(timeout)
-            .send()
-            .await?;
+        let mut request = self.client.post(url).bearer_auth(token).timeout(timeout);
+        // The server's request span then belongs to the turn that waits for it.
+        if let Some(parent) = daimyo_telemetry::traceparent_of(&tracing::Span::current()) {
+            request = request.header("traceparent", parent);
+        }
+        let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -750,7 +850,11 @@ fn map_job_state(state: JobRunState) -> RemoteJobState {
     }
 }
 
-/// Cancels a foreground remote job if the awaiting future is dropped mid-call.
+/// Stops a foreground remote job unless its end was read: when the awaiting
+/// future is dropped (also while a failed read waits to be repeated), and when
+/// `exec` gives up on it. Nobody learns the job's id then, so a job left
+/// running would only compete with the command that replaces it. A read that
+/// fails and is repeated never gets here.
 struct ForegroundCancelGuard {
     auth: Arc<dyn SandboxAuth>,
     client: reqwest::Client,
@@ -1062,6 +1166,7 @@ pub(crate) mod tests {
         queued_calls: usize,
         fail_sync_once: bool,
         block_sync: Option<Arc<tokio::sync::Notify>>,
+        sync_traceparents: Mutex<Vec<Option<String>>>,
     }
 
     struct Auth(Url);
@@ -1292,6 +1397,11 @@ pub(crate) mod tests {
         if uri.query() == Some("park=true") {
             fake.parks.fetch_add(1, Ordering::SeqCst);
         }
+        fake.sync_traceparents.lock().unwrap().push(
+            headers
+                .get("traceparent")
+                .map(|v| v.to_str().unwrap().to_owned()),
+        );
         let n = fake.syncs.fetch_add(1, Ordering::SeqCst);
         if let Some(started) = &fake.block_sync {
             started.notify_one();
@@ -1357,6 +1467,47 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         (member, move || fake.syncs.load(Ordering::SeqCst))
+    }
+
+    /// Every kind of sync names the span that waits for it as the parent of
+    /// the server's span; without an exporter there is none to name.
+    #[tokio::test]
+    async fn a_sync_carries_the_trace_of_the_turn_waiting_for_it() {
+        use tracing::Instrument as _;
+        use tracing::instrument::WithSubscriber as _;
+
+        let fake = Arc::new(Fake {
+            enabled: true,
+            ..Fake::default()
+        });
+        let member = SwarmSandbox::probe(Arc::new(Auth(serve(fake.clone()).await)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap();
+        member.sync().await.unwrap();
+
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = daimyo_telemetry::tracer_provider("daimyo-molecule", exporter);
+        let subscriber =
+            daimyo_telemetry::subscriber("daimyo-molecule", std::io::sink, Some(&provider));
+        let turn = async {
+            let span = tracing::info_span!("molecule_turn");
+            let parent = daimyo_telemetry::traceparent_of(&span);
+            async {
+                member.checkpoint().await.unwrap();
+                member.end_turn().await.unwrap();
+            }
+            .instrument(span)
+            .await;
+            parent.expect("the turn's span is exported")
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        assert_eq!(
+            *fake.sync_traceparents.lock().unwrap(),
+            [None, Some(turn.clone()), Some(turn)]
+        );
     }
 
     #[tokio::test]
@@ -1671,10 +1822,20 @@ pub(crate) mod tests {
         );
     }
 
-    type RawHandler = Arc<dyn Fn(usize, Value) -> (StatusCode, Value) + Send + Sync>;
+    type RawHandler = Arc<dyn Fn(usize, Value) -> Response + Send + Sync>;
 
     async fn serve_raw(
         handler: impl Fn(usize, Value) -> (StatusCode, Value) + Send + Sync + 'static,
+    ) -> (Url, Arc<AtomicUsize>) {
+        serve_responses(move |n, body| {
+            let (status, payload) = handler(n, body);
+            (status, Json(payload)).into_response()
+        })
+        .await
+    }
+
+    async fn serve_responses(
+        handler: impl Fn(usize, Value) -> Response + Send + Sync + 'static,
     ) -> (Url, Arc<AtomicUsize>) {
         let count = Arc::new(AtomicUsize::new(0));
         let handler: RawHandler = Arc::new(handler);
@@ -1697,8 +1858,7 @@ pub(crate) mod tests {
                     move |State((handler, count)): State<(RawHandler, Arc<AtomicUsize>)>,
                           Json(body): Json<Value>| async move {
                         let n = count.fetch_add(1, Ordering::SeqCst);
-                        let (status, payload) = handler(n, body);
-                        (status, Json(payload))
+                        handler(n, body)
                     },
                 ),
             )
@@ -1853,6 +2013,223 @@ pub(crate) mod tests {
         assert!(err.retryable);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(elapsed >= member.policy.placement_wait, "{elapsed:?}");
+    }
+
+    fn started(id: &str) -> Response {
+        Json(Reply::JobStarted {
+            id: id.to_owned(),
+            state: JobRunState::Running,
+            queue_ms: 0,
+            restore_ms: 0,
+            timeout_clamped: false,
+            effective_timeout_ms: None,
+        })
+        .into_response()
+    }
+
+    /// What the server answers when the exec stream of a `read-job` broke.
+    fn exec_cut(retry_after: u64) -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "title": "Unavailable",
+                "detail": "the exec stream of read-job ended before its reply",
+                "retry_after": retry_after,
+            })),
+        )
+            .into_response()
+    }
+
+    /// A 200 whose connection breaks in the middle of the body.
+    fn broken_body() -> Response {
+        axum::body::Body::from_stream(futures::stream::iter([
+            Ok(axum::body::Bytes::from_static(b"{\"result\":")),
+            Err(std::io::Error::other("connection cut")),
+        ]))
+        .into_response()
+    }
+
+    /// A member of a server that starts any job and answers its n-th read
+    /// with `read(n, cursor)`, and every call it saw.
+    async fn job_member(
+        policy: WaitPolicy,
+        read: impl Fn(usize, u64) -> Response + Send + Sync + 'static,
+    ) -> (SwarmSandbox, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let calls = seen.clone();
+        let (url, _) = serve_responses(move |_, body| {
+            let id = body["id"].as_str().unwrap().to_owned();
+            let mut calls = calls.lock().unwrap();
+            let reads = calls.iter().filter(|c| c["op"] == "readJob").count();
+            calls.push(body.clone());
+            match body["op"].as_str() {
+                Some("start") => started(&id),
+                Some("readJob") => read(reads, body["cursor"].as_u64().unwrap()),
+                Some("stopJob") => Json(Reply::JobStopped {
+                    id,
+                    state: JobRunState::Finished,
+                    outcome: Some(ExecOutcome::Signaled(15)),
+                })
+                .into_response(),
+                op => panic!("unexpected {op:?}"),
+            }
+        })
+        .await;
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_wait_policy(policy);
+        (member, seen)
+    }
+
+    fn ops(seen: &Mutex<Vec<Value>>, op: &str) -> Vec<Value> {
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|c| c["op"] == op).cloned().collect()
+    }
+
+    /// The job a `stopJob` names, once one arrives.
+    async fn stopped(seen: &Mutex<Vec<Value>>) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(stop) = ops(seen, "stopJob").first() {
+                    return stop["id"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the job was never stopped")
+    }
+
+    fn build() -> RemoteExecRequest {
+        RemoteExecRequest {
+            command: "cargo check".into(),
+            cwd: String::new(),
+            env: Vec::new(),
+            stdin: Vec::new(),
+            timeout: Duration::from_secs(60),
+            max_output_bytes: 1024,
+            read_only: false,
+        }
+    }
+
+    fn patient_policy() -> WaitPolicy {
+        WaitPolicy {
+            placement_wait: Duration::from_secs(60),
+            default_exec_deadline: Duration::from_secs(60),
+            ..fast_policy()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_read_resumes_from_its_cursor_and_the_job_completes() {
+        let (member, seen) = job_member(patient_policy(), |n, cursor| {
+            let log = b"compiling... done";
+            let (end, state, outcome) = match n {
+                0 => (9, JobRunState::Running, None),
+                1 => return exec_cut(1),
+                2 => return broken_body(),
+                _ => (
+                    log.len(),
+                    JobRunState::Finished,
+                    Some(ExecOutcome::Exited(0)),
+                ),
+            };
+            Json(Reply::JobChunk {
+                id: "fg".into(),
+                bytes: log[usize::try_from(cursor).unwrap()..end].to_vec(),
+                next_cursor: end as u64,
+                state,
+                outcome,
+                exec_ms: 5,
+                dropped_bytes: 0,
+            })
+            .into_response()
+        })
+        .await;
+        let out = member.exec(&ctx(), build()).await.unwrap();
+        assert_eq!(out.outcome, RemoteExecOutcome::Exited(0));
+        assert_eq!(out.stdout, b"compiling... done");
+        assert_eq!(out.stdout_dropped_bytes, 0);
+
+        let reads = ops(&seen, "readJob");
+        let cursors: Vec<_> = reads
+            .iter()
+            .map(|r| r["cursor"].as_u64().unwrap())
+            .collect();
+        assert_eq!(cursors, [0, 9, 9, 9]);
+        assert_eq!(ops(&seen, "start").len(), 1);
+        let retries = &member.metrics.sandbox_read_retries_total;
+        assert_eq!(retries.with_label_values(&["unavailable"]).get(), 1);
+        assert_eq!(retries.with_label_values(&["transport"]).get(), 1);
+        // A stop is sent from a detached task; give a wrong one time to land.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ops(&seen, "stopJob").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_command_stops_its_job_even_while_a_read_is_retried() {
+        let policy = WaitPolicy {
+            min_retry_delay: Duration::from_secs(60),
+            max_retry_delay: Duration::from_secs(60),
+            ..patient_policy()
+        };
+        for cut in [|| exec_cut(60), broken_body] {
+            let (member, seen) = job_member(policy, move |_, _| cut()).await;
+            let member = Arc::new(member);
+            let running = Arc::clone(&member);
+            let exec = tokio::spawn(async move { running.exec(&ctx(), build()).await });
+            let retries = &member.metrics.sandbox_read_retries_total;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while retries.with_label_values(&["unavailable"]).get()
+                    + retries.with_label_values(&["transport"]).get()
+                    == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the read was not retried");
+            assert!(ops(&seen, "stopJob").is_empty());
+            exec.abort();
+            assert_eq!(stopped(&seen).await, ops(&seen, "start")[0]["id"]);
+            assert_eq!(ops(&seen, "readJob").len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_reads_keep_failing_is_given_up_and_stopped() {
+        for cut in [|| exec_cut(1), broken_body] {
+            let (member, seen) = job_member(fast_policy(), move |_, _| cut()).await;
+            member.exec(&ctx(), build()).await.unwrap_err();
+            assert!(ops(&seen, "readJob").len() > 1);
+            assert_eq!(stopped(&seen).await, ops(&seen, "start")[0]["id"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_failure_is_an_answer_and_is_not_retried() {
+        let (member, seen) = job_member(patient_policy(), |_, _| {
+            Json(Reply::failed("read status fg: denied")).into_response()
+        })
+        .await;
+        let err = member.exec(&ctx(), build()).await.unwrap_err().to_string();
+        assert!(err.contains("read status fg: denied"), "{err}");
+        assert_eq!(ops(&seen, "readJob").len(), 1);
+        stopped(&seen).await;
+    }
+
+    #[tokio::test]
+    async fn a_cut_call_that_may_have_taken_effect_is_not_repeated() {
+        let (url, calls) = serve_responses(|_, _| broken_body()).await;
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_wait_policy(patient_policy());
+        member.exec(&ctx(), build()).await.unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

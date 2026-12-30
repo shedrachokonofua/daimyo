@@ -223,6 +223,19 @@ as harness scratch paths.
   (hashes; it skips the workspace exclusions, and the server's filter still
   decides what is covered), `put`, `remove` and `pull`. Links are content
   and are never followed, as with `LocalDir`.
+- **Unchanged files.** Most commands change nothing, so a scan does not read
+  a file again when it can prove it is the same. It always lists every
+  directory and stats every file, asking the filesystem rather than the
+  guest's cached attributes. It reuses the hash of its last scan only when
+  path, device, inode, size, mode, mtime and ctime are equal: no member can
+  set a ctime. A file is always read when its ctime is less than two seconds
+  old (more for a large file) or while a process maps it shared. Without a
+  readable record, or when a process hides its mappings, every file is read.
+  The record lies in `/workspace/.daimyo-hashes`, which no member command can
+  write, and goes with the slot's reset. The commit still compares the whole
+  tree with the last saved version, so a save that was cut off or a crash after
+  a command loses nothing that it did not lose before. A sync that does not
+  park the slot is one exec: the scan checks the marker itself.
 - **Transport.** Kata loses the end of an exec's stdin, or everything past
   the next 32 KiB of its stdout, once that stdin is closed. So no operation
   depends on that end. A request up to 32 KiB travels in argv with no exec

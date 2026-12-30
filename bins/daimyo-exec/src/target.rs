@@ -10,19 +10,24 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::hashes::Hashes;
 use crate::linux::{check_relative, confine};
 use crate::proto::{Entry, EntryMeta, TargetReply, TargetRequest};
 
-/// Serves one target operation under `work`.
-pub fn serve(work: &Path, req: TargetRequest) -> TargetReply {
+/// Serves one target operation under `work`. A scan takes the hashes of
+/// unchanged files from `hashes`, when there are any.
+pub fn serve(work: &Path, req: TargetRequest, hashes: Option<Hashes>) -> TargetReply {
     let result = match req {
         TargetRequest::Scan {
             root,
             skip_names,
             skip_paths,
         } => root_dir(work, &root, false)
-            .and_then(|dir| scan(&dir, &skip_names, &skip_paths))
-            .map(|entries| TargetReply::Tree { entries }),
+            .and_then(|dir| scan(&dir, &skip_names, &skip_paths, hashes))
+            .map(|(entries, read)| TargetReply::Tree {
+                entries,
+                read: Some(read),
+            }),
         TargetRequest::Put { root, entries } => root_dir(work, &root, true)
             .and_then(|dir| put(&dir, &entries))
             .map(|()| TargetReply::Done),
@@ -97,8 +102,10 @@ fn scan(
     root: &Path,
     skip_names: &[String],
     skip_paths: &[String],
-) -> Result<Vec<EntryMeta>, String> {
+    mut hashes: Option<Hashes>,
+) -> Result<(Vec<EntryMeta>, u64), String> {
     let mut out = Vec::new();
+    let mut read = 0;
     let mut pending = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -136,7 +143,15 @@ fn scan(
                     link: Some(target),
                 });
             } else if meta.is_file() {
-                let sha256 = match hash_file(&entry.path()) {
+                let mut hash = |path: &Path| {
+                    read += 1;
+                    hash_file(path)
+                };
+                let sha256 = match hashes.as_mut() {
+                    Some(hashes) => hashes.of(&child, &entry.path(), hash),
+                    None => hash(&entry.path()),
+                };
+                let sha256 = match sha256 {
                     Ok(sha) => sha,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(format!("hashing {child:?}: {e}")),
@@ -151,8 +166,11 @@ fn scan(
             }
         }
     }
+    if let Some(hashes) = hashes {
+        hashes.keep();
+    }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    Ok((out, read))
 }
 
 /// The directory holding the leaf of `parts`, each ancestor made a real

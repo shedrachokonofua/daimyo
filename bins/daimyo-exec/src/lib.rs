@@ -35,6 +35,9 @@ pub mod linux;
 pub use linux::*;
 
 #[cfg(target_os = "linux")]
+pub mod hashes;
+
+#[cfg(target_os = "linux")]
 pub mod target;
 
 #[cfg(target_os = "linux")]

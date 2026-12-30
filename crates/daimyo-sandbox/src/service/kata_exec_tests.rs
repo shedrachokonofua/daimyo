@@ -230,6 +230,12 @@ impl Kata {
                 _ => {}
             }
         }
+        // One-shot: the connection breaks before `read-job` replies.
+        if argv.iter().any(|arg| arg.contains("'read-job'"))
+            && std::fs::remove_file(self.dir.path().join("cut-read")).is_ok()
+        {
+            return;
+        }
         self.execs.fetch_add(1, Ordering::SeqCst);
         self.with_stdin
             .fetch_add(usize::from(stdin), Ordering::SeqCst);
@@ -1229,6 +1235,37 @@ async fn a_job_poll_finds_the_loss_and_settles_the_job_as_lost() {
     w.delivered("pkg/a.txt").await;
 }
 
+#[tokio::test]
+async fn a_read_whose_stream_breaks_can_be_repeated_from_the_same_cursor() {
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    let job = w.kata.dir.path().join("volume/jobs/j1");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("output.log"), "one two").unwrap();
+    std::fs::write(
+        job.join("status.json"),
+        json!({"id": "j1", "state": "running", "startedAtMs": 1, "execMs": 0}).to_string(),
+    )
+    .unwrap();
+    let read = Call::ReadJob {
+        id: "j1".into(),
+        cursor: 4,
+        wait_ms: 0,
+        max_bytes: 1024,
+    };
+    std::fs::write(w.kata.dir.path().join("cut-read"), "").unwrap();
+    let problem = within(w.service.swarm_sandbox_call(&w.principal, read.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.status(), 503, "{problem:?}");
+    assert!(problem.extra.contains_key("retry_after"), "{problem:?}");
+    let reply = within(w.call(read)).await;
+    assert!(
+        matches!(&reply, Reply::JobChunk { bytes, next_cursor: 7, .. } if bytes == b"two"),
+        "{reply:?}"
+    );
+}
+
 /// The reset deletes the marker itself. After a completed save, that is not a
 /// loss, however the reset ends.
 #[tokio::test]
@@ -1265,4 +1302,32 @@ async fn an_interrupted_reset_after_the_save_reports_no_loss() {
         };
         assert_eq!(w.read("pkg/b.txt").await, unsaved, "{fault}");
     }
+}
+
+/// Most commands change nothing. Their save takes one round trip to the pod
+/// and commits nothing; a change right after it is still saved.
+#[tokio::test]
+async fn a_save_after_no_change_is_one_exec_and_the_next_change_is_saved() {
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    w.save().await;
+    let version = w.committed().await;
+    let execs = w.kata.execs.load(Ordering::SeqCst);
+    w.save().await;
+    assert_eq!(w.kata.execs.load(Ordering::SeqCst) - execs, 1);
+    assert_eq!(w.committed().await, version);
+
+    // The next command's file is on disk, and the pod is lost after its save.
+    std::fs::write(w.kata.work().join("pkg/a.txt"), "after").unwrap();
+    w.save().await;
+    assert_ne!(w.committed().await, version);
+    w.kata.empty();
+    w.failed(read_request("pkg/a.txt"), "restored the last saved files")
+        .await;
+    assert_eq!(
+        w.read("pkg/a.txt").await,
+        Reply::Content {
+            content: b"after".to_vec()
+        }
+    );
 }

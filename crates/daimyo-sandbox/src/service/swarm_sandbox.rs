@@ -436,6 +436,35 @@ struct Collected {
     timed_out: bool,
 }
 
+/// The reply of one `read-job` exec.
+///
+/// An exec stream that breaks (an API server or kubelet connection going
+/// away) looks like the end of stdout with no exit status. That says nothing
+/// about the job, whose supervisor does not depend on the exec, so it is an
+/// unavailable error the caller may retry from the same cursor, never a
+/// [`Reply::Failed`]. A helper that did exit with a failure is an answer.
+fn read_job_reply(out: &Collected) -> Result<Reply> {
+    let err = match serde_json::from_slice(&out.stdout) {
+        Ok(reply) => return Ok(reply),
+        Err(err) => err,
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let cut = match out.exit_code {
+        None => true,
+        Some(0) => err.is_eof(),
+        Some(_) => false,
+    };
+    if cut {
+        return Err(SandboxError::Exec(format!(
+            "the exec stream of read-job ended before its reply ({err}): {}",
+            stderr.trim()
+        )));
+    }
+    Ok(Reply::Failed {
+        message: format!("daimyo-exec read-job answered {err}: {}", stderr.trim()),
+    })
+}
+
 pub(super) fn push_tail_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, dropped: &mut u64) {
     daimyo_exec::proto::push_tail_capped(buf, chunk, cap, dropped);
 }
@@ -1103,15 +1132,17 @@ impl SandboxService {
                         None,
                     )
                     .await?;
-                let reply: Reply = match serde_json::from_slice(&out.stdout) {
-                    Ok(r) => r,
-                    Err(err) => Reply::Failed {
-                        message: format!(
-                            "daimyo-exec read-job answered {err}: {}",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ),
-                    },
-                };
+                let reply = read_job_reply(&out).inspect_err(|err| {
+                    tracing::warn!(
+                        sandbox = %pod.id,
+                        slot = slot.slot,
+                        job = %id,
+                        cursor,
+                        stdout_len = out.stdout.len(),
+                        error = %err,
+                        "read-job reply was cut off; the caller may ask again from this cursor"
+                    );
+                })?;
                 if let Reply::JobChunk {
                     ref id,
                     next_cursor,
@@ -1511,7 +1542,9 @@ impl SandboxService {
         if !slot.prepared {
             return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
         }
-        let slot = self.prepare(&member, &pod, &slot, true).await?;
+        // The save itself refuses a slot whose files are gone, and that is
+        // then handled below. Only parking, which may save nothing, asks first.
+        let slot = self.prepare(&member, &pod, &slot, park).await?;
         if park {
             let mut tx = self.store.org_tx(&member.org).await?;
             let busy =
@@ -2303,6 +2336,44 @@ mod tests {
             class: "swarm-vm".to_owned(),
             roles: roles.iter().map(|r| (*r).to_owned()).collect(),
             push_fence: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_read_job_cut_off_is_retryable_and_a_helper_failure_is_an_answer() {
+        let collected = |stdout: &[u8], exit_code| Collected {
+            stdout: stdout.to_vec(),
+            stderr: b"why".to_vec(),
+            exit_code,
+            ..Collected::default()
+        };
+        let whole = serde_json::to_vec(&Reply::NotFound).unwrap();
+        // No status: the stream broke, whatever part of the reply arrived.
+        // Success with half a reply: the rest of stdout was lost.
+        for (stdout, code) in [
+            (&b""[..], None),
+            (&whole[..5], None),
+            (&b""[..], Some(0)),
+            (&whole[..5], Some(0)),
+        ] {
+            let problem = read_job_reply(&collected(stdout, code))
+                .unwrap_err()
+                .problem();
+            assert_eq!(problem.status(), 503, "{problem:?}");
+            assert!(problem.extra.contains_key("retry_after"), "{problem:?}");
+        }
+        // The helper said it failed, or answered something else entirely.
+        for (stdout, code) in [(&b""[..], Some(199)), (&b"usage"[..], Some(0))] {
+            assert!(matches!(
+                read_job_reply(&collected(stdout, code)).unwrap(),
+                Reply::Failed { message } if message.contains("why")
+            ));
+        }
+        for code in [None, Some(0)] {
+            assert_eq!(
+                read_job_reply(&collected(&whole, code)).unwrap(),
+                Reply::NotFound
+            );
         }
     }
 
