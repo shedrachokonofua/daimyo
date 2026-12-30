@@ -669,7 +669,10 @@ async fn ready_result_records_pod_uid_head_and_commands() {
 async fn command_exit_1_is_false_success_control() {
     let env = TestEnv::new(true, "15m").await;
     let member = env.add_member("builder-1").await;
-    let big = format!("python3 -c \"print('a' * {})\" && exit 1", PREPARE_OUTPUT_TAIL_BYTES + 2048);
+    let big = format!(
+        "python3 -c \"print('a' * {})\" && exit 1",
+        PREPARE_OUTPUT_TAIL_BYTES + 2048
+    );
     let res = env
         .service
         .swarm_sandbox_prepare(
@@ -970,11 +973,13 @@ async fn restart_and_replay_deliver_exactly_one_sandbox_prepared_event() {
         .await
         .unwrap();
     assert_eq!(first.len(), 1);
-    sqlx::query("UPDATE machine_effects SET claimed_until = now() - interval '1 second' WHERE id = $1")
-        .bind(first[0].id)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE machine_effects SET claimed_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(first[0].id)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
 
     // Second worker after restart reclaims the effect and completes it once.
     let second = machines::claim_prepares(&mut conn, 4, Duration::from_secs(60))
@@ -985,8 +990,16 @@ async fn restart_and_replay_deliver_exactly_one_sandbox_prepared_event() {
 
     let key = second[0].effect_key();
     let mut tx = env.store.engine_tx().await.unwrap();
-    assert!(!machines::finish_call(&mut tx, &first[0], &json!({"ok": false}), None).await.unwrap());
-    assert!(machines::finish_call(&mut tx, &second[0], &json!({"ok": true}), None).await.unwrap());
+    assert!(
+        !machines::finish_call(&mut tx, &first[0], &json!({"ok": false}), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        machines::finish_call(&mut tx, &second[0], &json!({"ok": true}), None)
+            .await
+            .unwrap()
+    );
     let instance = machines::lock(&mut tx, &instance_id).await.unwrap().unwrap();
     let dedupe = format!("prepare:{key}");
     for _ in 0..2 {
@@ -1068,12 +1081,15 @@ async fn queued_turn_with_require_sandbox_holds_slot_past_idle_ttl() {
     else {
         panic!("expected bound slot");
     };
-    sqlx::query("UPDATE swarm_sandbox_slots SET parked_at = now() - interval '10 seconds' WHERE sandbox_id = $1 AND slot = $2")
-        .bind(&sandbox_id)
-        .bind(slot.slot)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE swarm_sandbox_slots SET parked_at = now() - interval '10 seconds' \
+         WHERE sandbox_id = $1 AND slot = $2",
+    )
+    .bind(&sandbox_id)
+    .bind(slot.slot)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
 
     let task_id = daimyo_types::ids::TaskId::generate();
     sqlx::query(

@@ -1738,25 +1738,32 @@ fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
     ));
 
     // Late completion from an earlier visit is ignored in supervised mode.
-    h.deliver(
+    h.send(item(
         EventKind::SandboxPrepared,
         Some("prep"),
         json!({"ok": false, "sourceVisit": 99}),
-    );
+    ))
+    .unwrap();
     assert_eq!(h.state(), "preparing");
 
     // Ready event triggers a queued turn (never steered) guarded by podUid.
-    h.deliver(
+    h.send(item(
         EventKind::SandboxPrepared,
         Some("prep"),
         json!({
             "ok": true,
             "commit": commit,
             "head": commit,
-            "sandbox": {"id": "sbx-1", "slot": 0, "image": "img@sha256:aa", "podUid": "pod-uid-1"},
+            "sandbox": {
+                "id": "sbx-1",
+                "slot": 0,
+                "image": "img@sha256:aa",
+                "podUid": "pod-uid-1"
+            },
             "sourceVisit": 1
         }),
-    );
+    ))
+    .unwrap();
     assert_eq!(h.state(), "ready");
     assert!(matches!(
         h.turns().last().unwrap(),
@@ -1776,7 +1783,11 @@ fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
                     "prepareSandbox": {
                         "name": "empty",
                         "timeout": "1m",
-                        "checkout": {"path": "'app'", "repo": "'org/app'", "commit": format!("'{commit}'")},
+                        "checkout": {
+                            "path": "'app'",
+                            "repo": "'org/app'",
+                            "commit": format!("'{commit}'")
+                        },
                         "commands": "[]"
                     }
                 }]
@@ -1798,7 +1809,11 @@ fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
         "initial": "p",
         "states": {"p": {"enter": [{"prepareSandbox": {
             "name": "bad", "timeout": "1m",
-            "checkout": {"path": "'../escape'", "repo": "'org/app'", "commit": format!("'{commit}'")}
+            "checkout": {
+                "path": "'../escape'",
+                "repo": "'org/app'",
+                "commit": format!("'{commit}'")
+            }
         }}]}}
     }))
     .unwrap();
@@ -1833,5 +1848,10 @@ fn legacy_machine_definition_omits_sandbox_prepare_fields() {
     assert!(!run_turn.contains_key("requireSandbox"));
     let h = Harness::start(def, json!({})).unwrap();
     let effect_json = serde_json::to_value(h.turns()[0]).unwrap();
-    assert!(!effect_json.as_object().unwrap().contains_key("requireSandboxPodUid"));
+    assert!(
+        !effect_json
+            .as_object()
+            .unwrap()
+            .contains_key("requireSandboxPodUid")
+    );
 }

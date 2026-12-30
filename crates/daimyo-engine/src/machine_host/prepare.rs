@@ -40,9 +40,8 @@ const MAX_LEASE: Duration = Duration::from_secs(
 /// Scrubs secrets and enforces the output tail byte bound on `result`.
 pub fn redact_result(result: &mut PrepareResult) {
     if let Some(failure) = result.failure.as_mut() {
-        let scrubbed_msg = crate::recall_scrub::scrub_secrets(&crate::redact::failure_message(
-            &failure.message,
-        ));
+        let scrubbed_msg =
+            crate::recall_scrub::scrub_secrets(&crate::redact::failure_message(&failure.message));
         failure.message = trim_tail_utf8(&scrubbed_msg, PREPARE_OUTPUT_TAIL_BYTES);
         let scrubbed_tail = crate::recall_scrub::scrub_secrets(&crate::redact::failure_message(
             &failure.output_tail,
@@ -75,11 +74,7 @@ pub async fn tick(deps: &Arc<EngineDeps>, sandbox: &SandboxService) -> Result<bo
 }
 
 /// Background worker loop for `prepareSandbox` effects.
-pub async fn run(
-    deps: Arc<EngineDeps>,
-    sandbox: Arc<SandboxService>,
-    shutdown: CancellationToken,
-) {
+pub async fn run(deps: Arc<EngineDeps>, sandbox: Arc<SandboxService>, shutdown: CancellationToken) {
     let mut idle = Duration::from_millis(250);
     loop {
         let worked = match tick(&deps, sandbox.as_ref()).await {
@@ -127,7 +122,9 @@ async fn member_principal(
     instance: &InstanceRow,
 ) -> Result<Result<Principal, String>, Problem> {
     if instance.host_kind != super::HOST {
-        return Ok(Err("prepareSandbox is supported only on session machines".to_owned()));
+        return Ok(Err(
+            "prepareSandbox is supported only on session machines".to_owned()
+        ));
     }
     let session_id: SessionId = instance.host_id.parse().map_err(super::internal)?;
     let Some(row) = sessions::get(conn, &session_id)
@@ -275,7 +272,9 @@ mod tests {
     #[test]
     fn redact_result_scrubs_secrets_and_bounds_tail() {
         let mut big = "x".repeat(PREPARE_OUTPUT_TAIL_BYTES + 2048);
-        big.push_str(" sk-live0123456789abcdef Authorization: Bearer abcdef0123456789abcdef password=hunter2hunter2");
+        big.push_str(
+            " sk-live0123456789abcdef Authorization: Bearer abcdef0123456789abcdef password=hunter2hunter2",
+        );
         let mut result = PrepareResult {
             ok: false,
             head: None,
@@ -294,8 +293,16 @@ mod tests {
         redact_result(&mut result);
         let failure = result.failure.unwrap();
         assert!(failure.output_tail.len() <= PREPARE_OUTPUT_TAIL_BYTES);
-        for secret in ["live0123456789abcdef", "abcdef0123456789abcdef", "hunter2hunter2", "test9876543210"] {
-            assert!(!failure.output_tail.contains(secret), "tail leaked {secret}");
+        for secret in [
+            "live0123456789abcdef",
+            "abcdef0123456789abcdef",
+            "hunter2hunter2",
+            "test9876543210",
+        ] {
+            assert!(
+                !failure.output_tail.contains(secret),
+                "tail leaked {secret}"
+            );
             assert!(!failure.message.contains(secret), "msg leaked {secret}");
         }
     }

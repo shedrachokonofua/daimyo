@@ -468,7 +468,10 @@ pub fn validate_calls(spec: &SwarmMachineSpec) -> Vec<String> {
                 "states.{name}: a call needs grantsFrom, the agent whose grants it uses"
             ));
         }
-        if actions.iter().any(|a| matches!(a, Action::PrepareSandbox(_))) {
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::PrepareSandbox(_)))
+        {
             out.push(format!(
                 "states.{name}: prepareSandbox is supported only on session machines"
             ));

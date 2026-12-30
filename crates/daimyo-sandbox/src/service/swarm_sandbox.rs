@@ -427,9 +427,9 @@ pub fn describe(spec: &SwarmSandboxSpec, class: &SandboxClassSpec, nix: bool) ->
 
 /// What came out of one exec (tail kept, exact dropped byte counts).
 #[derive(Debug, Default)]
-struct Collected {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(super) struct Collected {
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
     stdout_dropped: u64,
     stderr_dropped: u64,
     exit_code: Option<i32>,
@@ -898,8 +898,9 @@ impl SandboxService {
         })?;
         let required_pod_uid = {
             let mut tx = self.store.org_tx(&member.org).await?;
-            let uid = daimyo_store::tasks::active_required_sandbox_pod_uid(&mut tx, &member.session)
-                .await?;
+            let uid =
+                daimyo_store::tasks::active_required_sandbox_pod_uid(&mut tx, &member.session)
+                    .await?;
             tx.commit().await.map_err(daimyo_store::StoreError::from)?;
             uid
         };
@@ -935,7 +936,8 @@ impl SandboxService {
                     SandboxError::Refused(Box::new(
                         Problem::new(ProblemKind::Conflict)
                             .with_detail(format!(
-                                "sandbox_replaced: expected pod {expected_uid}, observed pod missing"
+                                "sandbox_replaced: expected pod {expected_uid}, \
+                                 observed pod missing"
                             ))
                             .with_extra("code", json!("sandbox_replaced")),
                     ))
@@ -1669,7 +1671,10 @@ impl SandboxService {
 
     /// The swarm's ready swarm pod, or what to wait for: starts one when it
     /// has none, or only a failed or deleted one.
-    pub(super) async fn swarm_pod(&self, member: &Member) -> Result<std::result::Result<SandboxRow, Waiting>> {
+    pub(super) async fn swarm_pod(
+        &self,
+        member: &Member,
+    ) -> Result<std::result::Result<SandboxRow, Waiting>> {
         loop {
             let mut tx = self.store.org_tx(&member.org).await?;
             let head = swarm_sandbox_slots::lock(&mut tx, &member.swarm)

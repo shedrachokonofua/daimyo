@@ -1585,13 +1585,11 @@ pub async fn set_required_sandbox_pod_uid(
     task: &TaskId,
     pod_uid: &str,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE tasks SET required_sandbox_pod_uid = $2, updated_at = now() WHERE id = $1",
-    )
-    .bind(task.as_str())
-    .bind(jsonb::text(pod_uid).as_ref())
-    .execute(conn)
-    .await?;
+    sqlx::query("UPDATE tasks SET required_sandbox_pod_uid = $2, updated_at = now() WHERE id = $1")
+        .bind(task.as_str())
+        .bind(jsonb::text(pod_uid).as_ref())
+        .execute(conn)
+        .await?;
     Ok(())
 }
 

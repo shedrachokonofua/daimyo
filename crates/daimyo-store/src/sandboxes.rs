@@ -555,9 +555,11 @@ pub async fn set_pod_uid(conn: &mut PgConnection, id: &str, pod_uid: &str) -> Re
 
 /// Reads the recorded Kubernetes `metadata.uid` of `id`, if known.
 pub async fn pod_uid(conn: &mut PgConnection, id: &str) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT pod_uid FROM sandboxes WHERE id = $1")
-        .bind(id)
-        .fetch_optional(conn)
-        .await?
-        .flatten())
+    Ok(
+        sqlx::query_scalar("SELECT pod_uid FROM sandboxes WHERE id = $1")
+            .bind(id)
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+    )
 }

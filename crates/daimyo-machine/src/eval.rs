@@ -2171,10 +2171,9 @@ fn prepare_sandbox(
                     match item {
                         Value::String(cmd) => out.push(cmd),
                         _ => {
-                            return Err(format!(
-                                "prepareSandbox.commands[{i}] expected a string"
-                            )
-                            .into());
+                            return Err(
+                                format!("prepareSandbox.commands[{i}] expected a string").into()
+                            );
                         }
                     }
                 }

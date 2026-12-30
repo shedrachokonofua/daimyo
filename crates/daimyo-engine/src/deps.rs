@@ -77,8 +77,14 @@ impl SandboxCleaner for daimyo_sandbox::SandboxService {
         session: &str,
         expected_uid: &str,
     ) -> Result<(), String> {
-        daimyo_sandbox::SandboxService::verify_required_sandbox(self, org, swarm, session, expected_uid)
-            .await
+        daimyo_sandbox::SandboxService::verify_required_sandbox(
+            self,
+            org,
+            swarm,
+            session,
+            expected_uid,
+        )
+        .await
     }
 }
 

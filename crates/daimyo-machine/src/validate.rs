@@ -710,7 +710,10 @@ fn check_action(
                 f.pure_cel(&format!("{at}.runTurn.item"), expr);
             }
             if let Some(guard) = &a.require_sandbox {
-                f.pure_cel(&format!("{at}.runTurn.requireSandbox.podUid"), &guard.pod_uid);
+                f.pure_cel(
+                    &format!("{at}.runTurn.requireSandbox.podUid"),
+                    &guard.pod_uid,
+                );
             }
             if a.retry.as_ref().is_some_and(|p| !p.valid()) {
                 f.error(
@@ -923,8 +926,14 @@ fn check_action(
                     ),
                 );
             }
-            f.pure_cel(&format!("{at}.prepareSandbox.checkout.path"), &a.checkout.path);
-            f.pure_cel(&format!("{at}.prepareSandbox.checkout.repo"), &a.checkout.repo);
+            f.pure_cel(
+                &format!("{at}.prepareSandbox.checkout.path"),
+                &a.checkout.path,
+            );
+            f.pure_cel(
+                &format!("{at}.prepareSandbox.checkout.repo"),
+                &a.checkout.repo,
+            );
             f.pure_cel(
                 &format!("{at}.prepareSandbox.checkout.commit"),
                 &a.checkout.commit,

@@ -577,11 +577,7 @@ async fn full(conn: &mut PgConnection, sandbox: &str) -> Result<Bind> {
 
 /// Ends parking on a bound slot held by `session` whose pod matches `pod_uid`.
 /// Called when a turn with `requireSandbox` for that pod is queued.
-pub async fn unpark_for_pod(
-    conn: &mut PgConnection,
-    session: &str,
-    pod_uid: &str,
-) -> Result<bool> {
+pub async fn unpark_for_pod(conn: &mut PgConnection, session: &str, pod_uid: &str) -> Result<bool> {
     Ok(sqlx::query(
         "UPDATE swarm_sandbox_slots h SET parked_at = NULL, updated_at = now() \
          FROM sandboxes p \

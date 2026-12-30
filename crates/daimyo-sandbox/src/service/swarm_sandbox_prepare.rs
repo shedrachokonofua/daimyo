@@ -304,7 +304,9 @@ impl SandboxService {
     ) -> Result<Option<String>> {
         let mut conn = self.store.org_tx(org).await?;
         let recorded = sandboxes::pod_uid(&mut conn, &pod.id).await?;
-        conn.commit().await.map_err(daimyo_store::StoreError::from)?;
+        conn.commit()
+            .await
+            .map_err(daimyo_store::StoreError::from)?;
         let live = if let Some(pod_name) = pod.pod.as_deref() {
             self.pods(org)
                 .get_opt(pod_name)
@@ -317,11 +319,10 @@ impl SandboxService {
         };
         if let Some(ref uid) = live
             && recorded.as_deref() != Some(uid.as_str())
+            && let Ok(mut tx) = self.store.org_tx(org).await
         {
-            if let Ok(mut tx) = self.store.org_tx(org).await {
-                let _ = sandboxes::set_pod_uid(&mut tx, &pod.id, uid).await;
-                let _ = tx.commit().await;
-            }
+            let _ = sandboxes::set_pod_uid(&mut tx, &pod.id, uid).await;
+            let _ = tx.commit().await;
         }
         Ok(live.or(recorded))
     }
@@ -828,7 +829,9 @@ impl SandboxService {
         timeout: Duration,
     ) -> Result<ShellRun> {
         let deadline = Instant::now() + timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX).max(1);
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
         let nix = self.member_nix(&member.class);
         let job_id = format!("prep-{}", ulid::Ulid::generate());
         let start_req = Request::Start {
@@ -879,7 +882,9 @@ impl SandboxService {
             }
             Ok(other) => {
                 return Ok(ShellRun::Finished {
-                    outcome: ExecOutcome::NotStarted(format!("unexpected start-job reply: {other:?}")),
+                    outcome: ExecOutcome::NotStarted(format!(
+                        "unexpected start-job reply: {other:?}"
+                    )),
                     output: start_out.stderr,
                 });
             }
@@ -904,7 +909,8 @@ impl SandboxService {
             let wait_ms = u64::try_from(left.as_millis())
                 .unwrap_or(READ_JOB_WAIT_CAP_MS)
                 .min(READ_JOB_WAIT_CAP_MS);
-            let read_timeout = Duration::from_millis(wait_ms).saturating_add(Duration::from_secs(10));
+            let read_timeout =
+                Duration::from_millis(wait_ms).saturating_add(Duration::from_secs(10));
             let read_argv = crate::exec::bounded_argv(
                 read_job_argv(&job_id, cursor, wait_ms, 1024 * 1024),
                 read_timeout,
@@ -920,11 +926,14 @@ impl SandboxService {
                 OP_REPLY_CAP,
                 None,
             );
-            let chunk_out = match tokio::time::timeout(left.saturating_add(Duration::from_secs(2)), read_fut).await {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => return Ok(ShellRun::Timeout { output: combined }),
-            };
+            let chunk_out =
+                match tokio::time::timeout(left.saturating_add(Duration::from_secs(2)), read_fut)
+                    .await
+                {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => return Ok(ShellRun::Timeout { output: combined }),
+                };
             match serde_json::from_slice::<Reply>(&chunk_out.stdout) {
                 Ok(Reply::JobChunk {
                     bytes,
