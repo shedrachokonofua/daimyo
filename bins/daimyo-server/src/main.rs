@@ -53,7 +53,7 @@ enum Command {
         bucket: String,
         /// Image reference that names this command in its result.
         #[arg(long, env = "DAIMYO_SERVER_IMAGE")]
-        image: String,
+        image: Option<String>,
     },
 }
 
@@ -95,7 +95,10 @@ async fn run() -> ExitCode {
         Command::StorageCheck { bucket, image } => match prepare(cli.config, None) {
             Ok((config, _)) => {
                 let telemetry = daimyo_telemetry::init(SERVICE, config.otel.endpoint.as_deref());
-                (telemetry, storage_check(&config, &bucket, &image).await)
+                (
+                    telemetry,
+                    storage_check(&config, &bucket, image.as_deref()).await,
+                )
             }
             Err(error) => (daimyo_telemetry::init(SERVICE, None), Err(error)),
         },
@@ -158,7 +161,7 @@ fn prepare(
 }
 
 /// Runs the storage check with only the endpoint and its secret references.
-async fn storage_check(config: &Config, bucket: &str, image: &str) -> Result<(), Error> {
+async fn storage_check(config: &Config, bucket: &str, image: Option<&str>) -> Result<(), Error> {
     let storage = daimyo_archive::StorageConfig {
         endpoint: config.storage.endpoint.clone(),
         access_key_id: config.storage.access_key_id.clone(),

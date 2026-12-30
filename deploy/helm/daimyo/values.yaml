@@ -219,7 +219,9 @@ migrate:
   # only place its error is logged) until then.
   ttlSecondsAfterFinished: 86400
   storageCheck:
-    # -- Bucket for create-only storage check. Empty disables the check.
+    # -- Bucket for the create-only storage check. It runs before the database
+    # migration: in the migrate Job on upgrade, in the server pod on install.
+    # Empty disables the check. config.auditExport.reconcileFrom requires it.
     bucket: ""
 
 # -- Names of existing Secrets holding credentials. The chart creates only the
@@ -437,7 +439,8 @@ config:
     # -- Turns audit export recovery on: a pass at start and at 00:15 UTC
     # covers this day (YYYY-MM-DD) through yesterday, and never less than the
     # last seven days. Empty leaves recovery off: only the previous day is
-    # exported, at 00:15 UTC.
+    # exported, at 00:15 UTC. A day here requires migrate.enabled and
+    # migrate.storageCheck.bucket: the chart does not render without them.
     reconcileFrom: ""
   # -- OpenTelemetry OTLP/HTTP export (§15.4); null stays local-only.
   otel:

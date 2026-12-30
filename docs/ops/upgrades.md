@@ -18,14 +18,20 @@ days. A release with unchanged values only exports the previous day. The server
 logs `audit export schedule` with `mode=on` or `mode=off` at start. To turn
 recovery off, set the value back to `""` and upgrade.
 
+Recovery writes archives, so it requires the storage check below. The chart does
+not render with `reconcileFrom` set when `migrate.storageCheck.bucket` is empty
+or `migrate.enabled` is `false`.
+
 Migration 0170 adds the nullable column `audit_exports.verified_at`. The
 previous server runs on this schema.
 
 **Storage check.** Set `migrate.storageCheck.bucket` to one audit bucket to run
 a create-only check before each database migration. The check writes
 `preflight/create-only/<UUID>`, requires the store to refuse a second write, and
-reads the first bytes back. A storage outage then blocks the upgrade. To turn
-the check off, set the value back to `""` and upgrade.
+reads the first bytes back. On upgrade it runs in the migrate Job. A fresh
+install has no such hook, so the server pod runs it before the server starts. A
+storage outage then blocks the upgrade or the install. To turn the check off,
+turn recovery off, set the value back to `""` and upgrade.
 
 ## A server that stops in time (no migrations)
 

@@ -13,7 +13,8 @@
 #     `cnpg.enabled` (S-D3);
 #   - e2e's CNPG values name ceph-rbd (S-D4).
 #   - audit export recovery is off and the storage check absent until their
-#     values are set, on install and on upgrade;
+#     values are set, on install and on upgrade. Recovery requires the check,
+#     which runs before the server starts on install;
 #   - every container and initContainer meets the PodSecurity `restricted`
 #     profile in its own securityContext, NATS subchart and dev-postgres
 #     included (campaign 2 S3-03);
@@ -292,21 +293,58 @@ for release in "" --is-upgrade; do
   printf '%s\n' "$opted" | grep -Fqx '    reconcile_from = "2026-01-01"' \
     || fail "$label: config.auditExport.reconcileFrom does not reach daimyo.toml"
 done
-job="$(render --is-upgrade --set migrate.storageCheck.bucket=audit-bucket \
-  --show-only templates/migrate-job.yaml)"
-order="$(printf '%s\n' "$job" | containers | awk '{ printf "%s ", $1 }')"
+# The check runs before the migration: in the migrate Job on upgrade, and in
+# the server Deployment on install, where the pre-upgrade hook does not run.
+# Prints the initContainers and containers of one template, in order.
+pod_order() { # <template> <helm args...>
+  template="$1"
+  shift
+  render "$@" --show-only "templates/$template" | containers | awk '{ printf "%s ", $1 }'
+}
+storage_check_of() { # <template> <helm args...>
+  template="$1"
+  shift
+  render "$@" --show-only "templates/$template" | awk '
+    /^        - name: storage-check$/ { keep = 1; print; next }
+    /^        - name: / || /^      containers:$/ { keep = 0 }
+    keep'
+}
+bucket="--set migrate.storageCheck.bucket=audit-bucket"
+order="$(pod_order migrate-job.yaml --is-upgrade $bucket)"
 [ "$order" = "wait-for-db render-config storage-check migrate " ] \
-  || fail "storage check: migrate Job containers are '$order'"
-check="$(printf '%s\n' "$job" | awk '/^        - name: storage-check$/ { keep = 1 }
-  /^      containers:$/ { keep = 0 } keep')"
+  || fail "storage check: upgrade migrate Job containers are '$order'"
+order="$(pod_order deployment.yaml $bucket)"
+[ "$order" = "wait-for-db render-config storage-check server " ] \
+  || fail "storage check: install server Deployment containers are '$order'"
+order="$(pod_order deployment.yaml --is-upgrade $bucket)"
+[ "$order" = "render-config server " ] \
+  || fail "storage check: upgrade server Deployment containers are '$order'"
+check="$(storage_check_of migrate-job.yaml --is-upgrade $bucket)"
 for want in '- storage-check' '- "audit-bucket"' 'key: AWS_ACCESS_KEY_ID' \
   'key: AWS_SECRET_ACCESS_KEY' 'mountPath: /etc/daimyo'; do
   printf '%s\n' "$check" | grep -Fq -- "$want" || fail "storage check: missing '$want'"
 done
-if render --is-upgrade --set migrate.storageCheck.bucket= \
-  --show-only templates/migrate-job.yaml | grep -q 'storage-check'; then
-  fail "storage check: an empty bucket still renders the init container"
-fi
+[ "$(storage_check_of deployment.yaml $bucket)" = "$check" ] \
+  || fail "storage check: the install check differs from the upgrade check"
+for release in "" --is-upgrade; do
+  if render $release --set migrate.storageCheck.bucket= | grep -q 'name: storage-check'; then
+    fail "${release:-install}: an empty bucket still renders the storage check"
+  fi
+done
+
+# Recovery writes archives, so it does not render without the storage check.
+for release in "" --is-upgrade; do
+  for unchecked in 'migrate.storageCheck.bucket=' 'migrate.enabled=false'; do
+    label="${release:-install} with $unchecked"
+    if error="$(render $release $bucket --set config.auditExport.reconcileFrom=2026-01-01 \
+      --set "$unchecked" 2>&1)"; then
+      fail "$label: reconcileFrom renders without the storage check"
+    else
+      printf '%s\n' "$error" | grep -Fq 'config.auditExport.reconcileFrom needs migrate.enabled=true and migrate.storageCheck.bucket' \
+        || fail "$label: the render failure does not name the rule: $error"
+    fi
+  done
+done
 
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed\n' "$failures" >&2

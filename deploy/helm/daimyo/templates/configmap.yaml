@@ -12,6 +12,9 @@
 {{- if .Values.config.signer.tokenFile }}{{ fail "config.signer.tokenFile was removed: the chart sets OpenBao auth from openbao.* (openbao.kubernetesAuth, or openbao.auth=token with openbao.token)" }}{{- end }}
 {{- if .Values.config.secrets.tokenFile }}{{ fail "config.secrets.tokenFile was removed: the chart sets OpenBao auth from openbao.* (openbao.kubernetesAuth, or openbao.auth=token with openbao.token)" }}{{- end }}
 {{- if (.Values.secretFiles).openbaoToken }}{{ fail "secretFiles.openbaoToken was removed: use openbao.kubernetesAuth, or openbao.auth=token with openbao.token" }}{{- end }}
+{{- if (.Values.config.auditExport | default dict).reconcileFrom }}
+{{- if not (and .Values.migrate.enabled (.Values.migrate.storageCheck | default dict).bucket) }}{{ fail "config.auditExport.reconcileFrom needs migrate.enabled=true and migrate.storageCheck.bucket: recovery writes archives, so the storage check must run first" }}{{- end }}
+{{- end }}
 {{- $searchBackend := ((.Values.search).backend) | default "postgres" }}
 {{- if not (has $searchBackend (list "postgres" "delphi")) }}{{ fail (printf "search.backend must be postgres or delphi, not %q" $searchBackend) }}{{- end }}
 apiVersion: v1
