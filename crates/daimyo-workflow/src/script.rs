@@ -21,7 +21,7 @@ use daimyo_types::crd::{SCRIPT_CALLS_MAX, ScriptLanguage, ScriptWorkflow, Workfl
 use daimyo_types::ids::{AgentName, OperationName, ProjectName};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use daimyo_types::workload::Workload;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +42,55 @@ pub(crate) const RUNNER_STEP: &str = "script";
 
 /// The phase path of a call made outside any `phase()` (§11.5).
 pub(crate) const ROOT_PHASE: &str = ".";
+
+/// Failure reasons retried by default when a script `agent()` call sets `retry`
+/// without specifying `retryOn`.
+///
+/// Only transient runtime/infrastructure failures are included; caller-driven
+/// cancellations, budget exhaustion, policy denials, schema mismatches, limits,
+/// outcome rejections, availability holds, timeouts, and agent errors require
+/// explicit opt-in (and `canceled`/`budget` are never retried).
+pub const DEFAULT_RETRYABLE_REASONS: [FailureReason; 3] = [
+    FailureReason::Start,
+    FailureReason::Crash,
+    FailureReason::Lost,
+];
+
+/// Default exponential backoff when a script `agent()` retry omits `backoff`.
+fn default_retry_backoff() -> daimyo_types::crd::StepBackoff {
+    daimyo_types::crd::StepBackoff {
+        initial: daimyo_types::crd::Duration::from_secs(1),
+        max: daimyo_types::crd::Duration::from_secs(30),
+    }
+}
+
+/// Classified retry policy for a script `agent()` call (§11.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptAgentRetry {
+    /// Total attempts allowed, including the first (must be `1..=SCRIPT_CALLS_MAX`).
+    pub max_attempts: u32,
+    /// Exponential backoff bounds between attempts (defaults to 1s..=30s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff: Option<daimyo_types::crd::StepBackoff>,
+    /// Structured [`FailureReason`] values eligible for retry; defaults to
+    /// [`DEFAULT_RETRYABLE_REASONS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_on: Option<Vec<FailureReason>>,
+}
+
+impl ScriptAgentRetry {
+    /// Checks that `maxAttempts` is usable within the script call cap.
+    fn validate(&self) -> Result<(), Problem> {
+        if self.max_attempts == 0 || self.max_attempts > SCRIPT_CALLS_MAX {
+            return Err(invalid_input(
+                "retry.maxAttempts must be between 1 and the script call limit",
+                vec![format!("retry.maxAttempts: {}", self.max_attempts)],
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// One call a runner reports (§11.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +120,9 @@ pub enum ScriptCall {
             skip_serializing_if = "Option::is_none"
         )]
         reasoning_effort: Option<String>,
+        /// Optional classified retry policy using structured [`FailureReason`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<ScriptAgentRetry>,
     },
     /// Create an approval and wait for it to be resolved.
     Approval {
@@ -168,10 +220,7 @@ pub async fn report_call(
         .as_ref()
         .ok_or_else(|| into_problem("the workflow is not a script"))?;
     let path = step_path(site)?;
-    if let Some(existing) = workflow_steps::get(&mut tx, run_id, &path, 1)
-        .await
-        .map_err(into_problem)?
-    {
+    if let Some(existing) = latest_step(&mut tx, run_id, &path).await? {
         // The same call replaying is a resume. A different call that lands on
         // the same key aliases two calls onto one step, which a deterministic
         // script must not do (§11.5).
@@ -181,19 +230,24 @@ pub async fn report_call(
                 vec![format!("script-key-reused: {path}")],
             ));
         }
+        if existing.step_type == "agent" && existing.state == WorkflowStepState::Failed {
+            let result = resume_failed_agent(&mut tx, deps, &run, script, &existing).await?;
+            tx.commit().await.map_err(into_problem)?;
+            return result;
+        }
         let outcome = outcome_of(&existing);
         drop(tx);
         return Ok(outcome);
     }
     enforce_call_budget(&mut tx, &run, script).await?;
     let outcome = match call {
-        ScriptCall::Agent { .. } => start_agent(&mut tx, deps, &run, &path, call).await?,
-        ScriptCall::Approval { .. } => start_approval(&mut tx, &run, &path, call).await?,
-        ScriptCall::Sleep { .. } => start_sleep(&mut tx, &run, &path, call).await?,
-        ScriptCall::WaitEvent { .. } => start_event_wait(&mut tx, &run, &path, call).await?,
-    };
+        ScriptCall::Agent { .. } => start_agent_attempt(&mut tx, deps, &run, &path, call, 1).await,
+        ScriptCall::Approval { .. } => Ok(Ok(start_approval(&mut tx, &run, &path, call).await?)),
+        ScriptCall::Sleep { .. } => Ok(Ok(start_sleep(&mut tx, &run, &path, call).await?)),
+        ScriptCall::WaitEvent { .. } => Ok(Ok(start_event_wait(&mut tx, &run, &path, call).await?)),
+    }?;
     tx.commit().await.map_err(into_problem)?;
-    Ok(outcome)
+    outcome
 }
 
 /// Records the runner task as the script run's `script` step (§11.5).
@@ -542,26 +596,133 @@ async fn enforce_call_budget(
     Ok(())
 }
 
-/// Starts the agent task of a call, or re-attaches to the one its key owns.
-async fn start_agent(
+/// Computes the effective child task deadline for a script `agent()` call,
+/// clamping `opts.timeout` to the remaining parent workflow deadline.
+///
+/// Rejects malformed or zero timeouts and already-expired parent deadlines so
+/// `Some(Duration::ZERO)` is never silently widened to no deadline downstream.
+fn effective_agent_deadline(
+    timeout: Option<&str>,
+    run_deadline: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<Option<std::time::Duration>, Problem> {
+    let requested = match timeout {
+        Some(raw) => {
+            let parsed = daimyo_types::crd::Duration::parse(raw).map_err(|_| {
+                invalid_input(
+                    "the agent call timeout is not a duration",
+                    vec![format!("timeout: {raw:?}")],
+                )
+            })?;
+            if parsed.as_secs() == 0 {
+                return Err(invalid_input(
+                    "the agent call timeout must be positive",
+                    vec![format!("timeout: {raw:?}")],
+                ));
+            }
+            Some(parsed.to_std())
+        }
+        None => None,
+    };
+    let Some(end) = run_deadline else {
+        return Ok(requested);
+    };
+    if end <= now {
+        return Err(conflict("the workflow run deadline has passed"));
+    }
+    let remaining = (end - now).to_std().unwrap_or(std::time::Duration::ZERO);
+    if remaining.is_zero() {
+        return Err(conflict("the workflow run deadline has passed"));
+    }
+    Ok(Some(match requested {
+        Some(req) => req.min(remaining),
+        None => remaining,
+    }))
+}
+
+/// Decides whether a failed agent task attempt should retry based on structured
+/// [`TaskState`] and [`FailureReason`] (never message regexes), returning the
+/// earliest time the next attempt may start if eligible before `run_deadline`.
+fn classify_retry(
+    retry: &ScriptAgentRetry,
+    attempt: i32,
+    state: TaskState,
+    failure_reason: Option<FailureReason>,
+    ended_at: DateTime<Utc>,
+    run_deadline: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    if attempt < 1 || (attempt as u32) >= retry.max_attempts {
+        return None;
+    }
+    if state == TaskState::Canceled {
+        return None;
+    }
+    let reason =
+        failure_reason.or_else(|| (state == TaskState::Lost).then_some(FailureReason::Lost))?;
+    if matches!(reason, FailureReason::Canceled | FailureReason::Budget) {
+        return None;
+    }
+    let allowed = retry
+        .retry_on
+        .as_deref()
+        .unwrap_or(&DEFAULT_RETRYABLE_REASONS);
+    if !allowed.contains(&reason) {
+        return None;
+    }
+    let backoff = retry.backoff.clone().unwrap_or_else(default_retry_backoff);
+    let delay_secs = backoff.delay_seconds(attempt as u32);
+    let due_at = ended_at.checked_add_signed(chrono::TimeDelta::seconds(delay_secs as i64))?;
+    if run_deadline.is_some_and(|end| due_at >= end) {
+        return None;
+    }
+    Some(due_at)
+}
+
+/// Builds the structured problem returned when an agent call fails terminally.
+fn agent_failure_problem(
+    task_id: &str,
+    state: TaskState,
+    failure_reason: Option<FailureReason>,
+) -> Problem {
+    let error = format!("agent task {task_id} {state}");
+    let problem = invalid_input("the agent call failed", vec![error])
+        .with_extra("taskState", json!(state.to_string()));
+    match failure_reason {
+        Some(reason) => problem.with_extra("failureReason", json!(reason.to_string())),
+        None => problem,
+    }
+}
+
+/// Starts attempt `attempt` of an agent call, or re-attaches to the task its key owns.
+///
+/// The outer `Result` carries store/admission errors (which roll back the tx);
+/// the inner `Result` carries a terminal agent-task failure (committed so the
+/// failed step row is preserved).
+async fn start_agent_attempt(
     conn: &mut PgConnection,
     deps: &WorkflowDeps,
     run: &WorkflowRunRow,
     path: &str,
     call: &ScriptCall,
-) -> Result<ScriptCallOutcome, Problem> {
+    attempt: i32,
+) -> Result<Result<ScriptCallOutcome, Problem>, Problem> {
     let ScriptCall::Agent {
         agent,
         operation,
         input,
         endpoint,
+        timeout,
         model,
         reasoning_effort,
-        ..
+        retry,
     } = call
     else {
         return Err(into_problem("not an agent call"));
     };
+    if let Some(retry) = retry {
+        retry.validate()?;
+    }
+    let deadline = effective_agent_deadline(timeout.as_deref(), run.deadline, Utc::now())?;
     let (project, agent) = parse_agent(&run.project, agent)?;
     let operation: OperationName = operation.parse().map_err(|_| {
         invalid_input(
@@ -582,11 +743,11 @@ async fn start_agent(
                 operation,
                 input: input.clone(),
                 endpoint: endpoint.clone(),
-                idempotency_key: launcher::idempotency_key(&run.id, path, 1),
+                idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
                 trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
                 model: model.clone(),
                 reasoning_effort: reasoning_effort.clone(),
-                deadline: None,
+                deadline,
                 priority: None,
                 fairness_key: None,
             },
@@ -600,8 +761,8 @@ async fn start_agent(
         path,
         &leaf(path),
         "agent",
-        1,
-        Some(call_fingerprint(call)),
+        attempt,
+        Some(recorded_agent_call(call)),
         Some(engine::StepTask {
             id: started.id.to_string(),
             endpoint: endpoint.clone().unwrap_or_else(|| "stable".to_owned()),
@@ -612,18 +773,43 @@ async fn start_agent(
     .await?;
     if state == TaskState::Succeeded {
         let output = task.value.unwrap_or(Value::Null);
-        let row = fresh_row(conn, &run.id, path).await?;
+        let row = fresh_row_attempt(conn, &run.id, path, attempt).await?;
         engine::complete_step(conn, run, &row, &output).await?;
-        let row = fresh_row(conn, &run.id, path).await?;
-        return Ok(done(&row, output));
+        let row = fresh_row_attempt(conn, &run.id, path, attempt).await?;
+        return Ok(Ok(done(&row, output)));
     }
     if state.is_terminal() {
         let error = format!("agent task {} {state}", started.id);
-        let row = fresh_row(conn, &run.id, path).await?;
+        let row = fresh_row_attempt(conn, &run.id, path, attempt).await?;
         engine::fail_step(conn, run, &row, &error).await?;
-        return Err(invalid_input("the agent call failed", vec![error]));
+        let row = fresh_row_attempt(conn, &run.id, path, attempt).await?;
+        if let Some(due_at) = retry.as_ref().and_then(|policy| {
+            classify_retry(
+                policy,
+                attempt,
+                state,
+                task.failure_reason,
+                row.ended_at.unwrap_or(row.started_at),
+                run.deadline,
+            )
+        }) {
+            return Ok(Ok(ScriptCallOutcome {
+                step_path: path.to_owned(),
+                done: false,
+                output: None,
+                task_id: None,
+                approval_id: None,
+                due_at: Some(due_at),
+                completed_at: None,
+            }));
+        }
+        return Ok(Err(agent_failure_problem(
+            started.id.as_str(),
+            state,
+            task.failure_reason,
+        )));
     }
-    Ok(ScriptCallOutcome {
+    Ok(Ok(ScriptCallOutcome {
         step_path: path.to_owned(),
         done: false,
         output: None,
@@ -631,7 +817,64 @@ async fn start_agent(
         approval_id: None,
         due_at: None,
         completed_at: None,
-    })
+    }))
+}
+
+/// Resumes a failed agent step: waits for backoff, launches the next attempt
+/// when retryable and due, or returns the structured terminal failure.
+async fn resume_failed_agent(
+    conn: &mut PgConnection,
+    deps: &WorkflowDeps,
+    run: &WorkflowRunRow,
+    script: &ScriptWorkflow,
+    row: &WorkflowStepRow,
+) -> Result<Result<ScriptCallOutcome, Problem>, Problem> {
+    let Some(task_id) = &row.task_id else {
+        return Ok(Err(invalid_input(
+            "the agent call failed",
+            vec!["missing task id".to_owned()],
+        )));
+    };
+    let id = task_id.parse().map_err(into_problem)?;
+    let task = deps.tasks.task_state(&id).await?;
+    let call = row
+        .input
+        .as_ref()
+        .and_then(|input| serde_json::from_value::<ScriptCall>(input.clone()).ok());
+    let retry = match &call {
+        Some(ScriptCall::Agent { retry, .. }) => retry.as_ref(),
+        _ => None,
+    };
+    let Some(due_at) = retry.and_then(|policy| {
+        classify_retry(
+            policy,
+            row.attempt,
+            task.state,
+            task.failure_reason,
+            row.ended_at.unwrap_or(row.started_at),
+            run.deadline,
+        )
+    }) else {
+        return Ok(Err(agent_failure_problem(
+            task_id,
+            task.state,
+            task.failure_reason,
+        )));
+    };
+    if due_at > Utc::now() {
+        return Ok(Ok(ScriptCallOutcome {
+            step_path: row.step_path.clone(),
+            done: false,
+            output: None,
+            task_id: None,
+            approval_id: None,
+            due_at: Some(due_at),
+            completed_at: None,
+        }));
+    }
+    enforce_call_budget(conn, run, script).await?;
+    let call = call.ok_or_else(|| into_problem("failed agent step input is unreadable"))?;
+    start_agent_attempt(conn, deps, run, &row.step_path, &call, row.attempt + 1).await
 }
 
 /// Creates the approval a call waits on.
@@ -822,16 +1065,41 @@ fn outcome_of(row: &WorkflowStepRow) -> ScriptCallOutcome {
     }
 }
 
-/// The row just inserted for `path`.
+/// The row just inserted for `path` at attempt 1.
 async fn fresh_row(
     conn: &mut PgConnection,
     run_id: &str,
     path: &str,
 ) -> Result<WorkflowStepRow, Problem> {
-    workflow_steps::get(conn, run_id, path, 1)
+    fresh_row_attempt(conn, run_id, path, 1).await
+}
+
+/// The row for `path` at `attempt`.
+async fn fresh_row_attempt(
+    conn: &mut PgConnection,
+    run_id: &str,
+    path: &str,
+    attempt: i32,
+) -> Result<WorkflowStepRow, Problem> {
+    workflow_steps::get(conn, run_id, path, attempt)
         .await
         .map_err(into_problem)?
-        .ok_or_else(|| into_problem(format!("script step {path} vanished")))
+        .ok_or_else(|| into_problem(format!("script step {path} attempt {attempt} vanished")))
+}
+
+/// The latest recorded attempt for `path` in `run_id`, if any.
+async fn latest_step(
+    conn: &mut PgConnection,
+    run_id: &str,
+    path: &str,
+) -> Result<Option<WorkflowStepRow>, Problem> {
+    let rows = workflow_steps::list_by_run(conn, run_id)
+        .await
+        .map_err(into_problem)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.step_path == path)
+        .max_by_key(|row| row.attempt))
 }
 
 /// The last segment of a step path, used as the step id.
@@ -893,9 +1161,8 @@ pub async fn poll_call(
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
     let run = running_script(&mut tx, run_id).await?;
     authorize_runner(&mut tx, principal, &run).await?;
-    let row = workflow_steps::get(&mut tx, run_id, step_path, 1)
-        .await
-        .map_err(into_problem)?
+    let row = latest_step(&mut tx, run_id, step_path)
+        .await?
         .ok_or_else(|| crate::error::not_found("script call", step_path))?;
     if row.step_type == "waitEvent" {
         if row.state == WorkflowStepState::Failed {
@@ -912,12 +1179,22 @@ pub async fn poll_call(
             ));
         }
     }
+    if row.step_type == "agent" && row.state == WorkflowStepState::Failed {
+        let spec = engine::load_spec(&mut tx, &run).await?;
+        let script = spec
+            .script
+            .as_ref()
+            .ok_or_else(|| into_problem("the workflow is not a script"))?;
+        let result = resume_failed_agent(&mut tx, deps, &run, script, &row).await?;
+        tx.commit().await.map_err(into_problem)?;
+        return result;
+    }
     if row.state.is_terminal() {
         return Ok(outcome_of(&row));
     }
     let settled = settle(&mut tx, deps, &run, &row).await?;
     tx.commit().await.map_err(into_problem)?;
-    Ok(settled)
+    settled
 }
 
 /// Completes `row` when the thing it waits on has finished.
@@ -926,12 +1203,12 @@ async fn settle(
     deps: &WorkflowDeps,
     run: &WorkflowRunRow,
     row: &WorkflowStepRow,
-) -> Result<ScriptCallOutcome, Problem> {
+) -> Result<Result<ScriptCallOutcome, Problem>, Problem> {
     match row.step_type.as_str() {
         "agent" => settle_agent(conn, deps, run, row).await,
-        "approval" => settle_approval(conn, run, row).await,
-        "timer" => settle_timer(conn, run, row).await,
-        _ => Ok(outcome_of(row)),
+        "approval" => Ok(Ok(settle_approval(conn, run, row).await?)),
+        "timer" => Ok(Ok(settle_timer(conn, run, row).await?)),
+        _ => Ok(Ok(outcome_of(row))),
     }
 }
 
@@ -941,25 +1218,58 @@ async fn settle_agent(
     deps: &WorkflowDeps,
     run: &WorkflowRunRow,
     row: &WorkflowStepRow,
-) -> Result<ScriptCallOutcome, Problem> {
+) -> Result<Result<ScriptCallOutcome, Problem>, Problem> {
     let Some(task_id) = &row.task_id else {
-        return Ok(outcome_of(row));
+        return Ok(Ok(outcome_of(row)));
     };
     let id = task_id.parse().map_err(into_problem)?;
     let task = deps.tasks.task_state(&id).await?;
     let state = task.state;
     if !state.is_terminal() {
-        return Ok(outcome_of(row));
+        return Ok(Ok(outcome_of(row)));
     }
     if state == TaskState::Succeeded {
         let output = task.value.unwrap_or(Value::Null);
         engine::complete_step(conn, run, row, &output).await?;
-        let row = fresh_row(conn, &run.id, &row.step_path).await?;
-        return Ok(done(&row, output));
+        let row = fresh_row_attempt(conn, &run.id, &row.step_path, row.attempt).await?;
+        return Ok(Ok(done(&row, output)));
     }
     let error = format!("agent task {task_id} {state}");
     engine::fail_step(conn, run, row, &error).await?;
-    Err(invalid_input("the agent call failed", vec![error]))
+    let row = fresh_row_attempt(conn, &run.id, &row.step_path, row.attempt).await?;
+    let retry = row
+        .input
+        .as_ref()
+        .and_then(|input| serde_json::from_value::<ScriptCall>(input.clone()).ok())
+        .and_then(|call| match call {
+            ScriptCall::Agent { retry, .. } => retry,
+            _ => None,
+        });
+    if let Some(due_at) = retry.as_ref().and_then(|policy| {
+        classify_retry(
+            policy,
+            row.attempt,
+            state,
+            task.failure_reason,
+            row.ended_at.unwrap_or(row.started_at),
+            run.deadline,
+        )
+    }) {
+        return Ok(Ok(ScriptCallOutcome {
+            step_path: row.step_path,
+            done: false,
+            output: None,
+            task_id: None,
+            approval_id: None,
+            due_at: Some(due_at),
+            completed_at: None,
+        }));
+    }
+    Ok(Err(agent_failure_problem(
+        task_id,
+        state,
+        task.failure_reason,
+    )))
 }
 
 /// Completes an approval call once it is resolved.
@@ -1040,18 +1350,69 @@ fn done(row: &WorkflowStepRow, output: Value) -> ScriptCallOutcome {
 /// Whether `row` records the same call `call` is: a replay rather than a
 /// second call reusing the key (§11.5).
 fn same_call(row: &WorkflowStepRow, call: &ScriptCall) -> bool {
-    let recorded = match row.step_type.as_str() {
-        "agent" => row.input.as_ref(),
-        "approval" => row.input.as_ref(),
-        "timer" => row.input.as_ref(),
-        "waitEvent" => row.input.as_ref(),
-        _ => None,
+    let Some(recorded) = row.input.as_ref() else {
+        return false;
     };
     let fingerprint = call_fingerprint(call);
     // The recorded input is in its stored form, so compare that form.
-    recorded.is_some_and(|recorded| {
-        daimyo_store::jsonb::value(&fingerprint).is_ok_and(|stored| *recorded == *stored)
-    })
+    let Ok(stored) = daimyo_store::jsonb::value(&fingerprint) else {
+        return false;
+    };
+    if row.step_type == "agent" {
+        return agent_identity(recorded) == agent_identity(&stored);
+    }
+    *recorded == *stored
+}
+
+/// Canonical identity subset for an `agent` call (ignoring timeout/model/retry
+/// dials so existing in-flight rows and replays match consistently).
+fn agent_identity(value: &Value) -> Option<(&str, &str, &str, &Value, Option<&str>)> {
+    Some((
+        value.get("kind")?.as_str()?,
+        value.get("agent")?.as_str()?,
+        value.get("operation")?.as_str()?,
+        value.get("input")?,
+        value.get("endpoint").and_then(Value::as_str),
+    ))
+}
+
+/// Persists an `agent` call's identity plus optional execution dials so
+/// `poll_call` and runner restarts can schedule classified retries faithfully.
+fn recorded_agent_call(call: &ScriptCall) -> Value {
+    match call {
+        ScriptCall::Agent {
+            agent,
+            operation,
+            input,
+            endpoint,
+            timeout,
+            model,
+            reasoning_effort,
+            retry,
+        } => {
+            let mut value = json!({
+                "kind": "agent",
+                "agent": agent,
+                "operation": operation,
+                "input": input,
+                "endpoint": endpoint,
+            });
+            if let Some(timeout) = timeout {
+                value["timeout"] = json!(timeout);
+            }
+            if let Some(model) = model {
+                value["model"] = json!(model);
+            }
+            if let Some(effort) = reasoning_effort {
+                value["reasoningEffort"] = json!(effort);
+            }
+            if let Some(retry) = retry {
+                value["retry"] = serde_json::to_value(retry).expect("script retry serializes");
+            }
+            value
+        }
+        _ => call_fingerprint(call),
+    }
 }
 
 /// The canonical record of a call, stored as the step input so a replay can
@@ -1080,5 +1441,226 @@ fn call_fingerprint(call: &ScriptCall) -> Value {
         }),
         ScriptCall::Sleep { duration } => json!({"kind": "timer", "duration": duration}),
         ScriptCall::WaitEvent { .. } => serde_json::to_value(call).expect("script call serializes"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+    use daimyo_types::crd::{Duration as CrdDuration, StepBackoff};
+
+    #[test]
+    fn effective_agent_deadline_clamps_and_rejects_invalid_or_expired() {
+        let now = Utc::now();
+        let in_60s = now + TimeDelta::seconds(60);
+        let in_10s = now + TimeDelta::seconds(10);
+
+        assert_eq!(effective_agent_deadline(None, None, now).unwrap(), None);
+        assert_eq!(
+            effective_agent_deadline(Some("30s"), None, now).unwrap(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            effective_agent_deadline(None, Some(in_60s), now).unwrap(),
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            effective_agent_deadline(Some("30s"), Some(in_60s), now).unwrap(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            effective_agent_deadline(Some("2m"), Some(in_10s), now).unwrap(),
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            effective_agent_deadline(Some("bad"), None, now)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            effective_agent_deadline(Some("0s"), None, now)
+                .unwrap_err()
+                .kind,
+            ProblemKind::InvalidInput
+        );
+        assert_eq!(
+            effective_agent_deadline(None, Some(now), now)
+                .unwrap_err()
+                .kind,
+            ProblemKind::Conflict
+        );
+        assert_eq!(
+            effective_agent_deadline(Some("30s"), Some(now - TimeDelta::seconds(1)), now)
+                .unwrap_err()
+                .kind,
+            ProblemKind::Conflict
+        );
+    }
+
+    #[test]
+    fn classify_retry_uses_structured_failure_reason_and_respects_deadline() {
+        let ended = Utc::now();
+        let policy = ScriptAgentRetry {
+            max_attempts: 3,
+            backoff: Some(StepBackoff {
+                initial: CrdDuration::from_secs(2),
+                max: CrdDuration::from_secs(10),
+            }),
+            retry_on: None,
+        };
+
+        assert_eq!(
+            classify_retry(
+                &policy,
+                1,
+                TaskState::Failed,
+                Some(FailureReason::Crash),
+                ended,
+                None
+            ),
+            Some(ended + TimeDelta::seconds(2))
+        );
+        assert_eq!(
+            classify_retry(&policy, 2, TaskState::Lost, None, ended, None),
+            Some(ended + TimeDelta::seconds(4))
+        );
+        assert_eq!(
+            classify_retry(
+                &policy,
+                3,
+                TaskState::Failed,
+                Some(FailureReason::Crash),
+                ended,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            classify_retry(&policy, 1, TaskState::Failed, None, ended, None),
+            None,
+            "unclassified failures are never guessed with regexes"
+        );
+        assert_eq!(
+            classify_retry(
+                &policy,
+                1,
+                TaskState::Failed,
+                Some(FailureReason::Schema),
+                ended,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            classify_retry(
+                &policy,
+                1,
+                TaskState::Canceled,
+                Some(FailureReason::Crash),
+                ended,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            classify_retry(
+                &policy,
+                1,
+                TaskState::Failed,
+                Some(FailureReason::Crash),
+                ended,
+                Some(ended + TimeDelta::seconds(2))
+            ),
+            None,
+            "retry due at or after workflow deadline is skipped"
+        );
+
+        let opt_in = ScriptAgentRetry {
+            max_attempts: 2,
+            backoff: None,
+            retry_on: Some(vec![
+                FailureReason::Timeout,
+                FailureReason::Budget,
+                FailureReason::Canceled,
+            ]),
+        };
+        assert_eq!(
+            classify_retry(
+                &opt_in,
+                1,
+                TaskState::TimedOut,
+                Some(FailureReason::Timeout),
+                ended,
+                None
+            ),
+            Some(ended + TimeDelta::seconds(1))
+        );
+        assert_eq!(
+            classify_retry(
+                &opt_in,
+                1,
+                TaskState::Failed,
+                Some(FailureReason::Budget),
+                ended,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            classify_retry(
+                &opt_in,
+                1,
+                TaskState::Failed,
+                Some(FailureReason::Canceled),
+                ended,
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn recorded_agent_call_round_trips_and_matches_legacy_identity() {
+        let call = ScriptCall::Agent {
+            agent: "foundry/forecaster".to_owned(),
+            operation: "forecast".to_owned(),
+            input: json!({"q": "x"}),
+            endpoint: None,
+            timeout: Some("5m".to_owned()),
+            model: Some("moira/frontier".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            retry: Some(ScriptAgentRetry {
+                max_attempts: 2,
+                backoff: Some(StepBackoff {
+                    initial: CrdDuration::from_secs(1),
+                    max: CrdDuration::from_secs(5),
+                }),
+                retry_on: Some(vec![FailureReason::Crash]),
+            }),
+        };
+        let recorded = recorded_agent_call(&call);
+        let decoded: ScriptCall = serde_json::from_value(recorded.clone()).unwrap();
+        assert_eq!(decoded, call);
+
+        let legacy = json!({
+            "kind": "agent",
+            "agent": "foundry/forecaster",
+            "operation": "forecast",
+            "input": {"q": "x"},
+            "endpoint": null
+        });
+        assert_eq!(agent_identity(&recorded), agent_identity(&legacy));
+        assert_ne!(
+            agent_identity(&recorded),
+            agent_identity(&json!({
+                "kind": "agent",
+                "agent": "foundry/forecaster",
+                "operation": "forecast",
+                "input": {"q": "y"},
+                "endpoint": null
+            }))
+        );
     }
 }

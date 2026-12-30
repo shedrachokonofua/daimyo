@@ -245,6 +245,7 @@ fn memory_agent_spec(
             max_identical_failures: None,
             temperature: None,
             reasoning_effort: None,
+            plan: None,
             models: Default::default(),
             fallback_models: Vec::new(),
         }),

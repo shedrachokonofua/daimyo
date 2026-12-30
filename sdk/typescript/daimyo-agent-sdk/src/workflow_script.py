@@ -129,7 +129,7 @@ async def execute(payload):
                 f"agent ref {json.dumps(ref)} is not <agent>/<operation> or <project>/<agent>/<operation>"
             )
         call = {"kind": "agent", "agent": agent_name, "operation": operation, "input": args}
-        for name in ("endpoint", "timeout", "model", "reasoningEffort"):
+        for name in ("endpoint", "timeout", "model", "reasoningEffort", "retry"):
             if name in opts and opts[name] is not None:
                 call[name] = opts[name]
         if "reasoningEffort" not in call and opts.get("reasoning_effort") is not None:

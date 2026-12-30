@@ -1578,6 +1578,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             state: row.state,
             value,
             failure_message: row.failure_message.clone(),
+            failure_reason: row.failure_reason,
         })
     }
 

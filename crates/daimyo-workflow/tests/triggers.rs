@@ -231,6 +231,7 @@ impl TaskLauncher for FakeLauncher {
             state: existing.0,
             value: Some(existing.1.clone()),
             failure_message: None,
+            failure_reason: None,
         })
     }
 

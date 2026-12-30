@@ -199,6 +199,7 @@ impl TaskLauncher for EvalLauncher {
             state: existing.0,
             value,
             failure_message: None,
+            failure_reason: None,
         })
     }
 

@@ -177,6 +177,9 @@ pub struct TaskSnapshot {
     pub value: Option<Value>,
     /// The failure message the task recorded (§14.1 `failureMessage`).
     pub failure_message: Option<String>,
+    /// Structured failure reason recorded on the task row (`tasks.failure_reason`),
+    /// used for classified retries without parsing message text.
+    pub failure_reason: Option<daimyo_types::task::FailureReason>,
 }
 
 /// Creates agent tasks for workflow steps and reports their state.

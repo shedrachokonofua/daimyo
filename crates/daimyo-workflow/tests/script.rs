@@ -267,6 +267,7 @@ impl TaskLauncher for FakeLauncher {
             state: existing.state,
             value,
             failure_message: existing.failure.clone(),
+            failure_reason: None,
         })
     }
 
@@ -599,6 +600,7 @@ async fn replay_after_a_crash_does_not_repeat_a_completed_step() {
             timeout: None,
             model: None,
             reasoning_effort: None,
+            retry: None,
         },
     )
     .await;
@@ -626,6 +628,7 @@ async fn replay_after_a_crash_does_not_repeat_a_completed_step() {
             timeout: None,
             model: None,
             reasoning_effort: None,
+            retry: None,
         },
     )
     .await;
@@ -868,6 +871,7 @@ async fn a_deterministic_key_collision_is_an_error() {
             timeout: None,
             model: None,
             reasoning_effort: None,
+            retry: None,
         },
     )
     .await;
@@ -892,6 +896,7 @@ async fn a_deterministic_key_collision_is_an_error() {
             timeout: None,
             model: None,
             reasoning_effort: None,
+            retry: None,
         },
     )
     .await
@@ -917,6 +922,7 @@ async fn a_deterministic_key_collision_is_an_error() {
             timeout: None,
             model: None,
             reasoning_effort: None,
+            retry: None,
         },
     )
     .await;
@@ -1009,6 +1015,7 @@ fn echo_call(n: i64) -> ScriptCall {
         timeout: None,
         model: None,
         reasoning_effort: None,
+        retry: None,
     }
 }
 

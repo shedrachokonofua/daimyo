@@ -11,6 +11,32 @@
 import { Agent, TaskCanceled, apiUrl } from "../src/index.ts";
 import type { TaskContext } from "../src/index.ts";
 
+/** Structured task failure reasons used for classified retries on `agent()`. */
+export type FailureReason =
+  | "start"
+  | "crash"
+  | "lost"
+  | "timeout"
+  | "budget"
+  | "schema"
+  | "agent_error"
+  | "canceled"
+  | "policy"
+  | "limits"
+  | "outcome"
+  | "availability_hold"
+  | "no_place";
+
+/** Optional classified retry policy for a script `agent()` call (§11.5). */
+export type AgentRetryOptions = {
+  /** Total attempts allowed, including the first. */
+  maxAttempts: number;
+  /** Exponential backoff bounds between attempts (defaults to 1s..=30s). */
+  backoff?: { initial: string; max: string };
+  /** Structured `FailureReason` values eligible for retry (defaults to start/crash/lost). */
+  retryOn?: FailureReason[];
+};
+
 /** One call the engine records (§11.5). */
 type ScriptCall =
   | {
@@ -22,6 +48,7 @@ type ScriptCall =
       timeout?: string;
       model?: string;
       reasoningEffort?: string;
+      retry?: AgentRetryOptions;
     }
   | { kind: "approval"; title: string; assignees: string[]; description?: string; form?: unknown; decisions: string[] }
   | { kind: "waitEvent"; type: string; subject: string; filter?: string; timeout?: string }
@@ -59,7 +86,14 @@ type ScriptGlobals = {
   agent: (
     ref: string,
     input: unknown,
-    opts?: { endpoint?: string; timeout?: string; key?: string; model?: string; reasoningEffort?: string },
+    opts?: {
+      endpoint?: string;
+      timeout?: string;
+      key?: string;
+      model?: string;
+      reasoningEffort?: string;
+      retry?: AgentRetryOptions;
+    },
   ) => Promise<unknown>;
   parallel: (
     thunks: Array<() => Promise<unknown>>,
@@ -269,6 +303,7 @@ function globalsFor(
         timeout: opts?.timeout,
         model: opts?.model,
         reasoningEffort: opts?.reasoningEffort,
+        retry: opts?.retry,
       });
     },
     parallel: async (thunks, opts) => {
@@ -408,16 +443,46 @@ async function postCall(
 }
 
 /** The problem a rejected call answers with (RFC 9457, §16). */
-type ProblemBody = { type?: string; detail?: string; errors?: string[] };
+type ProblemBody = {
+  type?: string;
+  detail?: string;
+  errors?: string[];
+  failureReason?: string;
+  taskState?: string;
+};
+
+/** Structured error raised when the engine rejects or fails a script call. */
+export class ScriptCallError extends Error {
+  readonly status: number;
+  readonly kind: string;
+  readonly failureReason?: string;
+  readonly taskState?: string;
+
+  constructor(
+    status: number,
+    kind: string,
+    message: string,
+    failureReason?: string,
+    taskState?: string,
+  ) {
+    super(message);
+    this.name = "ScriptCallError";
+    this.status = status;
+    this.kind = kind;
+    this.failureReason = failureReason;
+    this.taskState = taskState;
+  }
+}
 
 /**
  * The run failure of a rejected call: its class, its reason and its detail, as
  * `invalid-input: script-key-reused: <detail>` (§11.5).
  */
-function rejection(status: number, problem: ProblemBody): Error {
+function rejection(status: number, problem: ProblemBody): ScriptCallError {
   const kind = problem.type?.split("/").pop() ?? `http-${status}`;
   const reason = problem.errors?.[0]?.split(":")[0];
-  return new Error([kind, reason, problem.detail].filter(Boolean).join(": "));
+  const message = [kind, reason, problem.detail].filter(Boolean).join(": ");
+  return new ScriptCallError(status, kind, message, problem.failureReason, problem.taskState);
 }
 
 /** FNV-1a, the seed for the replay's `Math.random` (§11.5). */
