@@ -591,6 +591,8 @@ mod guest {
                             upstream: format!("{}/v1", self.model).parse().unwrap(),
                             token: SecretString::new("key"),
                             fallbacks: Default::default(),
+                            gateway: false,
+                            models: Vec::new(),
                         },
                     ],
                 ),

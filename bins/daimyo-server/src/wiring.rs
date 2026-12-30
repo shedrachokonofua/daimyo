@@ -44,6 +44,12 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     .with_tool_approval_timeout(config.tool_policies.approval_timeout_secs);
     let (deadline_default, _) = config.deadlines.resolve().map_err(Error::Usage)?;
     broker.call_deadline_default = deadline_default;
+    broker.model_gateway = config
+        .model_gateway
+        .as_ref()
+        .map(|section| section.to_broker_config())
+        .transpose()
+        .map_err(Error::Usage)?;
     broker.agent_call_limits = config.agent_calls;
     broker.deskplane_release_url = config.deskplane_release_url.clone();
     broker.git_admin_token_secret = config.git.admin_token_secret.clone();
@@ -720,6 +726,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                         storage: Url::parse(&storage.endpoint)
                             .map_err(|e| Error::Usage(e.to_string()))?,
                         model: config.litellm.upstream.clone(),
+                        model_gateway: config.model_gateway.as_ref().map(|gw| gw.upstream.clone()),
                         kubernetes: config.kubernetes.api_server.clone(),
                     }),
                     require_attestations: config.require_attestations,

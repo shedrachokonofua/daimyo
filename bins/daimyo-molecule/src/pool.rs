@@ -22,7 +22,7 @@ use crate::config::{RunnerConfig, RunnerMount};
 use crate::harness::HarnessDoc;
 use crate::memory::resolve_pvc_mounts;
 use crate::metrics::RunnerMetrics;
-use crate::model::build_model_client;
+use crate::model::{build_gateway_model_client, build_model_client};
 use crate::run::{Run, RunCacheSeed, RunDirs, Shared, restore_host_job_reports};
 
 /// How long past its deadline a run is kept before the reaper removes it:
@@ -190,6 +190,7 @@ impl Pool {
         )?);
         let http_client = reqwest::Client::new();
         let model_client = build_model_client()?;
+        let gateway_model_client = build_gateway_model_client()?;
         let git_client = molecule_cli::git::client()?;
         let tls = daimyo_sidecar::proxy::tls_config(None)?;
         let files_client = daimyo_sidecar::proxy::Clients::new(tls).files;
@@ -210,6 +211,7 @@ impl Pool {
                     max_concurrency: config.spawn_max_concurrency,
                 },
                 model_client,
+                gateway_model_client,
                 git_client,
                 files_client,
                 mcp_tools: Arc::default(),

@@ -329,6 +329,7 @@ async fn seed_agent(conn: &mut PgConnection, org: &OrgName, project: &ProjectNam
             model: Some(ModelGrant {
                 models: vec!["marrow-author".into()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,

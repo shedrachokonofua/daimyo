@@ -86,6 +86,11 @@ pub struct GrantsFile {
     /// preserves startup listeners unless grants were explicitly revoked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
+    /// Digest of the effective `GrantSpec` list installed into the live pod
+    /// for gateway-enabled sessions, so supervisor reloads detect turn-scoped
+    /// grants and restore session grants on the next full-scope turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
 }
 
 impl GrantsFile {
@@ -107,6 +112,7 @@ impl GrantsFile {
             sandboxes: Vec::new(),
             data_stores: Vec::new(),
             revoked: false,
+            effective_grant_digest: None,
         }
     }
 
@@ -289,18 +295,27 @@ pub struct SecretBinding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssuedGrant {
-    /// A LiteLLM virtual key, proxied on port 15001.
+    /// A model credential, proxied on port 15001.
     Model {
         /// Grant name from the agent spec.
         name: String,
         /// Upstream base URL of the model gateway.
         upstream: url::Url,
-        /// The virtual key.
+        /// The virtual key or gateway task token.
         token: SecretString,
         /// Optional ordered fallback aliases per requested model alias; tried
         /// transparently by the sidecar model proxy on retryable upstream errors.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         fallbacks: std::collections::BTreeMap<String, Vec<String>>,
+        /// Whether the upstream is a model gateway that owns retries, failover,
+        /// cooldowns and replay. Molecule and the sidecar make one request per
+        /// logical model call and surface its typed error unchanged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gateway: bool,
+        /// Effective model allowlist enforced by the sidecar for gateway grants.
+        /// Empty on LiteLLM grants so existing serialized files stay unchanged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
     },
     /// A task token for the Daimyo API, proxied on port 15003.
     DaimyoApi {

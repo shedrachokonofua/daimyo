@@ -632,6 +632,19 @@ impl Admission {
                     })?,
                 None => compiled.grants.clone(),
             };
+            if effective_grants
+                .iter()
+                .any(|g| g.model.as_ref().is_some_and(|m| m.gateway))
+            {
+                idempotency::release(&mut tx, key, task.as_str())
+                    .await
+                    .map_err(unavailable)?;
+                tx.commit().await.map_err(unavailable)?;
+                self.deps.metrics.observe_rejection("budget");
+                return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(
+                    "gateway model grants are not supported with shared Daimyo budgets",
+                ));
+            }
             let model_grant = effective_grants.iter().find_map(|g| g.model.as_ref());
             if let Some(mg) = model_grant {
                 let desired_cap = mg
@@ -2870,6 +2883,7 @@ mod tests {
                 model: Some(ModelGrant {
                     models: vec!["moira/frontier".to_owned(), "moira/strong".to_owned()],
                     budget_usd: Some(5.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,

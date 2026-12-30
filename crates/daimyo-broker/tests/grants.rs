@@ -433,6 +433,7 @@ fn model_grant() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["marrow-author".into()],
             budget_usd: Some(5.0),
+            gateway: false,
         }),
         git: None,
         http: None,

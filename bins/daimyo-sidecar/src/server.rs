@@ -447,20 +447,23 @@ async fn proxy_request(
 
 /// A listener whose routes match the `current` grants from disk.
 ///
-/// Falls back to the listener built at startup when the reloaded file cannot
-/// be turned into routes, so a bad rewrite does not open or drop the port.
-/// Fixed in-memory grants never change, so their listener is kept as built.
+/// Denies access when a revoked file or a gateway listener's reloaded grants
+/// remove the listener's routes, so a narrowed turn cannot keep using a
+/// startup gateway credential. Unflagged listeners keep their previous routes
+/// on non-revoked reloads. Fixed in-memory grants never change, so their
+/// listener is kept as built.
 fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) -> Listener {
     let Some(path) = grants.path() else {
         return listener.clone();
     };
+    let is_gateway = listener.routes.iter().any(|route| route.gateway);
     match SidecarConfig::from_grants_at(path.to_path_buf(), current.clone()) {
         Ok(config) => config
             .listeners()
             .into_iter()
             .find(|planned| planned.bind == listener.bind)
             .unwrap_or_else(|| {
-                if current.revoked {
+                if current.revoked || is_gateway {
                     Listener {
                         bind: listener.bind,
                         routes: Vec::new(),
@@ -470,8 +473,22 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) ->
                 }
             }),
         Err(error) => {
-            tracing::warn!(%error, "reloaded grants did not build routes; keeping the previous listener");
-            listener.clone()
+            if is_gateway {
+                tracing::warn!(
+                    %error,
+                    "reloaded grants did not build routes; closing gateway listener"
+                );
+                Listener {
+                    bind: listener.bind,
+                    routes: Vec::new(),
+                }
+            } else {
+                tracing::warn!(
+                    %error,
+                    "reloaded grants did not build routes; keeping the previous listener"
+                );
+                listener.clone()
+            }
         }
     }
 }

@@ -16,7 +16,10 @@ mod model;
 mod secrets;
 mod sweep;
 
-pub use broker::{Broker, BrokerConfig, MintContext, MintedSet, S3Upstream, session_user_id};
+pub use broker::{
+    Broker, BrokerConfig, MintContext, MintedSet, ModelGatewayConfig, S3Upstream,
+    model_allowance_id, session_user_id,
+};
 pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
 pub use kubernetes::KubernetesTokens;

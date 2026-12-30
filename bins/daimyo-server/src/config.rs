@@ -26,6 +26,10 @@ pub struct Config {
     pub signer: SignerSection,
     /// The LiteLLM gateway model grants point at (§9.1).
     pub litellm: LiteLlmSection,
+    /// Optional model gateway for `model.gateway: true` grants.
+    /// Absent refuses gateway model grants instead of falling back to LiteLLM.
+    #[serde(default)]
+    pub model_gateway: Option<ModelGatewaySection>,
     /// Where the broker reads grant secrets from (§9.1).
     pub secrets: SecretsSection,
     /// The default Git host git grants point at (§9.1, Q2).
@@ -447,6 +451,31 @@ pub struct LiteLlmSection {
     pub upstream: Url,
     /// File holding the admin key.
     pub admin_key_file: PathBuf,
+}
+
+/// Optional server configuration for gateway-mode model grants (`[modelGateway]`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ModelGatewaySection {
+    /// Base URL of the model gateway upstream.
+    pub upstream: Url,
+    /// Expected `aud` claim on Daimyo task tokens sent to the gateway.
+    pub audience: String,
+    /// Funding domain carried in the `allowance.domain` claim.
+    pub funding_domain: String,
+}
+
+impl ModelGatewaySection {
+    /// Converts this section into [`daimyo_broker::ModelGatewayConfig`] after validation.
+    pub fn to_broker_config(&self) -> Result<daimyo_broker::ModelGatewayConfig, String> {
+        let cfg = daimyo_broker::ModelGatewayConfig {
+            upstream: self.upstream.clone(),
+            audience: self.audience.clone(),
+            funding_domain: self.funding_domain.clone(),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
 }
 
 /// Where the broker reads grant secrets from (§9.1).
@@ -2729,5 +2758,47 @@ mod tests {
         assert!(!missing.status.success());
         let stderr = String::from_utf8_lossy(&missing.stderr);
         assert!(stderr.contains("search.delphi.url"), "{stderr}");
+    }
+
+    #[test]
+    fn chart_renders_optional_model_gateway_section() {
+        let default_docs = render_chart(&[]);
+        let default_toml = find(&default_docs, "ConfigMap", "daimyo-config")["data"]["daimyo.toml"]
+            .as_str()
+            .expect("daimyo.toml");
+        assert!(!default_toml.contains("[modelGateway]"));
+        let default_cfg = rendered_config(&default_docs);
+        assert!(default_cfg.model_gateway.is_none());
+
+        let gw_docs = render_chart(&[
+            "--set",
+            "config.modelGateway.upstream=https://gateway.example/v1",
+            "--set",
+            "config.modelGateway.audience=gateway-audience",
+            "--set",
+            "config.modelGateway.fundingDomain=daimyo",
+        ]);
+        let gw_toml = find(&gw_docs, "ConfigMap", "daimyo-config")["data"]["daimyo.toml"]
+            .as_str()
+            .expect("daimyo.toml");
+        assert!(gw_toml.contains("[modelGateway]"));
+        let gw_cfg = rendered_config(&gw_docs);
+        let gw = gw_cfg
+            .model_gateway
+            .expect("modelGateway section")
+            .to_broker_config()
+            .expect("valid modelGateway");
+        assert_eq!(gw.upstream.as_str(), "https://gateway.example/v1");
+        assert_eq!(gw.audience, "gateway-audience");
+        assert_eq!(gw.funding_domain, "daimyo");
+
+        // Missing audience or fundingDomain fails helm template.
+        let missing = helm_template(&[
+            "--set",
+            "config.modelGateway.upstream=https://gateway.example/v1",
+        ]);
+        assert!(!missing.status.success());
+        let stderr = String::from_utf8_lossy(&missing.stderr);
+        assert!(stderr.contains("config.modelGateway.audience"), "{stderr}");
     }
 }
