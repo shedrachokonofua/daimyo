@@ -1,8 +1,10 @@
 //! Builds the services the roles need and runs them until shutdown.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use daimyo_api::drain::{Drain, REQUEST_DRAIN};
 use daimyo_api::{ApiState, StorePolicies};
 use daimyo_broker::{
     Broker, BrokerConfig, LiteLlm, OpenBaoKv, S3Upstream, SecretStore, StaticSecrets,
@@ -62,29 +64,110 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
     }))
 }
 
-/// Starts every selected role and returns when they have all stopped.
+/// How long the roles get to stop: a little past the requests' own deadline,
+/// so a listener whose requests were cut can still close.
+const ROLE_DRAIN: Duration = REQUEST_DRAIN.saturating_add(Duration::from_millis(500));
+/// How long the database pools get to close.
+const POOL_CLOSE: Duration = Duration::from_millis(1500);
+
+/// Starts every selected role, and returns once `shutdown` or a failed role
+/// has stopped them and the database pools are closed.
+///
+/// From the cancellation this takes at most [`ROLE_DRAIN`] plus [`POOL_CLOSE`].
 pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) -> Result<(), Error> {
-    let search_cfg = config.search.resolve_with_env().map_err(Error::Usage)?;
-    let molecule = molecule_runners(&config)?;
-    let work_backstop = config.polling.backstop();
-    let store = Store::connect_with(
+    let connect = Store::connect_with(
         &config.database.api_url,
         &config.database.engine_url,
         config.nats.streams.copies,
-    )
-    .await?;
+    );
+    let store = tokio::select! {
+        store = connect => store?,
+        () = shutdown.cancelled() => return Ok(()),
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    // A signal stops a start that hangs, on NATS for example.
+    let started = tokio::select! {
+        biased;
+        started = start(config, roles, &store, &shutdown, &mut tasks) => started,
+        () = shutdown.cancelled() => Ok(()),
+    };
+    if started.is_err() {
+        shutdown.cancel();
+    }
+    let ran = run_roles(tasks, &shutdown, ROLE_DRAIN).await;
+    if tokio::time::timeout(POOL_CLOSE, store.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "shutdown deadline passed; cut the database connections that are still in use"
+        );
+    }
+    started.and(ran)
+}
+
+/// Waits for the roles. The first one that fails cancels `shutdown`, and its
+/// error is returned. Roles still running `drain` after the cancellation are
+/// aborted.
+async fn run_roles(
+    mut tasks: tokio::task::JoinSet<Result<(), Error>>,
+    shutdown: &CancellationToken,
+    drain: Duration,
+) -> Result<(), Error> {
+    let deadline = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(drain).await;
+    };
+    tokio::pin!(deadline);
+    let mut first_error = None;
+    loop {
+        let joined = tokio::select! {
+            joined = tasks.join_next() => joined,
+            () = &mut deadline => {
+                tracing::warn!(
+                    running = tasks.len(),
+                    "shutdown deadline passed; cut the roles still running"
+                );
+                tasks.abort_all();
+                break;
+            }
+        };
+        let err = match joined {
+            None => break,
+            Some(Ok(Ok(()))) => continue,
+            Some(Ok(Err(err))) => err,
+            Some(Err(err)) => Error::Panicked(err.to_string()),
+        };
+        tracing::error!(error = %err, "role failed; shutting down");
+        shutdown.cancel();
+        first_error.get_or_insert(err);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Builds the services and spawns every selected role into `tasks`.
+async fn start(
+    config: Config,
+    roles: Roles,
+    store: &Store,
+    shutdown: &CancellationToken,
+    tasks: &mut tokio::task::JoinSet<Result<(), Error>>,
+) -> Result<(), Error> {
+    let search_cfg = config.search.resolve_with_env().map_err(Error::Usage)?;
+    let molecule = molecule_runners(&config)?;
+    let work_backstop = config.polling.backstop();
     let nats = NatsRouter::connect(&nats_config(&config))
         .await
         .map_err(|err| Error::Messaging(err.to_string()))?;
     // Wake hints cross replicas over NATS (see daimyo_store::log_wake);
     // attached before any loop or stream subscribes.
     store.wake_over_nats(nats.default_client().clone());
-    ensure_streams_for_known_orgs(&store, &nats).await;
+    ensure_streams_for_known_orgs(store, &nats).await;
 
     // One OpenBao login per address and auth method, shared by the Transit
     // signer and the KV secret store (§18.3).
     let mut openbao = OpenBaoClients::default();
-    let signer = signer(&config, &store, &mut openbao).await?;
+    let signer = signer(&config, store, &mut openbao).await?;
     let secrets = secrets(&config, &mut openbao)?;
     openbao.spawn_maintenance();
     let issuer = Arc::new(TaskTokenIssuer::new(
@@ -228,7 +311,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     });
     let sandbox = sandbox_service(
         &config,
-        &store,
+        store,
         &issuer,
         git_proxy_base.as_ref(),
         git_grants.clone(),
@@ -281,7 +364,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     });
 
     let mcp_webhooks = config.mcp_webhooks.to_api_config().map_err(Error::Usage)?;
-    let mut tasks = tokio::task::JoinSet::new();
+    // One deadline covers the requests of every listener.
+    let drain = Drain::new(shutdown.clone());
 
     if roles.api {
         // `/readyz` reports the NATS status this checker keeps and never
@@ -289,7 +373,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let nats_health = Arc::new(daimyo_api::NatsHealth::new());
         let (checker_health, checker_nats, checker_metrics) =
             (nats_health.clone(), nats.clone(), deps.metrics.clone());
-        spawn_supervised(&mut tasks, "nats health", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "nats health", shutdown, move |shutdown| {
             let (health, nats, metrics) = (
                 checker_health.clone(),
                 checker_nats.clone(),
@@ -333,7 +417,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // The git proxy has a listener of its own, serving `/v1/git/` and
         // nothing else: sandboxes may reach it while the API stays closed
         // to them (§10.3).
-        if let Some(proxy) = git_proxy(&config, git_grants.clone(), &store, &signer)? {
+        if let Some(proxy) = git_proxy(&config, git_grants.clone(), store, &signer)? {
             let addr = config
                 .sandbox
                 .git_proxy
@@ -348,8 +432,9 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 })?;
             tracing::info!(%addr, "git proxy listening on /v1/git/");
             let git_shutdown = shutdown.clone();
+            let router = drain.bound(daimyo_api::git_proxy::listener_router(proxy));
             tasks.spawn(async move {
-                axum::serve(git_listener, daimyo_api::git_proxy::listener_router(proxy))
+                axum::serve(git_listener, router)
                     .with_graceful_shutdown(async move { git_shutdown.cancelled().await })
                     .await
                     .map_err(|err| Error::Listen {
@@ -358,7 +443,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     })
             });
         }
-        let router = daimyo_api::router_with_logging(api_state);
+        let router = drain.bound(daimyo_api::router_with_logging(api_state));
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await
             .map_err(|source| Error::Listen {
@@ -402,18 +487,17 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 source,
             })?;
         tracing::info!(addr = %config.metrics_listen, "metrics listening");
+        let metrics_router =
+            drain.bound(daimyo_api::routes::metrics::metrics_router(metrics_state));
         let metrics_shutdown = shutdown.clone();
         tasks.spawn(async move {
-            axum::serve(
-                metrics_listener,
-                daimyo_api::routes::metrics::metrics_router(metrics_state),
-            )
-            .with_graceful_shutdown(async move { metrics_shutdown.cancelled().await })
-            .await
-            .map_err(|err| Error::Listen {
-                addr: String::new(),
-                source: std::io::Error::other(err),
-            })
+            axum::serve(metrics_listener, metrics_router)
+                .with_graceful_shutdown(async move { metrics_shutdown.cancelled().await })
+                .await
+                .map_err(|err| Error::Listen {
+                    addr: String::new(),
+                    source: std::io::Error::other(err),
+                })
         });
     }
 
@@ -424,7 +508,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // The sandbox reaper deletes TTL-expired sandboxes under the sweeps
         // lock (S2); a replica without the lock waits and retries.
         let reaper = sandbox.clone();
-        spawn_supervised(&mut tasks, "sandbox reaper", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "sandbox reaper", shutdown, move |shutdown| {
             let reaper = reaper.clone();
             async move {
                 reaper.task_reaper(shutdown).await;
@@ -432,7 +516,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             }
         });
         let engine_deps = deps.clone();
-        spawn_supervised(&mut tasks, "task engine", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "task engine", shutdown, move |shutdown| {
             let engine = Engine::new(engine_deps.clone());
             async move {
                 engine.run(shutdown).await;
@@ -441,7 +525,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
         // The session supervisor (§11a): one lease per hot session.
         let session_deps = deps.clone();
-        spawn_supervised(&mut tasks, "session engine", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "session engine", shutdown, move |shutdown| {
             let sessions = daimyo_engine::session::SessionEngine::new(session_deps.clone());
             async move {
                 sessions.run(shutdown).await;
@@ -451,7 +535,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // Session machines (roadmap #2–#8): missed turn ends, alarms and
         // state timeouts, flagged instances and outboxed effects.
         let machine_deps = deps.clone();
-        spawn_supervised(&mut tasks, "machine host", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "machine host", shutdown, move |shutdown| {
             let deps = machine_deps.clone();
             async move {
                 daimyo_engine::machine_host::run(deps, shutdown).await;
@@ -461,7 +545,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // Lease groups: whoever is next gets the free places, and the runs
         // that asked for one are told.
         let place_deps = deps.clone();
-        spawn_supervised(&mut tasks, "lease groups", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "lease groups", shutdown, move |shutdown| {
             let deps = place_deps.clone();
             async move {
                 daimyo_engine::places::run(deps, shutdown).await;
@@ -469,7 +553,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             }
         });
         let grant_deps = workflow_deps.clone();
-        spawn_supervised(&mut tasks, "lease grants", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "lease grants", shutdown, move |shutdown| {
             let deps = grant_deps.clone();
             async move {
                 daimyo_workflow::tell_grants(deps, shutdown).await;
@@ -483,7 +567,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             Arc::new(MachineCalls {
                 workflow: workflow_deps.clone(),
             });
-        spawn_supervised(&mut tasks, "machine calls", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "machine calls", shutdown, move |shutdown| {
             let deps = call_deps.clone();
             let executor = call_executor.clone();
             async move {
@@ -493,7 +577,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
         let engine_workflow_deps = workflow_deps.clone();
-        spawn_supervised(&mut tasks, "workflow engine", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "workflow engine", shutdown, move |shutdown| {
             let workflow_engine =
                 daimyo_workflow::WorkflowEngine::new(engine_workflow_deps.clone())
                     .with_backstop(work_backstop);
@@ -506,7 +590,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // member start runs; canceled items cancel them.
         let member_deps = workflow_deps.clone();
         let member_authz = authz_source(store.share());
-        spawn_supervised(&mut tasks, "workflow members", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "workflow members", shutdown, move |shutdown| {
             let member_deps = member_deps.clone();
             let member_authz = member_authz.clone();
             async move {
@@ -519,7 +603,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let schedule_metrics = deps.metrics.clone();
         let schedule_deps = workflow_deps.clone();
         let schedule_authz = authz_source(store.share());
-        spawn_supervised(&mut tasks, "schedule loop", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "schedule loop", shutdown, move |shutdown| {
             let schedules = std::sync::Arc::new(daimyo_workflow::ScheduleDeps {
                 store: schedule_deps.store.clone(),
                 tasks: schedule_deps.tasks.clone(),
@@ -540,7 +624,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // The memory search indexer (§11c.3) under `LockKey::Memory`: one
         // replica embeds the documents whose index lags their version.
         let index_deps = deps.clone();
-        spawn_supervised(&mut tasks, "memory indexer", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "memory indexer", shutdown, move |shutdown| {
             let index_deps = index_deps.clone();
             async move {
                 daimyo_engine::memory_index::run(index_deps, shutdown).await;
@@ -550,7 +634,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // Memory upkeep (§11c.3) under `LockKey::MemoryUpkeep`: one replica
         // starts what is due for each store, such as the daily dream.
         let upkeep_deps = deps.clone();
-        spawn_supervised(&mut tasks, "memory upkeep", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "memory upkeep", shutdown, move |shutdown| {
             let upkeep_deps = upkeep_deps.clone();
             async move {
                 daimyo_engine::memory_upkeep::run(upkeep_deps, shutdown).await;
@@ -559,24 +643,19 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
         // Data store upkeep (#22): expired records become tombstones.
         let stores_deps = deps.clone();
-        spawn_supervised(
-            &mut tasks,
-            "data store upkeep",
-            &shutdown,
-            move |shutdown| {
-                let stores_deps = stores_deps.clone();
-                async move {
-                    daimyo_engine::stores::run(stores_deps, shutdown).await;
-                    Ok(())
-                }
-            },
-        );
+        spawn_supervised(tasks, "data store upkeep", shutdown, move |shutdown| {
+            let stores_deps = stores_deps.clone();
+            async move {
+                daimyo_engine::stores::run(stores_deps, shutdown).await;
+                Ok(())
+            }
+        });
         // The trigger consumer (§12.3, W6): durable per-org consumers over the
         // trigger and state streams, starting tasks idempotently.
         let trigger_deps = workflow_deps.clone();
         let trigger_authz = authz_source(store.share());
         let trigger_nats = nats.clone();
-        spawn_supervised(&mut tasks, "trigger consumer", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "trigger consumer", shutdown, move |shutdown| {
             let triggers = daimyo_workflow::TriggerConsumer::new(
                 trigger_deps.clone(),
                 trigger_authz.clone(),
@@ -595,7 +674,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // rows older than 5 minutes — all idempotent and retried every sweep.
         let sweeper_deps = deps.clone();
         let sweeper_store = store.share();
-        spawn_supervised(&mut tasks, "broker sweeper", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "broker sweeper", shutdown, move |shutdown| {
             sweep_loop(
                 sweeper_deps.clone(),
                 sweeper_deps.broker.clone(),
@@ -606,21 +685,16 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
 
         let cleanup_broker = deps.broker.clone();
         let cleanup_store = store.share();
-        spawn_supervised(
-            &mut tasks,
-            "Deskplane cleanup",
-            &shutdown,
-            move |shutdown| {
-                let broker = cleanup_broker.clone();
-                let store = cleanup_store.share();
-                async move {
-                    broker
-                        .cleanup_sweeper(store, shutdown)
-                        .await
-                        .map_err(Error::Broker)
-                }
-            },
-        );
+        spawn_supervised(tasks, "Deskplane cleanup", shutdown, move |shutdown| {
+            let broker = cleanup_broker.clone();
+            let store = cleanup_store.share();
+            async move {
+                broker
+                    .cleanup_sweeper(store, shutdown)
+                    .await
+                    .map_err(Error::Broker)
+            }
+        });
 
         // The tool-approval sweep (§9.4) under `LockKey::ToolApprovals`:
         // expires approvals nobody resolved past their timeout and cancels
@@ -630,25 +704,20 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             workflow_deps.clone(),
             authz_source(store.share()),
         ));
-        spawn_supervised(
-            &mut tasks,
-            "tool approval sweep",
-            &shutdown,
-            move |shutdown| {
-                let sweep = Arc::clone(&tool_approvals);
-                async move {
-                    sweep.run_tool_sweep(shutdown).await;
-                    Ok(())
-                }
-            },
-        );
+        spawn_supervised(tasks, "tool approval sweep", shutdown, move |shutdown| {
+            let sweep = Arc::clone(&tool_approvals);
+            async move {
+                sweep.run_tool_sweep(shutdown).await;
+                Ok(())
+            }
+        });
 
         // Asynchronous audit-chain linker (§15.2, Q6) under `LockKey::AuditLinker`:
         // links committed unlinked rows per org off the request path, woken on
         // commit via `w:audit` with a <= 1 s backstop sweep.
         let linker_store = store.share();
         let linker_backstop = work_backstop.min(std::time::Duration::from_secs(1));
-        spawn_supervised(&mut tasks, "audit linker", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "audit linker", shutdown, move |shutdown| {
             let linker = daimyo_store::audit::AuditLinker::new(linker_store.share())
                 .with_backstop(linker_backstop);
             async move {
@@ -661,7 +730,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let export_deps = deps.clone();
         let export_store = store.share();
         let export_storage = storage.clone();
-        spawn_supervised(&mut tasks, "audit export", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "audit export", shutdown, move |shutdown| {
             let run = audit_export_loop(
                 export_deps.clone(),
                 export_store.share(),
@@ -695,18 +764,13 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             })?
             .with_mcp_webhooks(mcp_webhooks),
         );
-        spawn_supervised(
-            &mut tasks,
-            "mcp webhook worker",
-            &shutdown,
-            move |shutdown| {
-                let worker = daimyo_api::routes::mcp::McpWebhookWorker::new(webhook_state.clone());
-                async move {
-                    worker.run(shutdown).await;
-                    Ok(())
-                }
-            },
-        );
+        spawn_supervised(tasks, "mcp webhook worker", shutdown, move |shutdown| {
+            let worker = daimyo_api::routes::mcp::McpWebhookWorker::new(webhook_state.clone());
+            async move {
+                worker.run(shutdown).await;
+                Ok(())
+            }
+        });
     }
 
     if roles.controller {
@@ -740,19 +804,14 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     },
                     ..daimyo_config::ControllerConfig::default()
                 };
-                spawn_supervised(
-                    &mut tasks,
-                    "config controller",
-                    &shutdown,
-                    move |shutdown| {
-                        let controller = Controller::new(
-                            client.clone(),
-                            controller_store.share(),
-                            controller_config.clone(),
-                        );
-                        async move { controller.run(shutdown).await.map_err(Error::from) }
-                    },
-                );
+                spawn_supervised(tasks, "config controller", shutdown, move |shutdown| {
+                    let controller = Controller::new(
+                        client.clone(),
+                        controller_store.share(),
+                        controller_config.clone(),
+                    );
+                    async move { controller.run(shutdown).await.map_err(Error::from) }
+                });
             }
             Err(err) => {
                 tracing::warn!(error = %err, "no kubernetes cluster reachable; the controller role is idle");
@@ -764,7 +823,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         let outbox_store = store.share();
         let outbox_nats = nats.clone();
         let outbox_metrics = deps.metrics.clone();
-        spawn_supervised(&mut tasks, "outbox publisher", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "outbox publisher", shutdown, move |shutdown| {
             // Every acknowledged row moves outbox lag and the workflow-step counter (§15.4).
             let publisher = OutboxPublisher::new(outbox_store.share(), outbox_nats.clone())
                 .with_backstop(work_backstop)
@@ -780,7 +839,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         // Feeds the outbox: copies turn events into session logs as they
         // commit, queuing each on its session log subject (§12.2).
         let pump_store = store.share();
-        spawn_supervised(&mut tasks, "session log pump", &shutdown, move |shutdown| {
+        spawn_supervised(tasks, "session log pump", shutdown, move |shutdown| {
             let pump = SessionLogPump::new(pump_store.share());
             async move {
                 pump.run(shutdown).await;
@@ -789,20 +848,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         });
     }
 
-    // Only the API listeners end with an error now; that is fatal, and the
-    // process exits non-zero with the first one.
-    let mut first_error = None;
-    while let Some(joined) = tasks.join_next().await {
-        let err = match joined {
-            Ok(Ok(())) => continue,
-            Ok(Err(err)) => err,
-            Err(err) => Error::Panicked(err.to_string()),
-        };
-        tracing::error!(error = %err, "role failed; shutting down");
-        shutdown.cancel();
-        first_error.get_or_insert(err);
-    }
-    first_error.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// Spawns a background role whose loop `start` builds, restarting it after a
@@ -2005,6 +2051,23 @@ impl daimyo_workflow::ScheduleMetrics for ScheduleMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed role is reported even when another never stops.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_role_is_returned_past_a_role_that_never_stops() {
+        let shutdown = CancellationToken::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(std::future::pending::<Result<(), Error>>());
+        tasks.spawn(async { Err(Error::Messaging("the role broke".to_owned())) });
+        let ran = tokio::time::timeout(
+            ROLE_DRAIN + Duration::from_secs(1),
+            run_roles(tasks, &shutdown, ROLE_DRAIN),
+        )
+        .await
+        .expect("the roles are cut at the deadline");
+        assert!(matches!(ran, Err(Error::Messaging(_))), "{ran:?}");
+        assert!(shutdown.is_cancelled());
+    }
 
     /// The dev config `scripts/dev-native.sh` runs with, plus the launcher
     /// section it supplies.

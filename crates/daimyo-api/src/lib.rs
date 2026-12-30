@@ -11,6 +11,7 @@
 #![allow(clippy::result_large_err)]
 
 mod auth;
+pub mod drain;
 mod dto;
 mod extract;
 pub mod git_proxy;
