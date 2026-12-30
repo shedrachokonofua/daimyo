@@ -537,13 +537,12 @@ impl SwarmSandbox {
         if park {
             url.set_query(Some("park=true"));
         }
-        let response = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .timeout(timeout)
-            .send()
-            .await?;
+        let mut request = self.client.post(url).bearer_auth(token).timeout(timeout);
+        // The server's request span then belongs to the turn that waits for it.
+        if let Some(parent) = daimyo_telemetry::traceparent_of(&tracing::Span::current()) {
+            request = request.header("traceparent", parent);
+        }
+        let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -1167,6 +1166,7 @@ pub(crate) mod tests {
         queued_calls: usize,
         fail_sync_once: bool,
         block_sync: Option<Arc<tokio::sync::Notify>>,
+        sync_traceparents: Mutex<Vec<Option<String>>>,
     }
 
     struct Auth(Url);
@@ -1397,6 +1397,11 @@ pub(crate) mod tests {
         if uri.query() == Some("park=true") {
             fake.parks.fetch_add(1, Ordering::SeqCst);
         }
+        fake.sync_traceparents.lock().unwrap().push(
+            headers
+                .get("traceparent")
+                .map(|v| v.to_str().unwrap().to_owned()),
+        );
         let n = fake.syncs.fetch_add(1, Ordering::SeqCst);
         if let Some(started) = &fake.block_sync {
             started.notify_one();
@@ -1462,6 +1467,47 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         (member, move || fake.syncs.load(Ordering::SeqCst))
+    }
+
+    /// Every kind of sync names the span that waits for it as the parent of
+    /// the server's span; without an exporter there is none to name.
+    #[tokio::test]
+    async fn a_sync_carries_the_trace_of_the_turn_waiting_for_it() {
+        use tracing::Instrument as _;
+        use tracing::instrument::WithSubscriber as _;
+
+        let fake = Arc::new(Fake {
+            enabled: true,
+            ..Fake::default()
+        });
+        let member = SwarmSandbox::probe(Arc::new(Auth(serve(fake.clone()).await)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap();
+        member.sync().await.unwrap();
+
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = daimyo_telemetry::tracer_provider("daimyo-molecule", exporter);
+        let subscriber =
+            daimyo_telemetry::subscriber("daimyo-molecule", std::io::sink, Some(&provider));
+        let turn = async {
+            let span = tracing::info_span!("molecule_turn");
+            let parent = daimyo_telemetry::traceparent_of(&span);
+            async {
+                member.checkpoint().await.unwrap();
+                member.end_turn().await.unwrap();
+            }
+            .instrument(span)
+            .await;
+            parent.expect("the turn's span is exported")
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        assert_eq!(
+            *fake.sync_traceparents.lock().unwrap(),
+            [None, Some(turn.clone()), Some(turn)]
+        );
     }
 
     #[tokio::test]

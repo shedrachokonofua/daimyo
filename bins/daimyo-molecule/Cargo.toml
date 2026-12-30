@@ -65,5 +65,6 @@ ulid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile = "3"
 tower = { workspace = true, features = ["util"] }
