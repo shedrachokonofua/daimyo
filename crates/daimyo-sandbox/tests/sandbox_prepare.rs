@@ -137,6 +137,8 @@ if sub == "read-job":
         sys.stdout.write(json.dumps({"result": "notFound"}) + "\n")
         sys.exit(0)
     data = open(out_path, "rb").read()
+    orig = os.environ["ORIG_WORK_DIR"].encode("utf-8")
+    data = data.replace(slot_work.encode("utf-8"), orig)
     chunk = data[cursor:cursor + max_bytes]
     next_cursor = cursor + len(chunk)
     meta = json.load(open(meta_path))
@@ -416,14 +418,16 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
     let mut slot = "0".to_owned();
     let mut argv = Vec::new();
     let mut has_stdin = false;
-    let helper_path = cluster
-        .lock()
-        .unwrap()
-        .dir
-        .path()
-        .join("fake_exec.py")
-        .display()
-        .to_string();
+    let helper = format!(
+        "python3' '{}'",
+        cluster
+            .lock()
+            .unwrap()
+            .dir
+            .path()
+            .join("fake_exec.py")
+            .display()
+    );
     for (k, v) in parsed.query_pairs() {
         match &*k {
             "container" => {
@@ -437,15 +441,14 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
         }
     }
     let slot_work = cluster.lock().unwrap().slot_work(&slot);
-    let mut mapped = Vec::with_capacity(argv.len() + 1);
-    for arg in argv {
-        if arg == EXEC_BIN {
-            mapped.push("python3".to_owned());
-            mapped.push(helper_path.clone());
-        } else {
-            mapped.push(arg.replace(WORK_DIR, &slot_work.display().to_string()));
-        }
-    }
+    let mapped: Vec<String> = argv
+        .into_iter()
+        .map(|value| {
+            value
+                .replace(EXEC_BIN, &helper)
+                .replace(WORK_DIR, &slot_work.display().to_string())
+        })
+        .collect();
     let mut child = tokio::process::Command::new(&mapped[0])
         .args(&mapped[1..])
         .env("FAKE_SLOT_WORK", &slot_work)
