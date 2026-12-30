@@ -1760,20 +1760,37 @@ async fn agent_failure_becomes_failed_with_reason_agent_error() {
     assert_eq!(last["message"], "the agent could not continue");
 }
 
+/// The deadline moves only once the agent works and the instance is recorded,
+/// so however long the launch takes, it cannot pass before them.
 #[tokio::test]
 async fn deadline_ends_the_task_in_timed_out() {
     let harness = Harness::new(None).await;
-    // Build keys and policy state before the one-second deadline starts.
     let deps = harness.deps(Duration::from_secs(30));
     let admission = Admission::new(deps.clone());
-    let (engine, shutdown) = start_engine(deps);
-    let mut request = harness.request(AGENT, json!({"sleepMs": 60_000}));
-    request.deadline = Some(Duration::from_secs(1));
+    let request = harness.request(AGENT, json!({"sleepMs": 60_000}));
     let created = admission
         .create_task(&harness.principal(), &request)
         .await
         .expect("admitted");
+    let (first, first_shutdown) = start_engine(deps);
+    let progress = harness.wait_for_progress(&created.id, 1).await;
+    assert_eq!(progress[0], json!({"type": "text", "text": "echo"}));
+    assert!(harness.row(&created.id).await.backend_handle.is_some());
+    // A supervisor holds the deadline it claimed the row with: the next one
+    // reads the deadline set here.
+    first_shutdown.cancel();
+    first.await.expect("engine stops");
+    set_deadline(&harness, &created.id, Duration::from_secs(1)).await;
+    // The stopped engine leaves its 30 s lease on the row.
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query("UPDATE tasks SET lease_expires_at = now() WHERE id = $1")
+        .bind(created.id.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("lease expired");
+    drop(conn);
 
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
     assert_eq!(row.state, TaskState::TimedOut);
     assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
@@ -1790,6 +1807,23 @@ async fn deadline_ends_the_task_in_timed_out() {
 
     assert_eq!(harness.backend.count("finish"), 1);
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+}
+
+/// Gives the task a deadline of one second that ends `left` from now. A
+/// supervisor that already holds the row keeps the old one until it reads the
+/// row again.
+async fn set_deadline(harness: &Harness, task: &TaskId, left: Duration) {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE tasks SET deadline = now() + make_interval(secs => $2), \
+         created_at = now() + make_interval(secs => $2 - 1) WHERE id = $1",
+    )
+    .bind(task.as_str())
+    .bind(left.as_secs_f64())
+    .execute(&mut *tx)
+    .await
+    .expect("deadline set");
+    tx.commit().await.expect("commit");
 }
 
 /// Polls until the backend recorded `want` `call`s, with a 30 s deadline.
@@ -3308,6 +3342,7 @@ async fn an_admitted_task_past_its_deadline_is_not_stranded() {
         "no grants are minted for a task that never launches"
     );
     assert_eq!(harness.backend.count("start"), 0, "no instance is started");
+    assert_eq!(harness.backend.count("finish"), 0);
     let states: Vec<Value> = state_events(&harness, &created.id)
         .await
         .into_iter()
@@ -4998,16 +5033,18 @@ async fn a_launch_that_never_fits_fails_start_at_the_deadline() {
     assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
 }
 
-/// A backend whose instances take `delay` to start.
-struct SlowBackend {
+/// A backend whose starts wait for the test to release them.
+struct HeldBackend {
     inner: Arc<RecordingBackend>,
-    delay: Duration,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait]
-impl Backend for SlowBackend {
+impl Backend for HeldBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        tokio::time::sleep(self.delay).await;
+        self.entered.notify_one();
+        self.release.notified().await;
         self.inner.start(spec).await
     }
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
@@ -5040,11 +5077,12 @@ impl Backend for SlowBackend {
 async fn a_deadline_passing_while_starting_times_out_without_a_grace() {
     let harness = Harness::new(None).await;
     let inner = RecordingBackend::new();
-    let backend: Arc<dyn Backend> = Arc::new(SlowBackend {
+    let held = Arc::new(HeldBackend {
         inner: inner.clone(),
-        delay: Duration::from_secs(2),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
     });
-    let base = harness.deps_with_backend(Duration::from_secs(30), backend);
+    let base = harness.deps_with_backend(Duration::from_secs(30), held.clone());
     let deps = replica_of(
         &base,
         &base.metrics,
@@ -5054,14 +5092,18 @@ async fn a_deadline_passing_while_starting_times_out_without_a_grace() {
         },
     );
     let admission = Admission::new(deps.clone());
-    let mut request = harness.request(AGENT, json!({"sleepMs": 60_000}));
-    request.deadline = Some(Duration::from_secs(1));
+    let request = harness.request(AGENT, json!({"sleepMs": 60_000}));
     let created = admission
         .create_task(&harness.principal(), &request)
         .await
         .expect("admitted");
-    let began = tokio::time::Instant::now();
     let (engine, shutdown) = start_engine(deps);
+    tokio::time::timeout(Duration::from_secs(30), held.entered.notified())
+        .await
+        .expect("the backend is starting the instance");
+    set_deadline(&harness, &created.id, Duration::ZERO).await;
+    let began = tokio::time::Instant::now();
+    held.release.notify_one();
     let row = harness.terminal(&created.id).await;
     let elapsed = began.elapsed();
     poll_count(|| inner.count("finish"), 1).await;
@@ -6134,28 +6176,48 @@ async fn a_stream_ending_inside_an_event_with_the_pod_gone_ends_lost() {
 /// The same transport failure with the instance still alive reopens the
 /// recorded task instead of ending it (§8.5). This agent truncates every
 /// stream and stores no progress, so the task ends when its deadline passes
-/// during the sever backoff, not on the second severing.
+/// during the sever backoff, not on the second severing. The deadline moves
+/// only once a supervisor waits out a severing of the recorded instance.
 #[tokio::test]
 async fn a_live_stream_that_keeps_breaking_waits_out_its_deadline() {
     let harness = Harness::new(None).await;
     let backend = Arc::new(ScriptedBackend::new(Mode::Truncated).await);
     let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
-    let mut request = harness.request(AGENT, json!({"mode": "truncated"}));
-    request.deadline = Some(Duration::from_secs(3));
+    let request = harness.request(AGENT, json!({"mode": "truncated"}));
     let created = Admission::new(deps.clone())
         .create_task(&harness.principal(), &request)
         .await
         .expect("admitted");
+    // The first supervisor never leaves its first backoff.
+    let severed = Arc::new(tokio::sync::Notify::new());
+    let entered = severed.clone();
+    let first_shutdown = CancellationToken::new();
+    let first = tokio::spawn(
+        Engine::new(deps.clone())
+            .with_reattach_timer_for_test(move |_| {
+                entered.notify_one();
+                std::future::pending()
+            })
+            .run(first_shutdown.clone()),
+    );
+    tokio::time::timeout(Duration::from_secs(30), severed.notified())
+        .await
+        .expect("a severed stream waits out a backoff");
+    assert!(harness.row(&created.id).await.backend_handle.is_some());
+    assert!(
+        backend.count("locate") >= 1,
+        "a live instance is checked before the stream is reopened"
+    );
+    first_shutdown.cancel();
+    first.await.expect("engine stops");
+    set_deadline(&harness, &created.id, Duration::from_secs(3)).await;
+
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
     assert_eq!(row.state, TaskState::TimedOut);
     assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
-    assert!(
-        backend.count("locate") >= 1,
-        "a live instance is checked before the stream is reopened"
-    );
 }
 
 /// Preparing a launch for longer than the lease keeps the claim, so no second
