@@ -231,6 +231,8 @@ async fn write_lays_out_the_task_directory_and_keeps_grant_secrets_out() {
             upstream: "https://litellm.example.test".parse().unwrap(),
             token: SecretString::new("sk-do-not-archive"),
             fallbacks: Default::default(),
+            gateway: false,
+            models: Vec::new(),
         }],
     );
     let archived = serde_json::to_string(&task_json).expect("json");

@@ -752,7 +752,8 @@ fn machine_language_survives_agent_pruning() {
         "actionGroups":{"work":{"params":["name"],"actions":[{"runTurn":{"item":"data.request","select":{"allowed":["say"],"expr":"local.name"},
         "retry":{"attempts":2,"on":["start"],"backoff":{"initial":"1s","max":"5s"}}}}]}},
         "states":{"start":{"on":[{"event":{"kind":"message"},"let":[{"name":"op","value":"derived('op')"}],
-        "actions":[{"use":{"group":"work","args":{"name":"local.op"}}}]}]}}});
+        "actions":[{"use":{"group":"work","args":{"name":"local.op"}}},
+                   {"withdrawApproval":{"key":"deploy", "name":"receipt", "correlation":"input.id"}}]}]}}});
     check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();
     for generation in [serde_json::json!(2), serde_json::json!("input.revision")] {
         let value = serde_json::json!({"version":2,"initial":"write","maxLifetime":"1h","onError":"done",

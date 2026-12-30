@@ -244,6 +244,7 @@ fn failure_handled(action: &Action, state: &daimyo_types::machine::StateDef) -> 
                 || receipt.is_some_and(|n| handles("effectEnded", Some(n)))
         }
         Action::RequestApproval(_) => handles("effectEnded", receipt.or(Some("requestApproval"))),
+        Action::WithdrawApproval(_) => handles("effectEnded", receipt.or(Some("withdrawApproval"))),
         Action::Recruit(_) => handles("effectEnded", receipt.or(Some("recruit"))),
         Action::Retire(_) => handles("effectEnded", receipt.or(Some("retire"))),
         Action::Signal(_)
@@ -896,6 +897,9 @@ fn check_action(
             }
         }
         Action::RequestApproval(a) => check_request_approval(f, at, a),
+        Action::WithdrawApproval(a) => {
+            check_approval_key(f, &format!("{at}.withdrawApproval"), &a.key)
+        }
         Action::RequestBoardMany(a) => {
             f.cel(&format!("{at}.requestBoardMany.items"), &a.items);
             if let Some(g) = &a.group
@@ -1010,6 +1014,17 @@ fn check_generation(f: &mut Findings, def: &MachineDef, path: &str, source: &str
     }
 }
 
+fn check_approval_key(f: &mut Findings, at: &str, key: &str) {
+    if key.starts_with('=') {
+        f.cel(&format!("{at}.key"), key);
+    } else if !daimyo_kernel::approval::valid_key(key) {
+        f.error(
+            format!("{at}.key"),
+            "must be 1-128 of A-Z a-z 0-9 _ . : - (or CEL after `=`)",
+        );
+    }
+}
+
 fn check_request_approval(
     f: &mut Findings,
     at: &str,
@@ -1017,14 +1032,7 @@ fn check_request_approval(
 ) {
     use daimyo_kernel::approval;
     let at = format!("{at}.requestApproval");
-    if a.key.starts_with('=') {
-        f.cel(&format!("{at}.key"), &a.key);
-    } else if !approval::valid_key(&a.key) {
-        f.error(
-            format!("{at}.key"),
-            "must be 1-128 of A-Z a-z 0-9 _ . : - (or CEL after `=`)",
-        );
-    }
+    check_approval_key(f, &at, &a.key);
     if a.title.trim().is_empty() {
         f.error(format!("{at}.title"), "names the approval");
     }

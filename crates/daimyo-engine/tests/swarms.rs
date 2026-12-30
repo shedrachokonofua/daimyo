@@ -345,6 +345,7 @@ async fn seed_agent(
             model: Some(ModelGrant {
                 models: vec!["claude-sonnet".into()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,
@@ -7036,6 +7037,8 @@ async fn approval_swarm(
             "asking": {
                 "enter": [{"requestApproval": request}],
                 "on": [
+                    {"event": {"kind": "signal", "name": "withdraw"},
+                     "actions": [{"withdrawApproval":{"key":"='de' + 'ploy'"}}]},
                     {"event": {"kind": "approvalResolved", "name": "deploy",
                                "filter": "event.payload.state == 'resolved'"},
                      "assign": {"decision": "event.payload.decision",
@@ -7047,7 +7050,8 @@ async fn approval_swarm(
                      "assign": {"ended": "event.payload.state"}, "to": "lapsed"}
                 ]},
             "decided": {"on": []},
-            "lapsed": {"on": []}}}}))
+            "lapsed": {"on": [
+                {"event": {"kind": "signal", "name": "askAgain"}, "to": "asking"}]}}}}))
     .unwrap();
     h.swarms()
         .attach_machine(&h.owner(), &swarm.id, &spec)
@@ -7289,6 +7293,188 @@ async fn a_machine_approval_is_opened_once_resolved_by_its_assignee_and_heard_on
             .iter()
             .any(|a| a == "approval::resolve:allow"),
         "one audit trail"
+    );
+}
+
+async fn withdrawal_result(h: &SwarmHarness, instance: &str) -> serde_json::Value {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query_scalar(
+        "SELECT result FROM machine_effects WHERE instance_id=$1
+        AND effect->>'effect'='withdrawApproval' AND status='applied'",
+    )
+    .bind(instance)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+}
+
+// A withdrawal ends a single open question. A late click cannot grant
+// authority and a replay cannot end a later reuse of the same key.
+#[tokio::test]
+async fn machine_approval_withdrawal_is_scoped_and_replay_safe() {
+    let h = SwarmHarness::new().await;
+    let ask = json!({"key":"deploy","title":"Deploy?","assignees":["user:alice"]});
+    let (swarm, instance) = approval_swarm(&h, "withdraw", vec![], ask.clone()).await;
+    let id = until_opened(&h, &instance).await;
+    let (_, other) = approval_swarm(&h, "other", vec![], ask).await;
+    until_opened(&h, &other).await;
+    signal_swarm(&h, &swarm, "withdraw").await;
+    let v = until_swarm(&h, &swarm, "the withdrawal is heard", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "lapsed")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["ended"], "canceled");
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "canceled");
+    assert_eq!(machine_approvals(&h, &other).await[0].1, "open");
+    let err = approvals_service(&h)
+        .resolve(
+            &person("alice"),
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "approve".into(),
+                values: json!({}),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::Conflict);
+
+    signal_swarm(&h, &swarm, "askAgain").await;
+    for _ in 0..20 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        if machine_approvals(&h, &instance).await.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(machine_approvals(&h, &instance).await.len(), 2);
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    let replay = sqlx::query("UPDATE machine_effects SET status='pending' WHERE instance_id=$1 AND effect->>'effect'='withdrawApproval'")
+        .bind(&instance).execute(&mut *conn).await.unwrap();
+    assert_eq!(replay.rows_affected(), 1);
+    drop(conn);
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let rows = machine_approvals(&h, &instance).await;
+    assert!(rows.iter().any(|r| r.0 != id && r.1 == "open"));
+    assert_eq!(
+        withdrawal_result(&h, &instance).await["reason"],
+        "newer_request"
+    );
+    let heard = inbox_items(&h, &instance, "deploy").await;
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0].1["approvalId"], json!(id));
+    assert_eq!(heard[0].1["state"], "canceled");
+    assert!(heard[0].1["decision"].is_null());
+    assert_eq!(
+        audit_actions(&h, &id)
+            .await
+            .iter()
+            .filter(|a| a.starts_with("approval::cancel:"))
+            .count(),
+        1
+    );
+}
+
+// Another worker picked up the request first but has not opened it yet.
+// The withdrawal must survive this ordering instead of reporting success.
+#[tokio::test]
+async fn machine_approval_withdrawal_waits_for_the_request_to_open() {
+    let h = SwarmHarness::new().await;
+    let (swarm, instance) = approval_swarm(
+        &h,
+        "ordering",
+        vec![],
+        json!({
+            "key":"deploy","title":"Deploy?","assignees":["user:alice"]
+        }),
+    )
+    .await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let _: i64 = sqlx::query_scalar(
+        "SELECT id FROM machine_effects WHERE instance_id=$1
+        AND effect->>'effect'='requestApproval' AND status='pending' FOR UPDATE",
+    )
+    .bind(&instance)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    signal_swarm(&h, &swarm, "withdraw").await;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let attempt: i32 = sqlx::query_scalar(
+        "SELECT attempts FROM machine_effects WHERE instance_id=$1
+        AND effect->>'effect'='withdrawApproval' AND status='pending'",
+    )
+    .bind(&instance)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(attempt, 1);
+    assert!(machine_approvals(&h, &instance).await.is_empty());
+    tx.rollback().await.unwrap();
+    until_swarm(&h, &swarm, "the request opens and is withdrawn", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "lapsed")
+    })
+    .await;
+    assert_eq!(withdrawal_result(&h, &instance).await["withdrawn"], true);
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "canceled");
+    assert_eq!(inbox_items(&h, &instance, "deploy").await.len(), 1);
+}
+
+#[tokio::test]
+async fn machine_approval_withdrawal_does_not_override_an_owner() {
+    let h = SwarmHarness::new().await;
+    let (swarm, instance) = approval_swarm(
+        &h,
+        "contended",
+        vec![],
+        json!({
+            "key":"deploy","title":"Deploy?","assignees":["user:alice"]
+        }),
+    )
+    .await;
+    let id = until_opened(&h, &instance).await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    assert!(
+        daimyo_store::machine_approvals::claim(&mut tx, &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    signal_swarm(&h, &swarm, "withdraw").await;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT attempts FROM machine_effects WHERE instance_id=$1 AND effect->>'effect'='withdrawApproval' AND status='pending'"
+    ).bind(&instance).fetch_optional(&mut *tx).await.unwrap();
+    assert!(
+        attempts.is_some_and(|n| n > 0),
+        "a locked request must retry: {attempts:?}"
+    );
+    tx.rollback().await.unwrap();
+    approvals_service(&h)
+        .resolve(
+            &person("alice"),
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "deny".into(),
+                values: json!({"reason":"hold"}),
+            },
+        )
+        .await
+        .unwrap();
+    let v = until_swarm(&h, &swarm, "the owner wins", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "decided")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["decision"], "deny");
+    assert_eq!(withdrawal_result(&h, &instance).await["reason"], "not_open");
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "resolved");
+    let heard = inbox_items(&h, &instance, "deploy").await;
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0].1["state"], "resolved");
+    assert!(
+        !audit_actions(&h, &id)
+            .await
+            .iter()
+            .any(|a| a.starts_with("approval::cancel:"))
     );
 }
 

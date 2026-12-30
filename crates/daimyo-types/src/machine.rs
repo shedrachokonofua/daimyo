@@ -554,6 +554,8 @@ pub enum Action {
     /// resolve path). Its end comes back once as an `approvalResolved`
     /// event named by its key (INV-APPROVAL-1).
     RequestApproval(RequestApprovalAction),
+    /// Take back a question this instance no longer needs answered.
+    WithdrawApproval(WithdrawApprovalAction),
 }
 
 /// `runTurn`.
@@ -630,6 +632,7 @@ impl Action {
             Action::SettleBoard(a) => Some(&a.completion),
             Action::CancelBoard(a) => Some(&a.completion),
             Action::RequestApproval(a) => Some(&a.completion),
+            Action::WithdrawApproval(a) => Some(&a.completion),
             Action::Recruit(a) => Some(&a.completion),
             Action::Retire(a) => a.completion.as_ref(),
             _ => None,
@@ -844,8 +847,8 @@ pub struct CallAction {
 /// with the same `key` is open, a repeat keeps it (nothing new is opened).
 /// It ends once, as `{kind: approvalResolved, name: <key>}` with payload
 /// `{approvalId, key, state, decision, values, resolvedBy, at}`, `state`
-/// being `resolved` or `expired` (or `canceled`, which only a stopping
-/// host does); a machine that stops cancels its open approvals.
+/// being `resolved`, `expired` or `canceled`. A machine may withdraw an
+/// open question. Stopping the machine cancels its remaining questions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestApprovalAction {
@@ -879,6 +882,19 @@ pub struct RequestApprovalAction {
     /// Name under `data` that receives the approval id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+}
+
+/// `withdrawApproval` ends only this instance's open question with this
+/// key. A winning withdrawal delivers `approvalResolved` with state
+/// `canceled` and no decision. If a resolution won, its answer stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WithdrawApprovalAction {
+    /// Optional receipt for the withdrawal attempt.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
+    /// The original request's correlation key (CEL after `=`).
+    pub key: String,
 }
 
 /// `acquireLease`.

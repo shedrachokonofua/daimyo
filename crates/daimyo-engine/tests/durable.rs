@@ -628,7 +628,7 @@ impl Rig {
         harness: Option<HarnessKind>,
     ) -> Self {
         let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
+            .with_env_filter("warn,daimyo_engine::session=debug")
             .with_test_writer()
             .try_init();
         let db = daimyo_store::TestDatabase::create(&base_url())
@@ -718,6 +718,7 @@ impl Rig {
             issuer,
             BrokerConfig {
                 litellm_upstream: Url::parse("http://litellm.test").expect("url"),
+                model_gateway: None,
                 api_upstream: Url::parse("http://daimyo.test").expect("url"),
                 git_upstream: Url::parse("http://git.test").expect("url"),
                 git_admin_token_secret: None,
@@ -829,12 +830,45 @@ impl Rig {
             if row.state.is_terminal() {
                 return row;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "task {task} never terminated: stuck in {:?}",
-                row.state
-            );
+            if tokio::time::Instant::now() >= deadline {
+                self.report_stuck(&row).await;
+                panic!("task {task} never terminated: stuck in {:?}", row.state);
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Prints what the engine left behind for a turn that never ended. The
+    /// engine's own steps are in the captured log above it.
+    async fn report_stuck(&self, turn: &TaskRow) {
+        eprintln!(
+            "turn {}: state={:?} a2a_task_id={:?} resumes_used={} backend_handle={:?}",
+            turn.id, turn.state, turn.a2a_task_id, turn.resumes_used, turn.backend_handle
+        );
+        if let Some(session) = &turn.session_id {
+            let mut tx = self.store.engine_tx().await.expect("tx");
+            let row: Value = sqlx::query_scalar(
+                "SELECT jsonb_build_object('state', state, 'pod_handle', pod_handle, \
+                 'pod_revision', pod_revision, 'grants_revision', grants_revision, \
+                 'lease_owner', lease_owner, 'lease_expires_at', lease_expires_at, \
+                 'now', now()) FROM sessions WHERE id = $1",
+            )
+            .bind(session)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("session row");
+            eprintln!("session {session}: {row}");
+        }
+        for event in self.events(&turn.id.parse().expect("task id")).await {
+            eprintln!(
+                "event {}: {} {}",
+                event.sequence, event.event.r#type, event.event.data
+            );
+        }
+        eprintln!("deliveries: {}", self.seen().len());
+        let specs = self.backend.specs.lock().expect("backend lock").clone();
+        for (instance, specs) in specs {
+            eprintln!("launched pod specs of {instance}: {specs:#?}");
         }
     }
 
@@ -896,6 +930,7 @@ async fn seed_agent(
             model: Some(ModelGrant {
                 models: vec!["marrow-author".to_owned()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,

@@ -543,6 +543,14 @@ spec:
                           format: double
                           nullable: true
                           type: number
+                        gateway:
+                          description: |-
+                            Use the server-configured model gateway instead of LiteLLM.
+
+                            When true, the host authenticates with a Daimyo task token carrying an
+                            `allowance` claim, sends one request per logical model call without
+                            retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                          type: boolean
                         models:
                           description: Models the key may call.
                           items:
@@ -1191,6 +1199,8 @@ spec:
                                   - call
                                 - required:
                                   - requestApproval
+                                - required:
+                                  - withdrawApproval
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -1830,6 +1840,25 @@ spec:
                                     required:
                                     - group
                                     type: object
+                                  withdrawApproval:
+                                    description: Take back a question this instance no longer needs answered.
+                                    properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: The original request's correlation key (CEL after `=`).
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - key
+                                    type: object
                                 type: object
                               type: array
                             params:
@@ -2282,6 +2311,14 @@ spec:
                                       format: double
                                       nullable: true
                                       type: number
+                                    gateway:
+                                      description: |-
+                                        Use the server-configured model gateway instead of LiteLLM.
+
+                                        When true, the host authenticates with a Daimyo task token carrying an
+                                        `allowance` claim, sends one request per logical model call without
+                                        retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                                      type: boolean
                                     models:
                                       description: Models the key may call.
                                       items:
@@ -2961,6 +2998,14 @@ spec:
                                             format: double
                                             nullable: true
                                             type: number
+                                          gateway:
+                                            description: |-
+                                              Use the server-configured model gateway instead of LiteLLM.
+
+                                              When true, the host authenticates with a Daimyo task token carrying an
+                                              `allowance` claim, sends one request per logical model call without
+                                              retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                                            type: boolean
                                           models:
                                             description: Models the key may call.
                                             items:
@@ -3123,6 +3168,8 @@ spec:
                                   - call
                                 - required:
                                   - requestApproval
+                                - required:
+                                  - withdrawApproval
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -3762,6 +3809,25 @@ spec:
                                     required:
                                     - group
                                     type: object
+                                  withdrawApproval:
+                                    description: Take back a question this instance no longer needs answered.
+                                    properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: The original request's correlation key (CEL after `=`).
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - key
+                                    type: object
                                 type: object
                               type: array
                             messages:
@@ -3825,6 +3891,8 @@ spec:
                                         - call
                                       - required:
                                         - requestApproval
+                                      - required:
+                                        - withdrawApproval
                                       properties:
                                         acquireLease:
                                           description: Acquire a lease (#16).
@@ -4463,6 +4531,25 @@ spec:
                                               type: string
                                           required:
                                           - group
+                                          type: object
+                                        withdrawApproval:
+                                          description: Take back a question this instance no longer needs answered.
+                                          properties:
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
+                                            key:
+                                              description: The original request's correlation key (CEL after `=`).
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
+                                              type: string
+                                          required:
+                                          - key
                                           type: object
                                       type: object
                                     type: array

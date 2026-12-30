@@ -166,6 +166,7 @@ fn _model_grant_shape() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["echo".into()],
             budget_usd: None,
+            gateway: false,
         }),
         git: None,
         http: None,

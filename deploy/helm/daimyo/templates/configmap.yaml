@@ -153,6 +153,15 @@ data:
     [litellm]
     upstream = {{ .Values.config.litellm.upstream | quote }}
     adminKeyFile = {{ .Values.config.litellm.adminKeyFile | quote }}
+    {{- with .Values.config.modelGateway }}
+    {{- if .upstream }}
+
+    [modelGateway]
+    upstream = {{ .upstream | quote }}
+    audience = {{ required "config.modelGateway.audience is required when config.modelGateway.upstream is set" .audience | quote }}
+    fundingDomain = {{ required "config.modelGateway.fundingDomain is required when config.modelGateway.upstream is set" .fundingDomain | quote }}
+    {{- end }}
+    {{- end }}
 
     [secrets]
     kind = {{ .Values.config.secrets.kind | quote }}

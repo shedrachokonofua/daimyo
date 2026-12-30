@@ -273,6 +273,7 @@ fn memory_agent_spec(
             model: Some(ModelGrant {
                 models: vec![model.to_owned()],
                 budget_usd: Some(budget_usd),
+                gateway: false,
             }),
             git: None,
             http: None,

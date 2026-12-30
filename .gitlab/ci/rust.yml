@@ -279,3 +279,19 @@ rust-test-engine:
   script:
     # One failing test must not keep the later test files from running.
     - python3 scripts/ci_rust.py engine
+
+# Real Daimyo (Broker::mint, TaskTokenIssuer, daimyo-sidecar) against real
+# Moira at the merged group commit with real Postgres 17 and fake providers.
+# Fails hard (never skips) if so/moira cannot be cloned, migrated, or started.
+moira-integration:
+  rules: !reference [.rust-shared, rules]
+  stage: test
+  extends: .rust-test-base
+  variables:
+    MOIRA_PINNED_SHA: "4eb87ba6983007531acccf6b1f62e0a9b480a1f7"
+    MOIRA_GIT_URL: "$CI_SERVER_URL/so/moira.git"
+    RUST_BACKTRACE: "0"
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "24Gi"
+  script:
+    - bash scripts/ci-moira-integration.sh

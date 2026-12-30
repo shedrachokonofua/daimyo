@@ -136,6 +136,7 @@ pub(super) async fn settle_turn(
     conn: &mut PgConnection,
     instance: &InstanceRow,
     row: &mut sessions::SessionRow,
+    arrival: Arrival,
     key: &str,
     turn: Result<TurnView, Problem>,
     out: &mut Pumped,
@@ -160,6 +161,19 @@ pub(super) async fn settle_turn(
                 .detail
                 .clone()
                 .unwrap_or_else(|| format!("{:?}", problem.kind));
+            // A refused steer while the main turn is still running must never
+            // emit `turnEnded` — doing so tears down the active state and
+            // orphans the real turn.
+            if arrival == Arrival::Steer && instance.turn_task.is_some() {
+                warn!(
+                    instance = %instance.id,
+                    %key,
+                    turn_task = ?instance.turn_task,
+                    detail,
+                    "machine steer refused while main turn is active; keeping active turn"
+                );
+                return Ok(());
+            }
             turn_refused(conn, instance, key, &detail).await
         }
     }

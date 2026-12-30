@@ -226,6 +226,8 @@ fn build_launch_spec(
                 upstream: upstream.clone(),
                 token: SecretString::new("verify-probe-key"),
                 fallbacks: Default::default(),
+                gateway: false,
+                models: Vec::new(),
             }],
         ),
         None => GrantsFile::new(workload.clone(), Vec::new()),
