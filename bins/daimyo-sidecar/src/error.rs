@@ -86,6 +86,9 @@ pub enum Error {
     /// The workspace archive would exceed the 5 GiB cap (§17).
     #[error("workspace archive exceeds the 5 GiB cap")]
     TooLarge,
+    /// Multiple model grants share the loopback model port and at least one uses gateway mode.
+    #[error("ambiguous model grants on model proxy port: {0}")]
+    AmbiguousModelGrants(String),
     /// A tar entry or link target would leave the restore directory.
     #[error("tar entry {entry} escapes the destination: {source}")]
     PathEscape {

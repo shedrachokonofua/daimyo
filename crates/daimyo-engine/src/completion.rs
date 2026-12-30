@@ -646,13 +646,37 @@ async fn record_turn_spend(
             return None;
         }
     }
-    let keys = match session_model_keys(&mut tx, session).await {
-        Ok(keys) => keys,
+    let session_grants = match session_model_grants(&mut tx, session).await {
+        Ok(grants) => grants,
         Err(err) => {
             warn!(task_id = %task, error = %err, "ledger record skipped: grants unreadable");
             return None;
         }
     };
+    if session_grants.keys.is_empty() && session_grants.has_keyless_model {
+        let ledger_row = match ledger_row(row, 0.0, false) {
+            Ok(ledger_row) => ledger_row,
+            Err(err) => {
+                warn!(task_id = %task, error = %err, "ledger record skipped: bad row");
+                return None;
+            }
+        };
+        if let Err(err) = daimyo_store::ledger::record(&mut tx, &ledger_row).await {
+            warn!(task_id = %task, error = %err, "ledger record failed");
+            return None;
+        }
+        if let Err(err) = tx.commit().await {
+            warn!(task_id = %task, error = %err, "ledger record did not commit");
+            return None;
+        }
+        crate::swarm::on_turn_settled(deps, row, 0.0).await;
+        crate::machine_host::on_turn_settled(deps, row).await;
+        return Some(Recorded {
+            usd: Some(0.0),
+            settled: true,
+        });
+    }
+    let keys = session_grants.keys;
     let prior = match sessions::spend_reading(&mut tx, session).await {
         Ok(prior) => prior,
         Err(err) => {
@@ -1268,6 +1292,38 @@ async fn session_state(
     Ok((prior, keys))
 }
 
+/// Unrevoked model grants held by a session: LiteLLM key IDs plus whether any
+/// model grant has no external key (a gateway model grant).
+struct SessionModelGrants {
+    keys: Vec<String>,
+    has_keyless_model: bool,
+}
+
+async fn session_model_grants(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<SessionModelGrants, String> {
+    let grants = Workload::Session(session.clone());
+    let grants = daimyo_store::grants::list_unrevoked_for(conn, &grants)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut keys = Vec::new();
+    let mut has_keyless_model = false;
+    for grant in grants {
+        if grant.kind != "model" {
+            continue;
+        }
+        match grant.external_ref {
+            Some(key) => keys.push(key),
+            None => has_keyless_model = true,
+        }
+    }
+    Ok(SessionModelGrants {
+        keys,
+        has_keyless_model,
+    })
+}
+
 /// The LiteLLM key ids of the session's unrevoked model grants (§8.4).
 ///
 /// The session's keys are granted under the session's own id. A revoked key
@@ -1276,15 +1332,7 @@ async fn session_model_keys(
     conn: &mut PgConnection,
     session: &SessionId,
 ) -> Result<Vec<String>, String> {
-    let grants = Workload::Session(session.clone());
-    let grants = daimyo_store::grants::list_unrevoked_for(conn, &grants)
-        .await
-        .map_err(|err| err.to_string())?;
-    Ok(grants
-        .into_iter()
-        .filter(|grant| grant.kind == "model")
-        .filter_map(|grant| grant.external_ref)
-        .collect())
+    Ok(session_model_grants(conn, session).await?.keys)
 }
 
 /// The session's cumulative model spend across its keys, when every key

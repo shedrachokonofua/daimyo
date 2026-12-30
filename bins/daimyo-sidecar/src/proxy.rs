@@ -487,7 +487,12 @@ pub async fn forward(
             "Kubernetes HTTP upgrades are not supported",
         );
     }
-    let upstream_uri = match join_upstream(&route.upstream, target) {
+    let upstream_target = if route.gateway && route.bind.port() == ports::MODEL {
+        gateway_target(&route.upstream, target)
+    } else {
+        target
+    };
+    let upstream_uri = match join_upstream(&route.upstream, upstream_target) {
         Ok(uri) => uri,
         Err(error) => {
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
@@ -593,6 +598,86 @@ pub async fn forward(
             started,
         )
         .await;
+    }
+    if route.bind.port() == ports::MODEL && route.gateway && method == http::Method::POST {
+        // The model gateway owns retry, fallback, cooldown and replay for this
+        // grant. Enforce the effective model allowlist, forward one request,
+        // and never treat an error status as a trigger to issue another request.
+        let (mut parts, body) = request.into_parts();
+        parts.headers.remove(header::AUTHORIZATION);
+        parts.headers.remove(X_API_KEY);
+        parts.headers.remove(header::HOST);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::TRANSFER_ENCODING);
+        route.credential.apply(&mut parts.headers);
+        let collected = match Limited::new(body, MAX_MODEL_FALLBACK_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(error) => {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+                    return problem(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+                }
+                record(&method, target, StatusCode::BAD_REQUEST, 0, started);
+                return problem(StatusCode::BAD_REQUEST, "incomplete request body");
+            }
+        };
+        let requested_model = serde_json::from_slice::<serde_json::Value>(&collected)
+            .ok()
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        let allowed = requested_model
+            .as_deref()
+            .is_some_and(|model| route.models.iter().any(|allowed| allowed == model));
+        if !allowed {
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "requested model is not permitted by this grant",
+            );
+        }
+        let mut req_builder = Request::builder().method(parts.method).uri(upstream_uri);
+        if let Some(headers) = req_builder.headers_mut() {
+            *headers = parts.headers;
+            if let Ok(len) = http::HeaderValue::from_str(&collected.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, len);
+            }
+        }
+        let upstream = match req_builder.body(Full::new(collected)) {
+            Ok(req) => req,
+            Err(error) => {
+                tracing::debug!(error = %error, "failed building upstream gateway model request");
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                return problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            }
+        };
+        return match clients.buffered.request(upstream).await {
+            Ok(response) => {
+                let status = response.status();
+                let bytes = response.body().size_hint().lower();
+                record(&method, target, status, bytes, started);
+                let is_sse = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("text/event-stream"));
+                if status.is_success() && is_sse {
+                    gateway_sse_response(response.map(ProxyBody::upstream))
+                } else {
+                    response.map(ProxyBody::upstream)
+                }
+            }
+            Err(error) => {
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                tracing::debug!(error = %error, "upstream gateway model request failed");
+                problem(StatusCode::BAD_GATEWAY, "bad gateway")
+            }
+        };
     }
     if route.bind.port() == ports::MODEL
         && !route.fallbacks.is_empty()
@@ -1300,11 +1385,178 @@ pub struct ProxyBody {
     _git_write_guard: Option<GitWriteGuard>,
 }
 
+/// Incremental observer for a gateway-owned OpenAI SSE response. Bytes are
+/// forwarded unchanged. Only the stream termination state is checked.
+///
+/// A complete `[DONE]` frame is the sole successful end. An upstream error
+/// frame, a bare close after deltas, or EOF between the two LFs of a frame all
+/// produce a body error, so callers cannot treat an interrupted turn as a
+/// completion. Buffering spans reads rather than deciding from a single read.
+///
+/// Terminal errors are deferred by one poll (`Poll::Pending` plus wake) so
+/// hyper flushes buffered HTTP/1.1 headers and frames before aborting the
+/// response. One yield covers a client that reads normally. A blocked socket
+/// can still lose the last bytes, though the client still gets an error and
+/// never a clean success.
+struct GatewaySseBody {
+    inner: ProxyBody,
+    buf: Vec<u8>,
+    saw_done: bool,
+    failure: Option<String>,
+    pending_error: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ended: bool,
+}
+
+impl GatewaySseBody {
+    fn new(inner: ProxyBody) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+            saw_done: false,
+            failure: None,
+            pending_error: None,
+            ended: false,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        while let Some(end) = gateway_frame_end(&self.buf) {
+            let frame: Vec<u8> = self.buf.drain(..end).collect();
+            let decoded = String::from_utf8_lossy(&frame);
+            let mut data = Vec::new();
+            for line in decoded.lines() {
+                let line = line.trim_end_matches('\r');
+                if let Some(rest) = line.strip_prefix("data:") {
+                    data.push(rest.strip_prefix(' ').unwrap_or(rest));
+                }
+            }
+            let payload = data.join("\n");
+            let payload = payload.trim();
+            if payload == "[DONE]" {
+                self.saw_done = true;
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+                continue;
+            };
+            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                let code = error
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("upstream_error");
+                self.failure = Some(format!("gateway model stream failed ({code}): {error}"));
+            }
+        }
+    }
+}
+
+fn gateway_stream_error(message: String) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        message,
+    ))
+}
+
+/// Index just past the first blank line, accepting LF and CRLF, or `None`
+/// while the frame is partial (including a stream ending after its first LF).
+fn gateway_frame_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut broke = false;
+    while i < buf.len() {
+        let next = match buf[i] {
+            b'\r' if buf.get(i + 1) == Some(&b'\n') => i + 2,
+            b'\r' | b'\n' => i + 1,
+            _ => {
+                broke = false;
+                i += 1;
+                continue;
+            }
+        };
+        if broke {
+            return Some(next);
+        }
+        broke = true;
+        i = next;
+    }
+    None
+}
+
+impl Body for GatewaySseBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.ended {
+            return std::task::Poll::Ready(None);
+        }
+        if let Some(error) = self.pending_error.take() {
+            self.ended = true;
+            return std::task::Poll::Ready(Some(Err(error)));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.observe(data);
+                }
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+            std::task::Poll::Ready(Some(Err(error))) => {
+                self.pending_error = Some(error);
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+            std::task::Poll::Ready(None) => {
+                if let Some(message) = self.failure.take() {
+                    self.pending_error = Some(gateway_stream_error(message));
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                if self.saw_done && self.buf.is_empty() {
+                    self.ended = true;
+                    std::task::Poll::Ready(None)
+                } else {
+                    let detail = if self.buf.is_empty() {
+                        "closed before [DONE]".to_owned()
+                    } else {
+                        "closed with an incomplete SSE frame".to_owned()
+                    };
+                    self.pending_error = Some(gateway_stream_error(format!(
+                        "gateway model stream {detail}"
+                    )));
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        // Downstream SSE completion is governed by the observer, never an upstream Content-Length.
+        SizeHint::default()
+    }
+}
+
+fn gateway_sse_response(mut response: Response<ProxyBody>) -> Response<ProxyBody> {
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response.map(ProxyBody::gateway)
+}
+
 enum ProxyBodyInner {
     Upstream(Incoming),
     Once(Option<Frame<Bytes>>),
     /// An SSE stream whose frames the MCP allowlist filters (§9.1).
     Filtered(crate::mcp::FilteredSseBody),
+    /// A gateway-owned model stream whose termination is checked, not repaired.
+    Gateway(Box<GatewaySseBody>),
     Agents(crate::agents::CallBody),
     /// A `tools/call` answer read for how the call ended (§15.4).
     Traced(Box<crate::answer::TracedAnswer>),
@@ -1335,6 +1587,15 @@ impl ProxyBody {
     pub(crate) fn once(bytes: Bytes) -> Self {
         Self {
             inner: ProxyBodyInner::Once(Some(Frame::data(bytes))),
+            _git_write_guard: None,
+        }
+    }
+
+    /// A gateway SSE body, passed through byte-for-byte but failed if it closes
+    /// without a complete `[DONE]` frame or after a gateway error frame.
+    fn gateway(body: Self) -> Self {
+        Self {
+            inner: ProxyBodyInner::Gateway(Box::new(GatewaySseBody::new(body))),
             _git_write_guard: None,
         }
     }
@@ -1393,6 +1654,7 @@ impl ProxyBody {
             ProxyBodyInner::Upstream(body) => body.is_end_stream(),
             ProxyBodyInner::Once(frame) => frame.is_none(),
             ProxyBodyInner::Filtered(body) => body.is_end_stream(),
+            ProxyBodyInner::Gateway(body) => body.is_end_stream(),
             ProxyBodyInner::Agents(body) => body.is_end_stream(),
             ProxyBodyInner::Traced(_) => false,
             #[cfg(test)]
@@ -1415,6 +1677,7 @@ impl Body for ProxyBody {
                 .map_err(|error| error.into()),
             ProxyBodyInner::Once(frame) => std::task::Poll::Ready(frame.take().map(Ok)),
             ProxyBodyInner::Filtered(body) => std::pin::Pin::new(body).poll_frame(cx),
+            ProxyBodyInner::Gateway(body) => std::pin::Pin::new(&mut **body).poll_frame(cx),
             ProxyBodyInner::Agents(body) => std::pin::Pin::new(body).poll_frame(cx),
             ProxyBodyInner::Traced(body) => std::pin::Pin::new(&mut **body).poll_frame(cx),
             #[cfg(test)]
@@ -1432,6 +1695,7 @@ impl Body for ProxyBody {
             }
             ProxyBodyInner::Once(None) => SizeHint::with_exact(0),
             ProxyBodyInner::Filtered(body) => body.size_hint(),
+            ProxyBodyInner::Gateway(body) => body.size_hint(),
             ProxyBodyInner::Agents(body) => body.size_hint(),
             ProxyBodyInner::Traced(body) => body.size_hint(),
             #[cfg(test)]
@@ -1440,6 +1704,28 @@ impl Body for ProxyBody {
             }
         }
     }
+}
+
+/// Normalizes `path_and_query` for a gateway model route whose upstream base
+/// path ends in `/v1`, removing one leading `/v1` path segment so callers using
+/// `/v1/chat/completions` or `/v1/models` do not produce `/v1/v1/...`.
+///
+/// Preserves the query string, leaves `/chat/completions` unchanged, and never
+/// strips prefixes such as `/v10`.
+fn gateway_target<'a>(base: &http::Uri, path_and_query: &'a str) -> &'a str {
+    let base_path = base.path().trim_end_matches('/');
+    if base_path != "/v1" && !base_path.ends_with("/v1") {
+        return path_and_query;
+    }
+    if path_and_query == "/v1" {
+        return "";
+    }
+    if let Some(rest) = path_and_query.strip_prefix("/v1")
+        && (rest.starts_with('/') || rest.starts_with('?'))
+    {
+        return rest;
+    }
+    path_and_query
 }
 
 /// Joins an upstream base URI with the request's path and query.
@@ -1532,6 +1818,64 @@ mod tests {
         assert_eq!(
             join_upstream(&base, "/chat").unwrap(),
             "http://gw.internal/v1/chat"
+        );
+    }
+
+    #[test]
+    fn gateway_target_strips_one_v1_segment_only_when_base_ends_in_v1() {
+        let v1: http::Uri = "http://moira.internal:8080/v1".parse().unwrap();
+        let v1_slash: http::Uri = "http://moira.internal:8080/v1/".parse().unwrap();
+        let prefixed: http::Uri = "http://moira.internal:8080/gw/v1".parse().unwrap();
+        let v10_base: http::Uri = "http://moira.internal:8080/v10".parse().unwrap();
+        let root: http::Uri = "http://moira.internal:8080".parse().unwrap();
+
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/chat/completions?stream=true")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions?stream=true"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/models?limit=5")).unwrap(),
+            "http://moira.internal:8080/v1/models?limit=5"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v10/models")).unwrap(),
+            "http://moira.internal:8080/v1/v10/models"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1")).unwrap(),
+            "http://moira.internal:8080/v1"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1?a=1")).unwrap(),
+            "http://moira.internal:8080/v1?a=1"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v1_slash, gateway_target(&v1_slash, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&prefixed, gateway_target(&prefixed, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/gw/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v10_base, gateway_target(&v10_base, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v10/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&root, gateway_target(&root, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
         );
     }
 
@@ -1692,6 +2036,183 @@ mod tests {
         assert_eq!(
             fallback_cooldown(StatusCode::TOO_MANY_REQUESTS, &empty, body.as_bytes()),
             Some(COOLDOWN_RATE_LIMIT_MAX)
+        );
+    }
+
+    async fn serve_gateway_sse_once(
+        chunks: Vec<Bytes>,
+    ) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let chunks = std::sync::Mutex::new(Some(chunks));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(stream),
+                    hyper::service::service_fn(move |_| {
+                        let body = chunks.lock().unwrap().take().unwrap_or_default();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/event-stream")
+                                    .header(header::TRANSFER_ENCODING, "chunked")
+                                    .body(ProxyBody::gateway(ProxyBody::chunks(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .expect("client must receive HTTP 200 headers before stream error");
+        (resp, server)
+    }
+
+    async fn read_sse_expect_error(resp: reqwest::Response) -> Vec<u8> {
+        use futures_util::StreamExt;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(bytes) => out.extend_from_slice(&bytes),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .expect("stream read timed out");
+        assert!(
+            outcome.is_err(),
+            "gateway stream must end with a body error, not clean EOF: {}",
+            String::from_utf8_lossy(&out)
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_flushes_delta_and_error_frame_before_aborting() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial-answer\"}}]}\n\n",
+        );
+        let error_frame = Bytes::from_static(
+            b"data: {\"error\":{\"code\":\"stream_interrupted\",\"message\":\"cut\"}}\n\n",
+        );
+        let (resp, server) = serve_gateway_sse_once(vec![delta.clone(), error_frame.clone()]).await;
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert!(
+            received
+                .windows(error_frame.len())
+                .any(|w| w == error_frame.as_ref()),
+            "missing error frame bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_flushes_delta_before_missing_done_error() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial-tool\"}}]}\n\n",
+        );
+        let (resp, server) = serve_gateway_sse_once(vec![delta.clone()]).await;
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    async fn serve_gateway_sse_fixed_length_once(
+        chunks: Vec<Bytes>,
+    ) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+        let total_len: usize = chunks.iter().map(Bytes::len).sum();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let chunks = std::sync::Mutex::new(Some(chunks));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(stream),
+                    hyper::service::service_fn(move |_| {
+                        let body = chunks.lock().unwrap().take().unwrap_or_default();
+                        async move {
+                            let response = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .header(header::CONTENT_LENGTH, total_len.to_string())
+                                .body(ProxyBody::chunks(body))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(gateway_sse_response(response))
+                        }
+                    }),
+                )
+                .await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .expect("client must receive HTTP 200 headers for fixed-length SSE");
+        (resp, server)
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_fixed_length_flushes_delta_and_error_frame_before_aborting() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"fixed-answer\"}}]}\n\n",
+        );
+        let error_frame = Bytes::from_static(
+            b"data: {\"error\":{\"code\":\"stream_interrupted\",\"message\":\"cut\"}}\n\n",
+        );
+        let (resp, server) =
+            serve_gateway_sse_fixed_length_once(vec![delta.clone(), error_frame.clone()]).await;
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert!(
+            received
+                .windows(error_frame.len())
+                .any(|w| w == error_frame.as_ref()),
+            "missing error frame bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_fixed_length_flushes_delta_before_missing_done_error() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"fixed-tool\"}}]}\n\n",
+        );
+        let (resp, server) = serve_gateway_sse_fixed_length_once(vec![delta.clone()]).await;
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
         );
     }
 }

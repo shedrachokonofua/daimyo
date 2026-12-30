@@ -54,6 +54,50 @@ pub struct CallTokenClaims {
     pub swarm_id: Option<String>,
 }
 
+/// Unit for a gateway allowance cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowanceUnit {
+    /// US dollars.
+    Usd,
+}
+
+/// Spend cap carried inside a gateway allowance claim.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AllowanceCap {
+    /// Cap unit (`"usd"`).
+    pub unit: AllowanceUnit,
+    /// Positive finite cap amount.
+    pub amount: f64,
+}
+
+/// Spend allowance claim carried by a gateway model grant token.
+///
+/// `id`, `domain`, and `exp` stay stable across token renewals so re-issue
+/// never refills spend. `exp` is Unix seconds at the owning task deadline or
+/// stored session `expires_at` plus grant grace, independent of token `exp`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AllowanceClaim {
+    /// Stable non-empty allowance identifier derived from org, owning task or
+    /// session, and grant name.
+    pub id: String,
+    /// Spend cap for the allowance.
+    pub cap: AllowanceCap,
+    /// Absolute allowance expiry in Unix seconds.
+    pub exp: u64,
+    /// Server-configured funding domain.
+    pub domain: String,
+}
+
+impl AllowanceClaim {
+    fn is_valid(&self) -> bool {
+        !self.id.is_empty()
+            && !self.domain.is_empty()
+            && self.cap.amount.is_finite()
+            && self.cap.amount > 0.0
+    }
+}
+
 /// Claims carried by a task token (§7.2).
 ///
 /// `exp` is the task deadline plus five minutes. The issuer stores the instant
@@ -102,7 +146,23 @@ impl TaskTokenIssuer {
 
     /// Signs `claims` and returns the compact JWT.
     pub async fn issue(&self, claims: TaskClaims) -> Result<String, IssueError> {
-        self.issue_with_purpose(claims, None).await
+        self.issue_with_options(claims, None, None).await
+    }
+
+    /// Signs `claims` with a spend `allowance` claim for a gateway model grant.
+    ///
+    /// Fails closed when `id` or `domain` is empty or `cap.amount` is not
+    /// finite and positive.
+    pub async fn issue_with_allowance(
+        &self,
+        claims: TaskClaims,
+        allowance: AllowanceClaim,
+    ) -> Result<String, IssueError> {
+        if !allowance.is_valid() {
+            return Err(IssueError::Encode);
+        }
+        self.issue_with_options(claims, None, Some(&allowance))
+            .await
     }
 
     /// Signs a Deskplane release-only token, never a renewed runtime capability.
@@ -111,7 +171,7 @@ impl TaskTokenIssuer {
         mut claims: TaskClaims,
     ) -> Result<String, IssueError> {
         claims.aud = "deskplane".into();
-        self.issue_with_purpose(claims, Some("deskplane-release"))
+        self.issue_with_options(claims, Some("deskplane-release"), None)
             .await
     }
 
@@ -141,10 +201,11 @@ impl TaskTokenIssuer {
         self.sign(&claims.org, &kid, &payload).await
     }
 
-    async fn issue_with_purpose(
+    async fn issue_with_options(
         &self,
         claims: TaskClaims,
         purpose: Option<&str>,
+        allowance: Option<&AllowanceClaim>,
     ) -> Result<String, IssueError> {
         let kid = self
             .signer
@@ -154,6 +215,7 @@ impl TaskTokenIssuer {
         let issuer = self.issuer_url(&claims.org);
         let mut registered = TokenClaims::new(issuer.as_str(), &claims);
         registered.purpose = purpose;
+        registered.allowance = allowance;
         let payload = serde_json::to_vec(&registered).map_err(|_| IssueError::Encode)?;
         self.sign(&claims.org, &kid, &payload).await
     }
@@ -402,6 +464,8 @@ struct TokenClaims<'a> {
     swarm_alias: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     purpose: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance: Option<&'a AllowanceClaim>,
 }
 
 impl<'a> TokenClaims<'a> {
@@ -429,6 +493,7 @@ impl<'a> TokenClaims<'a> {
             swarm_id: claims.swarm.as_ref().map(|s| s.id.as_str()),
             swarm_alias: claims.swarm.as_ref().map(|s| s.alias.as_str()),
             purpose: None,
+            allowance: None,
         }
     }
 }

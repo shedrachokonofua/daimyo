@@ -1,0 +1,2 @@
+data: {"error":{"type":"upstream_error","code":"stream_interrupted","message":"upstream stream interrupted","inference_id":"inf_fixture_01"}}
+

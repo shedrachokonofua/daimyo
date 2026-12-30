@@ -68,6 +68,19 @@ pub fn build_model_client() -> anyhow::Result<molecule_reqwest::Client> {
         .build()?)
 }
 
+/// Builds the outbound HTTP client for gateway model grants: no redirects and
+/// no automatic transport retries, so one logical call sends at most one request.
+pub fn build_gateway_model_client() -> anyhow::Result<molecule_reqwest::Client> {
+    Ok(molecule_reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(molecule_reqwest::redirect::Policy::none())
+        .retry(molecule_reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .user_agent(MODEL_USER_AGENT)
+        .build()?)
+}
+
 /// Computes a stable, non-secret hash of `(org, api_key)` used to scope
 /// tenant/key-bound cooldowns so one org's exhausted key never blocks another.
 pub fn scope_hash(org: &str, api_key: &str) -> String {
@@ -400,6 +413,10 @@ pub struct ProviderConfig {
     pub temperature: Option<f64>,
     /// Declared fallback aliases keyed by requested model alias.
     pub fallbacks: BTreeMap<String, Vec<String>>,
+    /// The upstream is a model gateway: send one request per logical model call
+    /// and return its typed error unchanged without retrying, failing over, or
+    /// cooling down models.
+    pub gateway: bool,
     /// Runner-wide scoped cooldown registry.
     pub cooldowns: Arc<ModelCooldowns>,
     /// Runner-wide model context-window cache (for fallback window re-checks).
@@ -434,6 +451,7 @@ pub struct ResilientOpenAiProvider {
     scope: String,
     temperature: Option<f64>,
     fallbacks: Vec<String>,
+    gateway: bool,
     cooldowns: Arc<ModelCooldowns>,
     model_limits: Arc<ModelLimitsCache>,
     primary_context_window: u32,
@@ -467,6 +485,7 @@ impl ResilientOpenAiProvider {
             scope,
             temperature: cfg.temperature,
             fallbacks,
+            gateway: cfg.gateway,
             cooldowns: cfg.cooldowns,
             model_limits: cfg.model_limits,
             primary_context_window: cfg.primary_context_window,
@@ -496,14 +515,22 @@ impl ResilientOpenAiProvider {
             return Ok(self.api_key.clone());
         };
         let current = grants.current();
-        let (base, key) = current
-            .model_named(names.get(alias).map(String::as_str))
+        let grant = current
+            .model_grant_named(names.get(alias).map(String::as_str))
             .ok_or_else(|| anyhow::anyhow!("model grant unavailable"))?;
         anyhow::ensure!(
-            normalize_base(base.as_str()) == self.upstream_base,
+            normalize_base(grant.upstream.as_str()) == self.upstream_base,
             "model gateway changed during turn"
         );
-        Ok(key.expose().to_owned())
+        anyhow::ensure!(
+            grant.gateway == self.gateway,
+            "model gateway mode changed during turn"
+        );
+        anyhow::ensure!(
+            grant.allows_model(alias),
+            "requested model {alias} is not permitted by this gateway grant"
+        );
+        Ok(grant.token.expose().to_owned())
     }
 
     fn remaining_deadline(&self) -> Duration {
@@ -591,12 +618,19 @@ impl ModelProvider for ResilientOpenAiProvider {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
-        let candidates = self.cooldowns.ordered_candidates(
-            &self.upstream_base,
-            &self.scope,
-            &self.primary_model,
-            &self.fallbacks,
-        );
+        // The model gateway owns retry, failover, and tier cooldowns. Bypass
+        // the local registry so cooldown state never skips the primary or
+        // triggers a second request.
+        let candidates = if self.gateway {
+            vec![self.primary_model.clone()]
+        } else {
+            self.cooldowns.ordered_candidates(
+                &self.upstream_base,
+                &self.scope,
+                &self.primary_model,
+                &self.fallbacks,
+            )
+        };
         if let Some(first) = candidates.first()
             && first != &self.primary_model
         {
@@ -623,7 +657,7 @@ impl ModelProvider for ResilientOpenAiProvider {
 
             // Re-resolve context window for fallback aliases so smaller fallback
             // windows trigger clean compaction rather than an oversized dispatch.
-            if self.secondary || candidate != &self.primary_model {
+            if !self.gateway && (self.secondary || candidate != &self.primary_model) {
                 let fallback_window = self
                     .model_limits
                     .resolve_context_window(
@@ -662,7 +696,10 @@ impl ModelProvider for ResilientOpenAiProvider {
                 .concurrency_max_total
                 .min(self.remaining_deadline() / 2);
             let mut concurrency_attempt: u32 = 0;
-            let mut server_retried = false;
+            // A gateway provider never gets the same-model retry. With only the
+            // primary candidate, every terminal error returns directly instead
+            // of failing over or recording a cooldown.
+            let mut server_retried = self.gateway;
 
             loop {
                 let mut req = self
@@ -687,6 +724,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                             Some(self.call_ids.clone()),
                             wire_names.clone(),
                         );
+                        stream.gateway = self.gateway;
                         // Peek before returning so a pre-first-delta empty
                         // `content_filter` can be retried once cleanly.
                         match stream.prime().await {
@@ -754,6 +792,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                             response.headers(),
                             &["x-ratelimit-scope", "x-rate-limit-scope"],
                         );
+                        let gateway_retry_after = header_raw(response.headers(), "retry-after");
                         let err_body = response.text().await.unwrap_or_default();
                         let action = classify_http_error(
                             code,
@@ -765,6 +804,32 @@ impl ModelProvider for ResilientOpenAiProvider {
                         );
                         let message =
                             format!("model endpoint returned {status}: {}", err_body.trim());
+
+                        if self.gateway {
+                            // Preserve the gateway's status, raw body, and
+                            // Retry-After unchanged without local retry,
+                            // failover, or cooldown classification.
+                            let message = match gateway_retry_after {
+                                Some(value) => format!("{message}; Retry-After: {value}"),
+                                None => message,
+                            };
+                            let outcome = match code {
+                                429 => "throttled",
+                                402 => "budget",
+                                _ => "error",
+                            };
+                            self.record_served(candidate, outcome);
+                            return Err(ModelFailure {
+                                kind: if code == 429 {
+                                    ErrorKind::Throttled
+                                } else {
+                                    ErrorKind::Other
+                                },
+                                message,
+                                partial_text: None,
+                            }
+                            .into());
+                        }
 
                         match action {
                             ErrorAction::BudgetExhausted => {
@@ -1708,9 +1773,16 @@ impl SseParser {
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, require_frame_end: bool) {
         if !self.buf.is_empty() {
             let frame = std::mem::take(&mut self.buf);
+            if require_frame_end {
+                // A gateway SSE frame is complete only at its blank line.
+                self.queue.push_back(Err(network_error(
+                    "gateway stream ended with an incomplete SSE frame",
+                )));
+                return;
+            }
             let decoded = String::from_utf8_lossy(&frame);
             match parse_sse_frame(&decoded) {
                 Ok(Some(ev)) => self.queue.push_back(Ok(ev)),
@@ -2193,6 +2265,9 @@ struct OpenAiSseStream {
     call_ids: Option<ModelCallIds>,
     synthetic_seq: Option<u64>,
     wire_names: WireToolNames,
+    /// Gateway streams are terminal only at a complete `[DONE]` frame.
+    gateway: bool,
+    saw_done: bool,
 }
 
 impl OpenAiSseStream {
@@ -2223,7 +2298,24 @@ impl OpenAiSseStream {
             call_ids,
             synthetic_seq: None,
             wire_names,
+            gateway: false,
+            saw_done: false,
         }
+    }
+
+    fn map_event(&mut self, event: &SseEvent) -> Mapped {
+        if self.gateway
+            && event.event != "done"
+            && let Some(error) = event.data.get("error").filter(|e| !e.is_null())
+        {
+            return Mapped::End(Err(ModelFailure {
+                kind: ErrorKind::Network,
+                message: format!("gateway model stream failed: {error}"),
+                partial_text: (!self.acc.text.is_empty()).then(|| self.acc.text.clone()),
+            }
+            .into()));
+        }
+        map_openai_event(&event.event, &event.data, &mut self.acc)
     }
 
     fn id_slot(&self) -> Arc<Mutex<Option<String>>> {
@@ -2251,7 +2343,12 @@ impl OpenAiSseStream {
         loop {
             if let Some(item) = self.parser.pop() {
                 match item {
-                    Ok(event) => return Some(event),
+                    Ok(event) => {
+                        if event.event == "done" {
+                            self.saw_done = true;
+                        }
+                        return Some(event);
+                    }
                     Err(err) => {
                         self.error = Some(err);
                         return None;
@@ -2266,9 +2363,14 @@ impl OpenAiSseStream {
                     return None;
                 }
                 None => {
-                    self.parser.flush();
+                    self.parser.flush(self.gateway);
                     return match self.parser.pop() {
-                        Some(Ok(event)) => Some(event),
+                        Some(Ok(event)) => {
+                            if event.event == "done" {
+                                self.saw_done = true;
+                            }
+                            Some(event)
+                        }
                         Some(Err(err)) => {
                             self.error = Some(err);
                             None
@@ -2288,7 +2390,7 @@ impl OpenAiSseStream {
                 self.done = true;
                 break;
             };
-            match map_openai_event(&event.event, &event.data, &mut self.acc) {
+            match self.map_event(&event) {
                 Mapped::Deltas(deltas) => {
                     self.pending.extend(deltas);
                     break;
@@ -2348,7 +2450,7 @@ impl ModelCompletionStream for OpenAiSseStream {
                 return Ok(None);
             };
             let had_id = self.acc.response_id.is_some();
-            let mapped = map_openai_event(&event.event, &event.data, &mut self.acc);
+            let mapped = self.map_event(&event);
             if !had_id && self.acc.response_id.is_some() {
                 self.sync_response_id();
             }
@@ -2370,7 +2472,7 @@ impl ModelCompletionStream for OpenAiSseStream {
         if !self.done {
             self.done = true;
             while let Some(event) = self.next_event().await {
-                match map_openai_event(&event.event, &event.data, &mut self.acc) {
+                match self.map_event(&event) {
                     Mapped::End(Ok(())) => break,
                     Mapped::End(Err(err)) => {
                         self.error = Some(err);
@@ -2389,6 +2491,17 @@ impl ModelCompletionStream for OpenAiSseStream {
                 failure.partial_text = Some(std::mem::take(&mut self.acc.text));
             }
             return Err(err);
+        }
+        if self.gateway && !self.saw_done {
+            return Err(ModelFailure {
+                kind: ErrorKind::Network,
+                message: format!(
+                    "gateway model {} stream closed before a complete [DONE] frame",
+                    self.served_model
+                ),
+                partial_text: (!self.acc.text.is_empty()).then(|| self.acc.text.clone()),
+            }
+            .into());
         }
         if self.acc.finish_reason.is_none() {
             return Err(ModelFailure {
@@ -2545,6 +2658,7 @@ mod tests {
         fallbacks.insert("moira/frontier".to_owned(), vec!["moira/strong".to_owned()]);
 
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/frontier".to_owned(),
@@ -2655,6 +2769,7 @@ mod tests {
         // Turn 1 (org A): hits tier_exhausted on moira/strong, fails over to moira/balanced.
         let served1 = ServedModelTracker::new();
         let p1 = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2687,6 +2802,7 @@ mod tests {
         // Turn 2 (org B): skips cooled shared tier moira/strong and dispatches directly to moira/balanced!
         let served2 = ServedModelTracker::new();
         let p2 = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2771,6 +2887,7 @@ mod tests {
 
         // Org A gets org-scoped 429 on moira/strong and fails over.
         let p_a = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2795,6 +2912,7 @@ mod tests {
         // Org B MUST still dispatch directly to moira/strong!
         let served_b = ServedModelTracker::new();
         let p_b = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2878,6 +2996,7 @@ mod tests {
         let mut fallbacks = BTreeMap::new();
         fallbacks.insert("moira/large".to_owned(), vec!["moira/tiny".to_owned()]);
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: "moira/large".to_owned(),
@@ -2973,6 +3092,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_errors_leave_cooldowns_and_retry_metrics_untouched() {
+        for status in [429, 402, 503, 529] {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        [("retry-after", "30")],
+                        "{\"error\":{\"type\":\"quota\",\"code\":\"allowance/expired\"}}",
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let cooldowns = Arc::new(ModelCooldowns::new());
+            let metrics = Arc::new(RunnerMetrics::new());
+            let provider = ResilientOpenAiProvider::new(ProviderConfig {
+                gateway: true,
+                client: build_model_client().unwrap(),
+                upstream_base: base,
+                primary_model: "tier/strong".to_owned(),
+                api_key: "tok-test".to_owned(),
+                org: "personal".to_owned(),
+                temperature: None,
+                fallbacks: [("tier/strong".to_owned(), vec!["tier/balanced".to_owned()])].into(),
+                cooldowns: cooldowns.clone(),
+                model_limits: Arc::new(ModelLimitsCache::new()),
+                primary_context_window: 200_000,
+                default_context_window: 200_000,
+                deadline: Instant::now() + Duration::from_secs(30),
+                metrics: metrics.clone(),
+                served: ServedModelTracker::new(),
+                call_ids: ModelCallIds::new(),
+                timing: fast_timing(),
+            });
+            let error = match provider.complete(simple_request("hi")).await {
+                Ok(_) => panic!("gateway error status {status} unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("allowance/expired"));
+            assert!(
+                cooldowns.entries.lock().unwrap().is_empty(),
+                "status {status}"
+            );
+            for reason in [
+                "concurrency_429",
+                "server_error",
+                "transport",
+                "content_filter",
+            ] {
+                assert_eq!(
+                    metrics
+                        .model_retries_total
+                        .with_label_values(&[reason])
+                        .get(),
+                    0,
+                    "status {status} recorded {reason}"
+                );
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_model_allowlist_denies_disallowed_and_allows_permitted_alias() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, SeqCst);
+                    ok_sse("ok")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let file = daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Session(
+                daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
+            vec![daimyo_types::grants::IssuedGrant::Model {
+                name: "gw".into(),
+                token: daimyo_types::grants::SecretString::new("tok-gw"),
+                upstream: base.parse().unwrap(),
+                fallbacks: Default::default(),
+                gateway: true,
+                models: vec!["tier/balanced".into()],
+            }],
+        );
+        let grants = Arc::new(crate::grants::GrantsCell::new(file));
+        let make_provider = |alias: &str, secondary: bool| {
+            ResilientOpenAiProvider::new(ProviderConfig {
+                gateway: true,
+                client: build_model_client().unwrap(),
+                upstream_base: base.clone(),
+                primary_model: alias.to_owned(),
+                api_key: "tok-gw".to_owned(),
+                org: "personal".to_owned(),
+                temperature: None,
+                fallbacks: BTreeMap::new(),
+                cooldowns: Arc::new(ModelCooldowns::new()),
+                model_limits: Arc::new(ModelLimitsCache::new()),
+                primary_context_window: 200_000,
+                default_context_window: 200_000,
+                deadline: Instant::now() + Duration::from_secs(30),
+                metrics: Arc::new(RunnerMetrics::new()),
+                served: ServedModelTracker::new(),
+                call_ids: ModelCallIds::new(),
+                timing: fast_timing(),
+            })
+            .with_grants(grants.clone(), BTreeMap::new(), secondary)
+        };
+
+        let denied = match make_provider("tier/strong", false)
+            .complete(simple_request("hi"))
+            .await
+        {
+            Ok(_) => panic!("disallowed primary model must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            denied
+                .to_string()
+                .contains("not permitted by this gateway grant"),
+            "{denied}"
+        );
+        let denied_secondary = match make_provider("tier/strong", true)
+            .complete(simple_request("hi"))
+            .await
+        {
+            Ok(_) => panic!("disallowed secondary model must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            denied_secondary
+                .to_string()
+                .contains("not permitted by this gateway grant"),
+            "{denied_secondary}"
+        );
+        assert_eq!(requests.load(SeqCst), 0);
+
+        let mut stream = make_provider("tier/balanced", false)
+            .complete(simple_request("hi"))
+            .await
+            .expect("allowed model succeeds");
+        assert_eq!(stream.finish().await.unwrap().message.content, "ok");
+        assert_eq!(requests.load(SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn server_503_retries_once_then_fails_over() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_c = seen.clone();
@@ -3000,6 +3279,7 @@ mod tests {
         let mut fallbacks = BTreeMap::new();
         fallbacks.insert("moira/strong".to_owned(), vec!["moira/balanced".to_owned()]);
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: "moira/strong".to_owned(),
@@ -3048,6 +3328,7 @@ mod tests {
             );
         }
         ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: primary.to_owned(),
@@ -3795,6 +4076,7 @@ mod tests {
 
         let call_ids = ModelCallIds::new();
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: "chatgpt/gpt-6.2-sol".to_owned(),
@@ -4110,6 +4392,7 @@ mod tests {
             org: "personal".to_owned(),
             temperature: None,
             fallbacks: BTreeMap::new(),
+            gateway: false,
             cooldowns: Arc::new(ModelCooldowns::new()),
             model_limits: Arc::new(ModelLimitsCache::new()),
             primary_context_window: 200_000,
@@ -4164,6 +4447,7 @@ mod tests {
             org: "personal".to_owned(),
             temperature: None,
             fallbacks: BTreeMap::new(),
+            gateway: false,
             cooldowns: Arc::new(ModelCooldowns::new()),
             model_limits: Arc::new(ModelLimitsCache::new()),
             primary_context_window: 200_000,
@@ -4227,6 +4511,7 @@ mod tests {
             org: "personal".to_owned(),
             temperature: None,
             fallbacks: BTreeMap::new(),
+            gateway: false,
             cooldowns: Arc::new(ModelCooldowns::new()),
             model_limits: Arc::new(ModelLimitsCache::new()),
             primary_context_window: 200_000,

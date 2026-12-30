@@ -909,6 +909,13 @@ pub struct ModelGrant {
     /// Maximum spend in US dollars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// Use the server-configured model gateway instead of LiteLLM.
+    ///
+    /// When true, the host authenticates with a Daimyo task token carrying an
+    /// `allowance` claim, sends one request per logical model call without
+    /// retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gateway: bool,
 }
 
 /// Git repository access (§9.1).

@@ -109,6 +109,29 @@ pub async fn set_session_grants(
     Ok(())
 }
 
+/// Records a live refresh: the session's pod now holds the whole grant set of
+/// `revision`. The database forgets the revision when the pod changes.
+pub async fn set_session_live_grants(
+    conn: &mut PgConnection,
+    session_id: &SessionId,
+    revision: &str,
+    digest: &str,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE sessions
+        SET grants_revision = $2, effective_grant_digest = $3
+        WHERE id = $1 AND effective_grants IS NULL
+        "#,
+    )
+    .bind(session_id.as_str())
+    .bind(revision)
+    .bind(digest)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Increments a task's `grant_epoch` after a live grant rotation/renewal (§8.6).
 /// No-op if the task's grants have already been revoked.
 pub async fn bump_task_grant_epoch(

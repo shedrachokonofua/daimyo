@@ -302,6 +302,7 @@ fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpToo
         sandboxes: Vec::new(),
         data_stores: Vec::new(),
         revoked: false,
+        effective_grant_digest: None,
     }
 }
 
