@@ -12,12 +12,16 @@
 //! returns its stored output; a call still running re-attaches to its task,
 //! approval, event subscription or timer. Nothing is created twice.
 //!
-//! Rolling-deploy note: newly written `agent` step inputs carry `"v": 2`
-//! (recording execution dials and optional `"settlement"` metadata), and retries
-//! insert additional attempts (`attempt > 1`). New replicas remain compatible
-//! with pre-deploy rows (no `"v"` field, single attempt), whereas pre-deploy
-//! replicas do not understand `"v": 2` inputs or multi-attempt retries; deploy
-//! compatible replicas everywhere before enabling retries or new script dials.
+//! Rolling-deploy note: plain single-attempt `agent` calls (with none of
+//! `timeout`, `model`, `reasoningEffort`, or `retry` set) keep the legacy
+//! 5-field step input shape so rolling deploys and rollbacks stay compatible
+//! for option-less calls. Calls setting any of those options carry `"v": 2`
+//! (with optional `"settlement"` metadata), and retries insert additional
+//! attempts (`attempt > 1`). New replicas remain compatible with legacy rows,
+//! whereas pre-deploy replicas do not understand `"v": 2` inputs or
+//! multi-attempt rows; deploy compatible replicas everywhere before enabling
+//! those options, and drain/avoid rolling back mid-flight past `v: 2` or
+//! multi-attempt runs.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use daimyo_store::approvals::{self, ApprovalState, NewApproval};
@@ -396,7 +400,7 @@ pub async fn report_call(
             tx.commit().await.map_err(into_problem)?;
             action
         } else {
-            validate_agent_call(call)?;
+            validate_agent_call(&run, call)?;
             ensure_run_not_expired(&run, Utc::now())?;
             enforce_call_budget(&mut tx, &run).await?;
             reserve_agent_attempt(&mut tx, &run, &path, 1, call).await?;
@@ -690,7 +694,7 @@ async fn dispatch_reserved_agent(
                     .detail
                     .clone()
                     .unwrap_or_else(|| problem.title.clone());
-                let _ = workflow_steps::fail_with_input(
+                if let Some(failed) = workflow_steps::fail_with_input(
                     &mut tx,
                     &current.id,
                     path,
@@ -699,7 +703,11 @@ async fn dispatch_reserved_agent(
                     &updated,
                 )
                 .await
-                .map_err(into_problem)?;
+                .map_err(into_problem)?
+                {
+                    engine::emit_step_state(&mut tx, &current, &failed, "failed", None, Some(&msg))
+                        .await?;
+                }
                 tx.commit().await.map_err(into_problem)?;
                 return Err(problem);
             }
@@ -742,6 +750,7 @@ async fn dispatch_reserved_agent(
         tx.commit().await.map_err(into_problem)?;
         return result;
     }
+    engine::emit_step_state(&mut tx, &current, &row, "running", None, None).await?;
     let result = settle_admitted_agent(&mut tx, &current, &row, started.id.as_str(), &task).await?;
     tx.commit().await.map_err(into_problem)?;
     result
@@ -1296,12 +1305,26 @@ fn checked_time_delta(secs: u64) -> Option<TimeDelta> {
     i64::try_from(secs).ok().and_then(TimeDelta::try_seconds)
 }
 
-/// Validates a script `agent()` call's optional timeout and retry policy before
-/// reserving its step row.
-fn validate_agent_call(call: &ScriptCall) -> Result<(), Problem> {
-    let ScriptCall::Agent { timeout, retry, .. } = call else {
+/// Validates a script `agent()` call's target names, optional timeout, and
+/// retry policy before reserving its step row.
+fn validate_agent_call(run: &WorkflowRunRow, call: &ScriptCall) -> Result<(), Problem> {
+    let ScriptCall::Agent {
+        agent,
+        operation,
+        timeout,
+        retry,
+        ..
+    } = call
+    else {
         return Err(into_problem("not an agent call"));
     };
+    let _ = parse_agent(&run.project, agent)?;
+    let _: OperationName = operation.parse().map_err(|_| {
+        invalid_input(
+            "the call names no operation",
+            vec![format!("operation: {operation:?}")],
+        )
+    })?;
     let _ = parse_agent_timeout(timeout.as_deref())?;
     if let Some(retry) = retry {
         retry.validate()?;
@@ -1797,6 +1820,10 @@ async fn settle_approval(
 }
 
 /// Completes a sleep whose timer is due.
+///
+/// Deliberately does not lock or update the timer row: `fire_due_timers` locks
+/// `timers` before flagging `workflow_runs`, so completing the step here without
+/// touching `timers` avoids a `run -> timer` vs `timer -> run` deadlock cycle.
 async fn settle_timer(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
@@ -1813,9 +1840,6 @@ async fn settle_timer(
             due_at: Some(timer.due_at),
             ..outcome_of(row)
         });
-    }
-    if timer.fired_at.is_none() {
-        timers::fire(conn, timer_id).await.map_err(into_problem)?;
     }
     let output = json!({"firedAt": timer.due_at});
     engine::complete_step(conn, run, row, &output).await?;
@@ -1909,8 +1933,10 @@ fn agent_v2_identity(value: &Value) -> Option<AgentV2Identity<'_>> {
     })
 }
 
-/// Persists a versioned (`v: 2`) `agent` call record including execution dials
-/// so retries, replays, and `same_call` preserve exact policy identity.
+/// Persists an `agent` call record. Plain option-less calls keep the legacy
+/// 5-field shape (no `"v"` field) for rolling-deploy/rollback compatibility;
+/// calls carrying any v2 dial (`timeout`, `model`, `reasoningEffort`, or
+/// `retry`) record `"v": 2` so `same_call` preserves exact policy identity.
 fn recorded_agent_call(call: &ScriptCall) -> Value {
     match call {
         ScriptCall::Agent {
@@ -1923,6 +1949,13 @@ fn recorded_agent_call(call: &ScriptCall) -> Value {
             reasoning_effort,
             retry,
         } => {
+            let has_dials = timeout.is_some()
+                || model.is_some()
+                || reasoning_effort.is_some()
+                || retry.is_some();
+            if !has_dials {
+                return call_fingerprint(call);
+            }
             let mut value = json!({
                 "v": RECORD_VERSION,
                 "kind": "agent",
@@ -2286,6 +2319,69 @@ mod tests {
         });
         assert!(same_agent_record(&legacy, &call));
         assert!(same_agent_record(&legacy, &sample_agent(None, None, None)));
+
+        // Plain option-less calls stay on the legacy 5-field shape (no `v`).
+        let plain = sample_agent(None, None, None);
+        let plain_recorded = recorded_agent_call(&plain);
+        assert_eq!(plain_recorded, legacy);
+        assert!(plain_recorded.get("v").is_none());
+    }
+
+    #[test]
+    fn validate_agent_call_rejects_bad_agent_or_operation_before_reservation() {
+        let run = WorkflowRunRow {
+            successor_run_id: None,
+            continuation_depth: 0,
+            continuation_history: None,
+            open_handles: json!({}),
+            id: "01JRUN".to_owned(),
+            org_id: "seven30".to_owned(),
+            project: "siege".to_owned(),
+            workflow: "audit".to_owned(),
+            generation: 1,
+            input: json!({}),
+            state: WorkflowRunState::Running,
+            failure: None,
+            output: None,
+            deadline: None,
+            trigger: json!({}),
+            principal: "user:test".to_owned(),
+            act: None,
+            needs_advance: false,
+            lease_owner: None,
+            lease_expires_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            ended_at: None,
+        };
+        let bad_agent = ScriptCall::Agent {
+            agent: "BAD AGENT!".to_owned(),
+            operation: "forecast".to_owned(),
+            input: json!({}),
+            endpoint: None,
+            timeout: None,
+            model: None,
+            reasoning_effort: None,
+            retry: None,
+        };
+        assert_eq!(
+            validate_agent_call(&run, &bad_agent).unwrap_err().kind,
+            ProblemKind::InvalidInput
+        );
+        let bad_op = ScriptCall::Agent {
+            agent: "siege".to_owned(),
+            operation: "BAD OP!".to_owned(),
+            input: json!({}),
+            endpoint: None,
+            timeout: None,
+            model: None,
+            reasoning_effort: None,
+            retry: None,
+        };
+        assert_eq!(
+            validate_agent_call(&run, &bad_op).unwrap_err().kind,
+            ProblemKind::InvalidInput
+        );
     }
 
     #[test]

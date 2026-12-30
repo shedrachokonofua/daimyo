@@ -74,6 +74,12 @@ struct FakeLauncher {
     inner: Mutex<FakeInner>,
 }
 
+struct DispatchHook {
+    entered: Arc<tokio::sync::Notify>,
+    proceed: Arc<tokio::sync::Notify>,
+    armed: bool,
+}
+
 struct FakeInner {
     /// Outputs keyed by `agent/operation`.
     scripts: HashMap<String, Value>,
@@ -81,15 +87,25 @@ struct FakeInner {
     held: HashMap<String, bool>,
     tasks: HashMap<String, FakeTask>,
     by_key: HashMap<String, String>,
+    /// Recorded request deadlines keyed by idempotency key when `strict_hash` is set.
+    by_key_deadline: HashMap<String, Option<std::time::Duration>>,
+    strict_hash: bool,
     starts: Vec<String>,
     /// Operations task admission refuses with `invalid-input`.
     refused: Vec<String>,
+    /// Operations task admission refuses with `budget-exceeded`.
+    budget_refused: Vec<String>,
     /// Tasks canceled through [`TaskLauncher::cancel_task`].
     canceled: Vec<String>,
     /// While set, task admission refuses every new start as over the org's quota (429).
     quota_full: bool,
     /// How many starts quota admission refused.
     quota_refusals: usize,
+    /// One-shot transient `Unavailable` injected into `task_state` to simulate a
+    /// crash/failure between admission and Phase C.
+    fail_next_task_state: bool,
+    /// Optional barrier triggered once inside `start_task`.
+    dispatch_hook: Option<DispatchHook>,
 }
 
 struct FakeTask {
@@ -97,6 +113,7 @@ struct FakeTask {
     output: Value,
     /// The failure message a failed task carries (§14.1).
     failure: Option<String>,
+    failure_reason: Option<daimyo_types::task::FailureReason>,
 }
 
 impl FakeLauncher {
@@ -110,13 +127,62 @@ impl FakeLauncher {
                 held: HashMap::new(),
                 tasks: HashMap::new(),
                 by_key: HashMap::new(),
+                by_key_deadline: HashMap::new(),
+                strict_hash: false,
                 starts: Vec::new(),
                 refused: Vec::new(),
+                budget_refused: Vec::new(),
                 canceled: Vec::new(),
                 quota_full: false,
                 quota_refusals: 0,
+                fail_next_task_state: false,
+                dispatch_hook: None,
             }),
         })
+    }
+
+    fn set_strict_hash(&self, strict: bool) {
+        self.inner.lock().expect("lock").strict_hash = strict;
+    }
+
+    fn fail_next_task_state_once(&self) {
+        self.inner.lock().expect("lock").fail_next_task_state = true;
+    }
+
+    fn refuse_budget(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .budget_refused
+            .push(key.to_owned());
+    }
+
+    fn clear_budget_refusal(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .budget_refused
+            .retain(|k| k != key);
+    }
+
+    fn arm_dispatch_hook(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        self.inner.lock().expect("lock").dispatch_hook = Some(DispatchHook {
+            entered: entered.clone(),
+            proceed: proceed.clone(),
+            armed: true,
+        });
+        (entered, proceed)
+    }
+
+    fn fail_with_reason(&self, task: &str, reason: daimyo_types::task::FailureReason, msg: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.state = TaskState::Failed;
+            existing.failure = Some(msg.to_owned());
+            existing.failure_reason = Some(reason);
+        }
     }
 
     fn hold(&self, key: &str) {
@@ -208,8 +274,34 @@ impl TaskLauncher for FakeLauncher {
         _principal: &Principal,
         req: CreateTaskRequest,
     ) -> Result<TaskRef, Problem> {
+        let wait_hook = {
+            let mut inner = self.inner.lock().expect("lock");
+            if let Some(hook) = inner.dispatch_hook.as_mut()
+                && hook.armed
+            {
+                hook.armed = false;
+                Some((hook.entered.clone(), hook.proceed.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((entered, proceed)) = wait_hook {
+            entered.notify_waiters();
+            proceed.notified().await;
+        }
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.by_key.get(&req.idempotency_key) {
+            if inner.strict_hash
+                && inner
+                    .by_key_deadline
+                    .get(&req.idempotency_key)
+                    .copied()
+                    .flatten()
+                    != req.deadline
+            {
+                return Err(Problem::new(ProblemKind::IdempotencyKeyReused)
+                    .with_detail("deadline changed on replay"));
+            }
             return Ok(TaskRef {
                 id: existing.parse().expect("task id"),
             });
@@ -223,6 +315,10 @@ impl TaskLauncher for FakeLauncher {
                 .with_extra("limit", json!(10))
                 .with_extra("scope", json!("org"))
                 .with_extra("retry_after", json!(30)));
+        }
+        if inner.budget_refused.contains(&key) {
+            return Err(Problem::new(ProblemKind::BudgetExceeded)
+                .with_detail("the project budget remainder is 0.00 USD"));
         }
         if inner.refused.contains(&key) {
             return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
@@ -242,11 +338,15 @@ impl TaskLauncher for FakeLauncher {
                 },
                 output,
                 failure: None,
+                failure_reason: None,
             },
         );
         inner
             .by_key
             .insert(req.idempotency_key.clone(), id.to_string());
+        inner
+            .by_key_deadline
+            .insert(req.idempotency_key.clone(), req.deadline);
         inner
             .starts
             .push(format!("{} {}", req.operation, req.idempotency_key));
@@ -254,7 +354,11 @@ impl TaskLauncher for FakeLauncher {
     }
 
     async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
-        let inner = self.inner.lock().expect("lock");
+        let mut inner = self.inner.lock().expect("lock");
+        if inner.fail_next_task_state {
+            inner.fail_next_task_state = false;
+            return Err(Problem::new(ProblemKind::Unavailable).with_detail("simulated crash"));
+        }
         let existing = inner
             .tasks
             .get(task.as_str())
@@ -267,7 +371,7 @@ impl TaskLauncher for FakeLauncher {
             state: existing.state,
             value,
             failure_message: existing.failure.clone(),
-            failure_reason: None,
+            failure_reason: existing.failure_reason,
         })
     }
 
@@ -1250,5 +1354,408 @@ async fn a_runner_refused_at_start_fails_the_run_with_its_reason() {
     assert_eq!(
         row.failure.as_deref(),
         Some("input does not match the schema of job")
+    );
+}
+
+#[tokio::test]
+async fn crash_between_admission_and_phase_c_reattaches_on_attempts_1_and_2() {
+    let world = World::new(&[
+        ("workflow-runner/job", json!({"ok": true})),
+        ("siege/echo", json!({"echoed": true})),
+    ])
+    .await;
+    world.launcher.set_strict_hash(true);
+    world.launcher.hold("siege/echo");
+    world
+        .mirror("audit", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+    let runner_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let call = ScriptCall::Agent {
+        agent: "siege".to_owned(),
+        operation: "echo".to_owned(),
+        input: json!({"n": 1}),
+        endpoint: None,
+        timeout: Some("5m".to_owned()),
+        model: None,
+        reasoning_effort: None,
+        retry: Some(daimyo_workflow::ScriptAgentRetry {
+            max_attempts: 2,
+            backoff: Some(daimyo_types::crd::StepBackoff {
+                initial: daimyo_types::crd::Duration::from_secs(1),
+                max: daimyo_types::crd::Duration::from_secs(5),
+            }),
+            retry_on: None,
+        }),
+    };
+    let site = ScriptCallSite {
+        phase: ".".to_owned(),
+        index: 0,
+        key: Some("k".to_owned()),
+    };
+
+    // Attempt 1 crashes between start_task commit and Phase C admit.
+    world.launcher.fail_next_task_state_once();
+    let err = report_call(&world.deps, &runner(&runner_task), &run, &site, &call)
+        .await
+        .expect_err("simulated crash after admission");
+    assert_eq!(err.kind, ProblemKind::Unavailable);
+    assert_eq!(
+        step_state(&world.store, &run, "./k").await,
+        Some(WorkflowStepState::Pending)
+    );
+
+    // Replay re-attaches to the same attempt-1 task without duplicating or conflicting on deadline.
+    let first = report_call(&world.deps, &runner(&runner_task), &run, &site, &call)
+        .await
+        .expect("replay attempt 1");
+    let task1 = first.task_id.expect("attempt 1 task id");
+    assert_eq!(
+        world.launcher.starts().len(),
+        2,
+        "runner + single attempt 1"
+    );
+
+    // Verify `running` step event was emitted on admit.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let running_events: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM outbox \
+         WHERE event #>> '{data,workflowRunId}' = $1 \
+           AND event #>> '{data,stepPath}' = './k' \
+           AND event #>> '{data,state}' = 'running'",
+    )
+    .bind(&run)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("outbox count");
+    tx.commit().await.expect("commit");
+    assert_eq!(running_events, 1, "admit must emit running step event");
+
+    // Fail attempt 1 with retryable `Start`, then backdate ended_at past backoff.
+    world
+        .launcher
+        .fail_with_reason(&task1, daimyo_types::task::FailureReason::Start, "boom");
+    let waiting = poll_call(&world.deps, &runner(&runner_task), &run, "./k")
+        .await
+        .expect("retryable failure schedules backoff");
+    assert!(!waiting.done);
+    assert!(waiting.due_at.is_some());
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE workflow_steps SET ended_at = now() - interval '10 seconds' \
+         WHERE workflow_run_id = $1 AND step_path = './k' AND attempt = 1",
+    )
+    .bind(&run)
+    .execute(&mut *tx)
+    .await
+    .expect("backdate ended_at");
+    tx.commit().await.expect("commit");
+
+    // Attempt 2 crashes between start_task commit and Phase C admit, then re-attaches cleanly.
+    world.launcher.fail_next_task_state_once();
+    let err2 = poll_call(&world.deps, &runner(&runner_task), &run, "./k")
+        .await
+        .expect_err("simulated crash on attempt 2");
+    assert_eq!(err2.kind, ProblemKind::Unavailable);
+    let second = poll_call(&world.deps, &runner(&runner_task), &run, "./k")
+        .await
+        .expect("replay attempt 2");
+    let task2 = second.task_id.expect("attempt 2 task id");
+    assert_ne!(task1, task2);
+    assert_eq!(
+        world.launcher.starts().len(),
+        3,
+        "runner + attempt 1 + single attempt 2"
+    );
+
+    world.launcher.complete(&task2, json!({"ok": 2}));
+    let finished = poll_call(&world.deps, &runner(&runner_task), &run, "./k")
+        .await
+        .expect("attempt 2 completes");
+    assert!(finished.done);
+    assert_eq!(finished.output, Some(json!({"ok": 2})));
+}
+
+#[tokio::test]
+async fn cancel_during_dispatch_cancels_child_and_reconcile_sweeps_escaped_task() {
+    let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/echo");
+    world
+        .mirror("audit", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+    let runner_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let (entered, proceed) = world.launcher.arm_dispatch_hook();
+
+    let deps = world.deps.clone();
+    let principal = runner(&runner_task);
+    let run_id = run.clone();
+    let report_fut = tokio::spawn(async move {
+        report_call(
+            &deps,
+            &principal,
+            &run_id,
+            &ScriptCallSite {
+                phase: ".".to_owned(),
+                index: 0,
+                key: Some("c".to_owned()),
+            },
+            &echo_call(1),
+        )
+        .await
+    });
+
+    entered.notified().await;
+    world
+        .admission()
+        .cancel(&user(), &run)
+        .await
+        .expect("cancel run while dispatch is in flight");
+    proceed.notify_waiters();
+
+    let err = report_fut
+        .await
+        .expect("join")
+        .expect_err("canceled run refuses dispatch");
+    assert_eq!(err.kind, ProblemKind::Conflict);
+    assert_eq!(err.extra.get("code"), Some(&json!("run-terminal")));
+    let admitted_task = world
+        .launcher
+        .inner
+        .lock()
+        .expect("lock")
+        .by_key
+        .get(&format!("{run}/./c/1"))
+        .cloned()
+        .expect("child was admitted");
+    assert!(
+        world.launcher.canceled().contains(&admitted_task),
+        "Phase C must cancel task admitted during run cancellation"
+    );
+
+    // Also verify reconcile_terminal_tasks sweeps an unlinked active task whose
+    // trigger.workflow_run_id names the terminal run.
+    let escaped = TaskId::generate();
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, \
+             trigger, principal, deadline) \
+         VALUES ($1, $2, $3, 'siege', 'echo', 'r1', 'running', '{}', $4, 'user:shdrch', \
+             now() + interval '1 hour')",
+    )
+    .bind(escaped.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(json!({"kind": "workflow", "by": "user:shdrch", "workflow_run_id": run}))
+    .execute(&mut *tx)
+    .await
+    .expect("insert escaped task");
+    tx.commit().await.expect("commit");
+    world.launcher.inner.lock().expect("lock").tasks.insert(
+        escaped.to_string(),
+        FakeTask {
+            state: TaskState::Running,
+            output: Value::Null,
+            failure: None,
+            failure_reason: None,
+        },
+    );
+
+    daimyo_workflow::reconcile_terminal_tasks(&world.deps)
+        .await
+        .expect("reconcile");
+    assert!(
+        world.launcher.canceled().contains(&escaped.to_string()),
+        "reconcile_terminal_tasks must cancel escaped workflow child"
+    );
+}
+
+#[tokio::test]
+async fn two_concurrent_due_polls_admit_only_one_retry_attempt() {
+    let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.hold("siege/echo");
+    world
+        .mirror("audit", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+    let runner_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let call = ScriptCall::Agent {
+        agent: "siege".to_owned(),
+        operation: "echo".to_owned(),
+        input: json!({"n": 1}),
+        endpoint: None,
+        timeout: None,
+        model: None,
+        reasoning_effort: None,
+        retry: Some(daimyo_workflow::ScriptAgentRetry {
+            max_attempts: 2,
+            backoff: Some(daimyo_types::crd::StepBackoff {
+                initial: daimyo_types::crd::Duration::from_secs(1),
+                max: daimyo_types::crd::Duration::from_secs(5),
+            }),
+            retry_on: None,
+        }),
+    };
+    let first = report_call(
+        &world.deps,
+        &runner(&runner_task),
+        &run,
+        &ScriptCallSite {
+            phase: ".".to_owned(),
+            index: 0,
+            key: Some("r".to_owned()),
+        },
+        &call,
+    )
+    .await
+    .expect("attempt 1");
+    let task1 = first.task_id.expect("task 1");
+    world
+        .launcher
+        .fail_with_reason(&task1, daimyo_types::task::FailureReason::Start, "boom");
+    let waiting = poll_call(&world.deps, &runner(&runner_task), &run, "./r")
+        .await
+        .expect("schedule retry");
+    assert!(waiting.due_at.is_some());
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE workflow_steps SET ended_at = now() - interval '10 seconds' \
+         WHERE workflow_run_id = $1 AND step_path = './r' AND attempt = 1",
+    )
+    .bind(&run)
+    .execute(&mut *tx)
+    .await
+    .expect("backdate");
+    tx.commit().await.expect("commit");
+
+    let runner_principal = runner(&runner_task);
+    let (a, b) = tokio::join!(
+        poll_call(&world.deps, &runner_principal, &run, "./r"),
+        poll_call(&world.deps, &runner_principal, &run, "./r"),
+    );
+    let a = a.expect("poll a");
+    let b = b.expect("poll b");
+    assert_eq!(a.task_id, b.task_id);
+    assert_eq!(
+        world.launcher.starts().len(),
+        3,
+        "runner + attempt 1 + single attempt 2"
+    );
+}
+
+#[tokio::test]
+async fn sleep_poll_leaves_timer_unfired_for_fire_due_timers() {
+    let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world
+        .mirror("audit", script_spec("await sleep('10s')"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+    let runner_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let started = report_call(
+        &world.deps,
+        &runner(&runner_task),
+        &run,
+        &ScriptCallSite {
+            phase: ".".to_owned(),
+            index: 0,
+            key: None,
+        },
+        &ScriptCall::Sleep {
+            duration: "10s".to_owned(),
+        },
+    )
+    .await
+    .expect("start sleep");
+    assert!(!started.done);
+
+    elapse(&world.store, &run).await;
+    let polled = poll_call(&world.deps, &runner(&runner_task), &run, "./0")
+        .await
+        .expect("poll due sleep");
+    assert!(polled.done);
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let fired_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT fired_at FROM timers WHERE target_id = $1")
+            .bind(format!("{run}/./0"))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("timer row");
+    tx.commit().await.expect("commit");
+    assert!(
+        fired_at.is_none(),
+        "settle_timer must not lock or update timers row"
+    );
+
+    let fired = daimyo_workflow::fire_due_timers(&world.deps)
+        .await
+        .expect("fire due timers");
+    assert!(fired >= 1);
+}
+
+#[tokio::test]
+async fn admission_refusal_is_persisted_and_emits_failed_event() {
+    let world = World::new(&[("workflow-runner/job", json!({"ok": true}))]).await;
+    world.launcher.refuse_budget("siege/echo");
+    world
+        .mirror("audit", script_spec("await agent('siege/echo', {})"))
+        .await;
+    let run = world.start("audit", json!({})).await;
+    world.drain(&run, 4).await;
+    let runner_task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    let site = ScriptCallSite {
+        phase: ".".to_owned(),
+        index: 0,
+        key: Some("b".to_owned()),
+    };
+    let err1 = report_call(
+        &world.deps,
+        &runner(&runner_task),
+        &run,
+        &site,
+        &echo_call(1),
+    )
+    .await
+    .expect_err("budget refusal");
+    assert_eq!(err1.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        step_state(&world.store, &run, "./b").await,
+        Some(WorkflowStepState::Failed)
+    );
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM outbox \
+         WHERE event #>> '{data,workflowRunId}' = $1 \
+           AND event #>> '{data,stepPath}' = './b' \
+           AND event #>> '{data,state}' = 'failed'",
+    )
+    .bind(&run)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("outbox count");
+    tx.commit().await.expect("commit");
+    assert_eq!(failed_events, 1, "persisted refusal must emit failed event");
+
+    // Replenishing budget must not re-execute a previously refused call on replay.
+    world.launcher.clear_budget_refusal("siege/echo");
+    let err2 = report_call(
+        &world.deps,
+        &runner(&runner_task),
+        &run,
+        &site,
+        &echo_call(1),
+    )
+    .await
+    .expect_err("replay returns persisted refusal");
+    assert_eq!(err2.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        world.launcher.starts().len(),
+        1,
+        "runner only; child never started"
     );
 }

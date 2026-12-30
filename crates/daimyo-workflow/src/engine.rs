@@ -563,8 +563,31 @@ pub async fn reconcile_terminal_tasks(deps: &WorkflowDeps) -> Result<usize, Prob
     let swarm_rows = workflow_steps::list_running_with_swarms(&mut conn)
         .await
         .map_err(into_problem)?;
+    let escaped_tasks = daimyo_store::tasks::active_for_terminal_workflow_runs(&mut conn)
+        .await
+        .map_err(into_problem)?;
     // Launcher reads may need the same pool.
     drop(conn);
+    for (task_id, run_id, org_id, principal_id) in escaped_tasks {
+        let Ok(task) = task_id.parse() else {
+            continue;
+        };
+        let Ok(org) = org_id.parse() else {
+            continue;
+        };
+        let principal = Principal::Service {
+            org,
+            id: principal_id,
+        };
+        if let Err(err) = deps.tasks.cancel_task(&principal, &task).await {
+            warn!(
+                run = %run_id,
+                task = %task,
+                error = %err.detail.unwrap_or(err.title),
+                "canceling escaped task of terminal workflow run failed"
+            );
+        }
+    }
     let mut flagged = std::collections::BTreeSet::new();
     for (run, task) in tasks {
         let id = task.parse().map_err(into_problem)?;
@@ -3324,7 +3347,7 @@ pub(crate) async fn fail_step(
     Ok(true)
 }
 
-async fn emit_step_state(
+pub(crate) async fn emit_step_state(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
     row: &WorkflowStepRow,
@@ -3499,6 +3522,28 @@ async fn cancel_children(
             wake_queued_swarms(conn, swarm_id).await?;
         }
         children.extend(stop_step_work(conn, run, row, orphans).await?);
+    }
+    let linked: std::collections::BTreeSet<String> = orphans
+        .iter()
+        .filter_map(|orphan| match orphan {
+            Orphan::Task { task, .. } => Some(task.to_string()),
+            Orphan::Swarm { .. } | Orphan::OwnerEnded { .. } => None,
+        })
+        .collect();
+    let unlinked = daimyo_store::tasks::active_by_workflow_run(conn, &run.id)
+        .await
+        .map_err(into_problem)?;
+    for task_id in unlinked {
+        if linked.contains(&task_id) {
+            continue;
+        }
+        let Ok(task) = task_id.parse() else {
+            continue;
+        };
+        orphans.push(Orphan::Task {
+            principal: workflow_principal(run)?,
+            task,
+        });
     }
     Ok(children)
 }

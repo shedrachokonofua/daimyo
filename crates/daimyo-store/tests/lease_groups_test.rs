@@ -2025,3 +2025,87 @@ async fn session_turn_clock_caps_at_hard_parent_and_session_bounds() {
         "session expiry must cap execution budget, got {short_left}s"
     );
 }
+
+#[tokio::test]
+async fn workflow_child_deadline_is_capped_at_workflow_run_deadline_after_queue_wait() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let run_id = "01JWFCAPLONGWAIT0000000000";
+    sqlx::query(
+        "INSERT INTO workflows (org_id, project, name, generation, spec) \
+         VALUES ($1, $2, 'wf-cap', 1, '{}')",
+    )
+    .bind(ORG)
+    .bind(PROJECT)
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    let run_deadline = Utc::now() + Duration::minutes(10);
+    sqlx::query(
+        "INSERT INTO workflow_runs (id, org_id, project, workflow, generation, input, state, \
+             deadline, trigger, principal) \
+         VALUES ($1, $2, $3, 'wf-cap', 1, '{}', 'running', $4, '{}', 'owner')",
+    )
+    .bind(run_id)
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(run_deadline)
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
+    let blocker = TaskId::generate();
+    let child = TaskId::generate();
+    insert_turn(&mut db.conn, blocker.as_str(), "admitted").await;
+    groups::stand(&mut db.conn, &blocker).await.unwrap();
+    db.fill().await;
+    groups::stand(&mut db.conn, &blocker).await.unwrap();
+
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, \
+             trigger, principal, created_at, deadline) \
+         VALUES ($1, $2, $3, 'builder', 'study', 'r1', 'pending', '{}', $4, 'owner', \
+             now() - interval '2 hours', now() + interval '5 minutes')",
+    )
+    .bind(child.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(json!({"kind": "workflow", "by": "owner", "workflow_run_id": run_id}))
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        groups::stand(&mut db.conn, &child).await.unwrap(),
+        groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '2 hours' WHERE holder_task_id = $1",
+    )
+    .bind(child.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
+    // Free blocker so child is granted its place and its deadline credit runs.
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(blocker.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    db.fill().await;
+    assert_eq!(
+        groups::stand(&mut db.conn, &child).await.unwrap(),
+        groups::Standing::Go
+    );
+
+    let capped: DateTime<Utc> = sqlx::query_scalar("SELECT deadline FROM tasks WHERE id = $1")
+        .bind(child.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert!(
+        capped <= run_deadline + Duration::seconds(1),
+        "queue wait credit must not extend workflow child past run.deadline ({capped} > {run_deadline})"
+    );
+}
