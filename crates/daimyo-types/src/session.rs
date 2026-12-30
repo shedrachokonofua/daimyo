@@ -142,6 +142,21 @@ pub fn format_session_alarm(
     out
 }
 
+/// Returns the message text when `input` is a plain-text mid-turn steer
+/// (`{"text": "<non-empty>"}` with no other fields).
+///
+/// Mid-turn steers append guidance to an already-started turn instead of
+/// starting a new operation, so `admit_steer` and Molecule's `daimyo/steer`
+/// handler accept them without requiring the operation's start input schema.
+pub fn plain_text_steer(input: &serde_json::Value) -> Option<&str> {
+    input
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("text"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
 /// Whether a session's runtime can accept an in-turn steer message (§14.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,5 +235,20 @@ mod tests {
         assert!(!SessionState::Cold.is_terminal());
         assert!(SessionState::Closed.is_terminal());
         assert!(SessionState::from_str("warm").is_err());
+    }
+
+    #[test]
+    fn plain_text_steer_matches_only_nonempty_text_objects() {
+        assert_eq!(
+            plain_text_steer(&serde_json::json!({"text": "switch to Marked original"})),
+            Some("switch to Marked original")
+        );
+        assert_eq!(plain_text_steer(&serde_json::json!({"text": "   "})), None);
+        assert_eq!(
+            plain_text_steer(&serde_json::json!({"text": "hi", "extra": 1})),
+            None
+        );
+        assert_eq!(plain_text_steer(&serde_json::json!({"n": 1})), None);
+        assert_eq!(plain_text_steer(&serde_json::json!("hi")), None);
     }
 }

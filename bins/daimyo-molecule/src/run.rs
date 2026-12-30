@@ -1710,8 +1710,11 @@ impl Run {
             if !record.accepting_steers || record.task.status.state.is_terminal() {
                 return Err(RunError::NotCancelable);
             }
-            let text = render_prompt(&record.operation, &input, &[], &[], false)
-                .map_err(RunError::Invalid)?;
+            let text = match daimyo_types::session::plain_text_steer(&input) {
+                Some(note) => note.to_owned(),
+                None => render_prompt(&record.operation, &input, &[], &[], false)
+                    .map_err(RunError::Invalid)?,
+            };
             let receipt = record.control.steer(text.clone());
             let (tx, result) = watch::channel(None);
             record
