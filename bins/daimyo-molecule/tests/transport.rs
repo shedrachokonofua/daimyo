@@ -159,6 +159,7 @@ struct FakeS3 {
     put_log: Arc<Mutex<Vec<(String, Instant)>>>,
     hang_puts: Arc<AtomicBool>,
     put_started: Arc<AtomicUsize>,
+    lose_segments: Arc<AtomicBool>,
 }
 
 impl FakeS3 {
@@ -167,11 +168,13 @@ impl FakeS3 {
         let put_log = Arc::new(Mutex::new(Vec::new()));
         let hang_puts = Arc::new(AtomicBool::new(false));
         let put_started = Arc::new(AtomicUsize::new(0));
+        let lose_segments = Arc::new(AtomicBool::new(false));
         let state = (
             objects.clone(),
             put_log.clone(),
             hang_puts.clone(),
             put_started.clone(),
+            lose_segments.clone(),
         );
         let app = Router::new()
             .route(
@@ -190,6 +193,7 @@ impl FakeS3 {
             put_log,
             hang_puts,
             put_started,
+            lose_segments,
         }
     }
 
@@ -220,6 +224,7 @@ type S3State = (
     Arc<Mutex<Vec<(String, Instant)>>>,
     Arc<AtomicBool>,
     Arc<AtomicUsize>,
+    Arc<AtomicBool>,
 );
 
 const LAST_MODIFIED: &str = "Wed, 23 Dec 2026 16:58:11 GMT";
@@ -229,7 +234,7 @@ fn etag_of(bytes: &[u8]) -> String {
 }
 
 async fn s3_put(
-    State((objects, put_log, hang_puts, put_started)): State<S3State>,
+    State((objects, put_log, hang_puts, put_started, _)): State<S3State>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
     body: Bytes,
 ) -> Response {
@@ -248,9 +253,12 @@ async fn s3_put(
 }
 
 async fn s3_get(
-    State((objects, _, _, _)): State<S3State>,
+    State((objects, _, _, _, lose_segments)): State<S3State>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
 ) -> Response {
+    if lose_segments.load(Ordering::SeqCst) && key.contains("/journal/events-") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let full = format!("{bucket}/{key}");
     match objects.lock().expect("lock").get(&full).cloned() {
         Some(bytes) => {
@@ -272,7 +280,7 @@ async fn s3_get(
 }
 
 async fn s3_head(
-    State((objects, _, _, _)): State<S3State>,
+    State((objects, _, _, _, _)): State<S3State>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
 ) -> Response {
     let full = format!("{bucket}/{key}");
@@ -295,7 +303,7 @@ async fn s3_head(
 }
 
 async fn s3_delete(
-    State((objects, _, _, _)): State<S3State>,
+    State((objects, _, _, _, _)): State<S3State>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
 ) -> Response {
     let full = format!("{bucket}/{key}");
@@ -810,6 +818,26 @@ impl World {
             .expect("task row");
         let _ = conn.close().await;
         row
+    }
+
+    async fn wait_until_terminal(&self, task: &TaskId) -> tasks::TaskRow {
+        let waited = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let row = self.task_row(task).await;
+                if row.state.is_terminal() {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        match waited.await {
+            Ok(row) => row,
+            Err(_) => {
+                let (state, _) = self.diagnostic_state().await;
+                let logs = support::failure_summary();
+                panic!("timed out waiting for {task} to end\n{state}\n{logs}");
+            }
+        }
     }
 
     async fn resumed_events(&self, task: &TaskId) -> Vec<Value> {
@@ -1660,6 +1688,98 @@ async fn durable_task_restarts_once_when_stopped_after_persist_handle_before_a2a
 
     shutdown2.cancel();
     let _ = loop_task2.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_durable_task_cut_ends_lost_without_a_relaunch() {
+    let _logs = support::Logs::install(Duration::from_secs(60));
+    let world = World::new(0, None).await;
+    *world.expected_cause.lock().expect("lock") = Some(InterruptionCause::DrainTimeout);
+
+    let shutdown = CancellationToken::new();
+    let loop_task = tokio::spawn(Engine::new(world.deps.clone()).run(shutdown.clone()));
+
+    let tid = world.create_task("hang nd1").await;
+    world
+        .wait_until_hanging("task hanging", || world.upstream.hanging("nd1"))
+        .await;
+    world.runner.pool.drain(Duration::from_millis(50)).await;
+
+    let row = world.wait_until_terminal(&tid).await;
+    assert_eq!(row.state, TaskState::Lost);
+    let prefix = format!("runner cut: drain_timeout (runner {RUNNER_NAME}, ");
+    let message = row.failure_message.expect("failure_message");
+    assert!(message.starts_with(&prefix), "{message}");
+    let dels = world.deletes.for_workload(&tid.to_string());
+    assert!(dels[0].reason_committed_before_delete);
+    assert_eq!(world.handles.lock().expect("lock").len(), 1);
+    assert!(world.resumed_events(&tid).await.is_empty());
+
+    shutdown.cancel();
+    let _ = loop_task.await;
+}
+
+/// Cuts a durable run whose journal segments the server then cannot read: the
+/// lost turn keeps both why the run went and why it was not resumed.
+async fn run_unreadable_journal_case(session: bool) {
+    let _logs = support::Logs::install(Duration::from_secs(60));
+    let world = World::new(
+        0,
+        Some(DurabilitySpec {
+            on_lost: OnLost::Resume,
+            max_resumes: Some(1),
+        }),
+    )
+    .await;
+    let (_replacement, _gate) = world.start_replacement_runner().await;
+    *world.expected_cause.lock().expect("lock") = Some(InterruptionCause::DrainTimeout);
+
+    let shutdown = CancellationToken::new();
+    let (loop_task, tid, key) = if session {
+        let engine = SessionEngine::new(world.deps.clone());
+        let loop_task = tokio::spawn(engine.run(shutdown.clone()));
+        let sid = world.create_session("hang sj1").await;
+        world
+            .wait_until_hanging("turn hanging", || world.upstream.hanging("sj1"))
+            .await;
+        let tid = world.session_turns(&sid).await[0].id.clone();
+        (loop_task, TaskId::new(tid).expect("turn id"), "sj1")
+    } else {
+        let engine = Engine::new(world.deps.clone());
+        let loop_task = tokio::spawn(engine.run(shutdown.clone()));
+        let tid = world.create_task("hang tj1").await;
+        (loop_task, tid, "tj1")
+    };
+    world
+        .wait_until_hanging("run hanging", || world.upstream.hanging(key))
+        .await;
+
+    world.s3.lose_segments.store(true, Ordering::SeqCst);
+    world.runner.pool.drain(Duration::from_millis(50)).await;
+
+    let row = world.wait_until_terminal(&tid).await;
+    assert_eq!(row.state, TaskState::Lost);
+    let message = row.failure_message.expect("failure_message");
+    let prefix = format!("runner cut: drain_timeout (runner {RUNNER_NAME}, ");
+    assert!(message.starts_with(&prefix), "{message}");
+    assert!(
+        message
+            .ends_with("); the journal could not be read to guard interrupted calls; not resumed"),
+        "{message}"
+    );
+
+    shutdown.cancel();
+    let _ = loop_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_journal_keeps_the_runner_reason_on_a_task() {
+    run_unreadable_journal_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_journal_keeps_the_runner_reason_on_a_session_turn() {
+    run_unreadable_journal_case(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
