@@ -1,8 +1,8 @@
 # Everything built from so/ci-templates: the CI image, the deployable images,
 # the SHA tags of unchanged images, and the Helm chart.
 include:
-  # The only so/ci-templates pin. Every job runs the module of the last
-  # include, so all of them must use one commit.
+  # Every job runs the module of the last include, so all of them must use one
+  # commit. Only rust-cache has its own pin: it carries no module.
   - project: so/ci-templates
     ref: &ci-templates 4151503e4d8496bf68024c20416552abf35a24a0
     file: /templates-v2/ci-image/template.yml
@@ -21,7 +21,7 @@ include:
       protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   - project: so/ci-templates
-    ref: *ci-templates
+    ref: 4b05a4dbec73734d516f3b7efa28c102d3c1cb07
     file: /templates/rust-cache/template.yml
   - project: so/ci-templates
     ref: *ci-templates
