@@ -1710,7 +1710,7 @@ async fn non_durable_task_cut_ends_lost_without_a_relaunch() {
     let prefix = format!("runner cut: drain_timeout (runner {RUNNER_NAME}, ");
     let message = row.failure_message.expect("failure_message");
     assert!(message.starts_with(&prefix), "{message}");
-    let dels = world.deletes.for_workload(&tid.to_string());
+    let dels = world.deletes.for_workload(tid.as_ref());
     assert!(dels[0].reason_committed_before_delete);
     assert_eq!(world.handles.lock().expect("lock").len(), 1);
     assert!(world.resumed_events(&tid).await.is_empty());
