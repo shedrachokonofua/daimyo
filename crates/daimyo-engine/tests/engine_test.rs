@@ -1781,14 +1781,7 @@ async fn deadline_ends_the_task_in_timed_out() {
     first_shutdown.cancel();
     first.await.expect("engine stops");
     set_deadline(&harness, &created.id, Duration::from_secs(1)).await;
-    // The stopped engine leaves its 30 s lease on the row.
-    let mut conn = harness.store.engine_conn().await.expect("conn");
-    sqlx::query("UPDATE tasks SET lease_expires_at = now() WHERE id = $1")
-        .bind(created.id.as_str())
-        .execute(&mut *conn)
-        .await
-        .expect("lease expired");
-    drop(conn);
+    expire_lease(&harness, &created.id).await;
 
     let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
@@ -1824,6 +1817,17 @@ async fn set_deadline(harness: &Harness, task: &TaskId, left: Duration) {
     .await
     .expect("deadline set");
     tx.commit().await.expect("commit");
+}
+
+/// Ends the lease a stopped engine left on the row, so the next one adopts at
+/// once.
+async fn expire_lease(harness: &Harness, task: &TaskId) {
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query("UPDATE tasks SET lease_expires_at = now() WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("lease expired");
 }
 
 /// Polls until the backend recorded `want` `call`s, with a 30 s deadline.
@@ -5006,12 +5010,29 @@ async fn a_launch_that_never_fits_fails_start_at_the_deadline() {
     let backend = QuotaBackend::new(u64::MAX);
     let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
     let admission = Admission::new(deps.clone());
-    let mut request = harness.request(AGENT, json!({"x": 1}));
-    request.deadline = Some(Duration::from_secs(2));
     let created = admission
-        .create_task(&harness.principal(), &request)
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"x": 1})),
+        )
         .await
         .expect("admitted");
+    // The deadline moves only after a retry, so the launch cannot miss it.
+    let (first, first_shutdown) = start_engine(deps.clone());
+    let retried_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    while backend.attempts.load(Ordering::SeqCst) < 2 {
+        assert!(
+            tokio::time::Instant::now() < retried_by,
+            "the launch was never retried"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    first_shutdown.cancel();
+    first.await.expect("engine stops");
+    set_deadline(&harness, &created.id, Duration::from_secs(10)).await;
+    expire_lease(&harness, &created.id).await;
+    let attempts = backend.attempts.load(Ordering::SeqCst);
+
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
     shutdown.cancel();
@@ -5020,8 +5041,8 @@ async fn a_launch_that_never_fits_fails_start_at_the_deadline() {
     assert_eq!(row.state, TaskState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::Start));
     assert!(
-        backend.attempts.load(Ordering::SeqCst) >= 2,
-        "the launch was retried"
+        backend.attempts.load(Ordering::SeqCst) > attempts,
+        "the adopted launch was tried until the deadline"
     );
     assert!(
         row.failure_message
@@ -5030,7 +5051,11 @@ async fn a_launch_that_never_fits_fails_start_at_the_deadline() {
         "{:?}",
         row.failure_message
     );
-    assert_eq!(harness.keys.deleted(), vec!["key-1".to_owned()]);
+    // Each engine minted one set for its retries, and both are revoked.
+    assert_eq!(
+        harness.keys.deleted(),
+        vec!["key-1".to_owned(), "key-2".to_owned()]
+    );
 }
 
 /// A backend whose starts wait for the test to release them.
@@ -6369,13 +6394,9 @@ async fn a_live_stream_that_never_makes_progress_ends_after_the_bound() {
     );
 }
 
-/// Cancellation and the real deadline still interrupt a controlled reattach wait.
-async fn interrupted_reattach_wait(cancel: bool) {
-    let harness = Harness::new(None).await;
-    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
-    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
-    let admission = Admission::new(deps.clone());
-    let mut request = harness.request(
+/// Admits a task whose agent severs every stream.
+async fn admit_severing_task(harness: &Harness, admission: &Admission) -> TaskId {
+    let request = harness.request(
         AGENT,
         json!({
             "mode": "flap",
@@ -6383,42 +6404,39 @@ async fn interrupted_reattach_wait(cancel: bool) {
             "nonce": ulid::Ulid::generate().to_string(),
         }),
     );
-    if !cancel {
-        request.deadline = Some(Duration::from_secs(3));
-    }
-    let created = admission
+    admission
         .create_task(&harness.principal(), &request)
         .await
-        .expect("admitted");
-    let (engine, shutdown, mut waits) = start_engine_with_controlled_reattach(deps);
+        .expect("admitted")
+        .id
+}
+
+/// Waits for the supervisor's first backoff and returns what releases it.
+async fn first_reattach_wait(waits: &mut ReattachWaits) -> tokio::sync::oneshot::Sender<()> {
     let (wait, release) = tokio::time::timeout(Duration::from_secs(30), waits.recv())
         .await
         .expect("reattach wait starts")
         .expect("reattach timer remains open");
     assert_eq!(wait, Duration::from_millis(500));
-    if cancel {
-        admission
-            .cancel(&harness.principal(), &created.id, None)
-            .await
-            .expect("cancel");
-    }
-    let row = harness.terminal(&created.id).await;
-    assert_eq!(
-        row.state,
-        if cancel {
-            TaskState::Canceled
-        } else {
-            TaskState::TimedOut
-        }
-    );
-    assert_eq!(
-        row.failure_reason,
-        Some(if cancel {
-            FailureReason::Canceled
-        } else {
-            FailureReason::Timeout
-        })
-    );
+    release
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_severed_stream_backoff() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let admission = Admission::new(deps.clone());
+    let task = admit_severing_task(&harness, &admission).await;
+    let (engine, shutdown, mut waits) = start_engine_with_controlled_reattach(deps);
+    let release = first_reattach_wait(&mut waits).await;
+    admission
+        .cancel(&harness.principal(), &task, None)
+        .await
+        .expect("cancel");
+    let row = harness.terminal(&task).await;
+    assert_eq!(row.state, TaskState::Canceled);
+    assert_eq!(row.failure_reason, Some(FailureReason::Canceled));
     assert_eq!(backend.count("start"), 1);
     shutdown.cancel();
     engine.await.expect("engine stops");
@@ -6428,14 +6446,34 @@ async fn interrupted_reattach_wait(cancel: bool) {
     );
 }
 
-#[tokio::test]
-async fn cancel_interrupts_a_severed_stream_backoff() {
-    interrupted_reattach_wait(true).await;
-}
-
+/// The deadline moves only once a supervisor waits out a severing of the
+/// recorded instance, so however long the launch takes, it cannot pass before.
 #[tokio::test]
 async fn deadline_interrupts_a_severed_stream_backoff() {
-    interrupted_reattach_wait(false).await;
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ScriptedBackend::new(Mode::Echo).await);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let task = admit_severing_task(&harness, &Admission::new(deps.clone())).await;
+    let (first, first_shutdown, mut first_waits) =
+        start_engine_with_controlled_reattach(deps.clone());
+    let _held = first_reattach_wait(&mut first_waits).await;
+    assert!(harness.row(&task).await.backend_handle.is_some());
+    first_shutdown.cancel();
+    first.await.expect("engine stops");
+    set_deadline(&harness, &task, Duration::from_secs(10)).await;
+
+    let (engine, shutdown, mut waits) = start_engine_with_controlled_reattach(deps);
+    let release = first_reattach_wait(&mut waits).await;
+    let row = harness.terminal(&task).await;
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert_eq!(row.failure_reason, Some(FailureReason::Timeout));
+    assert_eq!(backend.count("start"), 1);
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert!(
+        release.send(()).is_err(),
+        "the wait was interrupted without release"
+    );
 }
 
 /// A stream that yields only malformed events is treated as severed after
@@ -10000,7 +10038,8 @@ async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
         .expect("parent");
     until_state(&harness, &parent.id, TaskState::Running).await;
     let mut late = harness.request(AGENT, json!({}));
-    late.deadline = Some(Duration::from_secs(1));
+    // Far longer than a launch takes: what is left after the grant is this.
+    late.deadline = Some(Duration::from_secs(300));
     let late = admission.create_task(&user, &late).await.expect("late");
     let urgent = admission
         .create_task(&user, &harness.request(AGENT, json!({})))
@@ -10020,6 +10059,11 @@ async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(in_line, 2i64);
+    age_wait(&harness, &late.id, Duration::from_secs(600)).await;
+    assert!(
+        harness.row(&late.id).await.deadline < pg_now(&harness).await,
+        "the wait outlasted the run budget"
+    );
     let rank = serde_json::from_value(json!({"priority": 1})).unwrap();
     admission
         .rank(&user, &urgent.id, &rank)
@@ -10526,6 +10570,52 @@ async fn grant_expiries(harness: &Harness, task: &TaskId) -> Vec<chrono::DateTim
         .expect("grants")
 }
 
+/// Waits until a supervisor holds the task and its place waits, then makes that
+/// wait `by` longer than it was. The task's creation, its deadline and the
+/// place's creation move back together, so the run budget does not change.
+async fn age_wait(harness: &Harness, task: &TaskId, by: Duration) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut tx = harness.store.engine_tx().await.expect("tx");
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM leases WHERE holder_task_id = $1 AND status = 'waiting'",
+        )
+        .bind(task.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .expect("places");
+        drop(tx);
+        if waiting == 1 && harness.row(task).await.lease_owner.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task {task} never waited for its place"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE tasks SET created_at = created_at - make_interval(secs => $2), \
+         deadline = deadline - make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(task.as_str())
+    .bind(by.as_secs_f64())
+    .execute(&mut *tx)
+    .await
+    .expect("task aged");
+    sqlx::query(
+        "UPDATE leases SET created_at = created_at - make_interval(secs => $2) \
+         WHERE holder_task_id = $1",
+    )
+    .bind(task.as_str())
+    .bind(by.as_secs_f64())
+    .execute(&mut *tx)
+    .await
+    .expect("place aged");
+    tx.commit().await.expect("commit");
+}
+
 /// Wait > run budget before `Standing::Begun`: the committed post-grant row
 /// deadline is the single source of truth for minted grants, `LaunchSpec`,
 /// `TaskMessage`, and the running task, and is extended exactly once.
@@ -10539,33 +10629,22 @@ async fn a_waiting_one_shot_uses_the_post_grant_deadline_everywhere() {
     let admission = Admission::new(deps.clone());
 
     let mut req = harness.request(AGENT, json!({"mode": "echo"}));
-    req.deadline = Some(Duration::from_secs(2));
+    // Far longer than a launch takes: what is left after the grant is this.
+    req.deadline = Some(Duration::from_secs(300));
     let task = admission
         .create_task(&harness.principal(), &req)
         .await
         .expect("admitted")
         .id;
-    let pre_grant_deadline = harness.row(&task).await.deadline;
 
     let (engine, shutdown) = start_engine(deps);
     // Ensure the supervisor has loaded `pre_grant_deadline` and parked in `take_place`.
-    let mut claimed = false;
-    for _ in 0..100 {
-        if harness.row(&task).await.lease_owner.is_some() {
-            claimed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(claimed, "task should be claimed while waiting");
-
-    // Wait strictly longer than the 2s run budget while holding the task in line.
-    while pg_now(&harness).await <= pre_grant_deadline + chrono::Duration::milliseconds(400) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let waiting_row = harness.row(&task).await;
-    assert_eq!(waiting_row.state, TaskState::Admitted);
-    assert_eq!(waiting_row.deadline, pre_grant_deadline);
+    age_wait(&harness, &task, Duration::from_secs(600)).await;
+    let pre_grant_deadline = harness.row(&task).await.deadline;
+    assert!(
+        pre_grant_deadline < pg_now(&harness).await,
+        "the wait outlasted the run budget"
+    );
     let mut conn = harness.store.engine_conn().await.expect("conn");
     let lease_created_at: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("SELECT created_at FROM leases WHERE holder_task_id = $1")
@@ -10627,29 +10706,22 @@ async fn a_reclaimed_one_shot_after_begun_keeps_one_deadline_extension() {
     let admission = Admission::new(first_deps.clone());
 
     let mut req = harness.request(AGENT, json!({"mode": "echo"}));
-    req.deadline = Some(Duration::from_secs(3));
+    // Far longer than a launch takes: what is left after the grant is this.
+    req.deadline = Some(Duration::from_secs(300));
     let task = admission
         .create_task(&harness.principal(), &req)
         .await
         .expect("admitted")
         .id;
-    let pre_grant_deadline = harness.row(&task).await.deadline;
 
     let first_token = first_shutdown.clone();
     let first_engine = tokio::spawn(async move { Engine::new(first_deps).run(first_token).await });
-    let mut claimed = false;
-    for _ in 0..100 {
-        if harness.row(&task).await.lease_owner.is_some() {
-            claimed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(claimed, "task should be claimed while waiting");
-
-    while pg_now(&harness).await <= pre_grant_deadline + chrono::Duration::milliseconds(400) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    age_wait(&harness, &task, Duration::from_secs(600)).await;
+    let pre_grant_deadline = harness.row(&task).await.deadline;
+    assert!(
+        pre_grant_deadline < pg_now(&harness).await,
+        "the wait outlasted the run budget"
+    );
     let mut conn = harness.store.engine_conn().await.expect("conn");
     let lease_created_at: chrono::DateTime<chrono::Utc> =
         sqlx::query_scalar("SELECT created_at FROM leases WHERE holder_task_id = $1")
