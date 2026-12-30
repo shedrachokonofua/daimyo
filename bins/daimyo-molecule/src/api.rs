@@ -2,6 +2,7 @@
 //! `/v1`, bearer-authenticated, and each run's A2A agent under
 //! `/a2a/{workload}/{secret}`, where the secret is the capability.
 
+use daimyo_types::git_route::{GitRestriction, restriction_names};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -97,8 +98,15 @@ fn problem(status: StatusCode, error: impl std::fmt::Display) -> Response {
     (status, Json(json!({ "error": error.to_string() }))).into_response()
 }
 
+/// Also this runner's support report: the Git write restrictions its
+/// `GrantGit` enforces. The server sends a restricted grant only to a runner
+/// that names every restriction the grant sets.
 async fn healthz(State(app): State<App>) -> Json<Value> {
-    Json(json!({ "bootId": app.pool.boot_id, "agents": app.pool.agent_digests() }))
+    Json(json!({
+        "bootId": app.pool.boot_id,
+        "agents": app.pool.agent_digests(),
+        "gitRestrictions": GitRestriction::ALL.map(GitRestriction::as_str),
+    }))
 }
 
 /// Readiness probe: `200 OK` while accepting new runs, `503 Service Unavailable`
@@ -198,7 +206,20 @@ async fn replace_grants(
 ) -> Response {
     match run_of(&app, &workload).await {
         Ok(run) => {
+            // The run knows the agent even for sessions launched by an older server.
+            let required = grants.git_restrictions();
+            let kind = grants.workload.kind();
             run.grants.replace(grants);
+            if !required.is_empty() {
+                tracing::info!(
+                    agent = %run.agent_name(),
+                    workload_kind = kind.as_str(),
+                    workload_id = %run.workload,
+                    runner = %app.pool.boot_id,
+                    restrictions = %restriction_names(&required),
+                    "restricted git grant admitted"
+                );
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Err(response) => response,

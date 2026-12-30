@@ -2043,10 +2043,11 @@ impl Guard {
             }
             Ok(false) => {}
         }
-        let full_grants_if_scoped = spec
-            .grants
-            .has_scoped_git_write()
-            .then(|| spec.grants.clone());
+        // A pod's sidecar is probed before it gets scoped Git write grants; the
+        // molecule backend proves its runner before it sends a launch.
+        let full_grants_if_scoped = (spec.runtime == daimyo_launcher::Runtime::Pod
+            && spec.grants.has_scoped_git_write())
+        .then(|| spec.grants.clone());
         if full_grants_if_scoped.is_some() {
             spec.grants = spec.grants.without_scoped_git_writes();
         }

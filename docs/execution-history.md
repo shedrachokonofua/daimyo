@@ -74,6 +74,14 @@ A swarm controller can issue `{"cancelBoard":{"item":"data.work","mode":"wait","
 
 After the final failed attempt, board effects deliver one engine-authored `board/effectFailed` event to their originating machine. Its payload includes `effect`, `effectId`, `item` (when known), and `attempts`. Inspect the unapplied effect for the failure detail. A refused settlement leaves the verdict unchanged.
 
+A `requestBoard` or `requestBoardMany` item that the board can never accept,
+such as an input over 65536 bytes, fails on the first attempt. The event has
+`reason: "refused"`, `attempts: 1` and `refusal: {category, itemKey,
+actualBytes, limitBytes}`. `category` is `item_too_large` or `invalid_item`.
+A batch creates nothing and names its first refused key. `itemKey` is null for
+a single request without a `key`. The sizes are null for `invalid_item`. The
+refusal never carries item content.
+
 The board sweep recognizes native requests by their applied effect receipt. A missing direct assignee fails that request. A queued role request returns to its pool. An in-progress role request keeps its lease until expiry.
 
 ### Closing a keyed swarm on completion

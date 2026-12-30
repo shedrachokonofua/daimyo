@@ -684,11 +684,11 @@ impl Supervisor {
         }
         // Withhold scoped Git write grants from initial pod startup until the
         // sidecar advertises `scoped-git-writes`, so a legacy sidecar never
-        // receives a scoped Git token (§8.6, 1.5).
-        let full_grants_if_scoped = spec
-            .grants
-            .has_scoped_git_write()
-            .then(|| spec.grants.clone());
+        // receives a scoped Git token (§8.6, 1.5). The molecule backend proves
+        // the same before it sends a launch, so its grants go in whole.
+        let full_grants_if_scoped = (spec.runtime == daimyo_launcher::Runtime::Pod
+            && spec.grants.has_scoped_git_write())
+        .then(|| spec.grants.clone());
         let mut launch_spec = spec.clone();
         if full_grants_if_scoped.is_some() {
             launch_spec.grants = spec.grants.without_scoped_git_writes();

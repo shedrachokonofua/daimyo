@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use daimyo_types::git_route::RunnerGitSupport;
 use daimyo_types::grants::{GrantsFile, SecretBinding};
 use daimyo_types::workload::Workload;
 use serde_json::Value;
@@ -221,6 +222,13 @@ impl Backend for RoutedBackend {
             .ok_or_else(no_pool)?
             .sidecar_supports_scoped_git(handle)
             .await
+    }
+
+    async fn molecule_git_support(&self) -> RunnerGitSupport {
+        match &self.molecule {
+            Some(molecule) => molecule.molecule_git_support().await,
+            None => RunnerGitSupport::default(),
+        }
     }
 
     async fn task_objects(&self, namespace: &str) -> Result<Vec<TaskObject>, LaunchError> {

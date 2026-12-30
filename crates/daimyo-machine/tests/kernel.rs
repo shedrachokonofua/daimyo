@@ -1635,3 +1635,26 @@ fn board_links_resolve_from_data_and_survive_retry_serialization() {
         Effect::RunTurn { item: None, .. }
     ));
 }
+
+#[test]
+fn a_strict_handler_reads_the_fields_of_a_board_refusal() {
+    let errors = |field: &str| {
+        let def: MachineDef = serde_json::from_value(json!({
+            "version": 2, "maxLifetime": "1h", "initial": "watch",
+            "states": {"watch": {"timeout": {"after":"1m", "to":"watch"}, "on": [{
+                "event": {"kind": "board", "name": "effectFailed"},
+                "assign": {"last": format!("event.payload.refusal.{field}")}
+            }]}}
+        }))
+        .unwrap();
+        validate(&def, &Environment::default())
+            .into_iter()
+            .filter(|i| i.severity == Severity::Error)
+            .map(|i| i.path)
+            .collect::<Vec<_>>()
+    };
+    for field in ["category", "itemKey", "actualBytes", "limitBytes"] {
+        assert_eq!(errors(field), Vec::<String>::new(), "{field}");
+    }
+    assert_eq!(errors("content"), ["states.watch.on[0].assign.last"]);
+}

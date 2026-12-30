@@ -34,6 +34,10 @@ pub enum LaunchError {
         /// What was observed across the runner pool.
         detail: String,
     },
+    /// No runtime that could take the workload enforces every restriction its
+    /// Git write grants set, so none of them was sent the grants.
+    #[error("{0}")]
+    GitRestrictionsUnsupported(String),
     /// A workspace restore init container exited unsuccessfully. Retrying the
     /// same saved state cannot safely produce a usable workspace.
     #[error("workspace restore {container} failed (exit {exit_code}): {detail}")]

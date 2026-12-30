@@ -20,6 +20,7 @@ use daimyo_store::lease_groups::Ranked;
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{StoreError, agents, idempotency, ledger, orgs, projects, revisions};
 use daimyo_types::crd::{OrgSpec, ProjectSpec};
+use daimyo_types::git_route::{RunnerGitSupport, restriction_names};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -180,6 +181,8 @@ impl Admission {
                 self.ensure_runner(&req.org).await?;
             }
         }
+        // Read before the transaction: no database lock is held across it.
+        let runner_git_support = self.deps.backend.molecule_git_support().await;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         // Early idempotency replay: check the principal's key before resolving
         // a moving endpoint or checking `expectedRevision`, so a retry of an
@@ -296,15 +299,18 @@ impl Admission {
                 .with_extra("expectedRevision", json!(expected.as_str()))
                 .with_extra("actualRevision", json!(revision.as_str())));
         }
-        if let Some(scope) = &req.grant_scope {
-            daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope).map_err(
-                |detail| {
-                    Problem::new(ProblemKind::PolicyDenied)
-                        .with_detail(detail)
-                        .with_extra("code", json!("grant_scope_denied"))
-                },
-            )?;
-        }
+        let narrowed_grants = match &req.grant_scope {
+            Some(scope) => {
+                let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?;
+                Some(narrowed)
+            }
+            None => None,
+        };
         let operation = compiled
             .operations
             .iter()
@@ -498,6 +504,14 @@ impl Admission {
             .await
             .map_err(unavailable)?;
         let runtime = crate::session::runtime_class(&compiled);
+        if runtime == "molecule" {
+            crate::admission::refuse_unsupported_git(
+                &runner_git_support,
+                narrowed_grants
+                    .as_deref()
+                    .unwrap_or(compiled.grants.as_slice()),
+            )?;
+        }
         if runtime == "molecule" && req.files.iter().any(|f| f.file_set.is_some()) {
             return Err(Problem::new(ProblemKind::PolicyDenied)
                 .with_detail("fileSet inputs are unsupported on molecule runtime")
@@ -2799,6 +2813,24 @@ fn platform_problem(err: daimyo_config::ControllerError, agent: &str) -> Problem
 fn row_unreadable(err: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Unavailable)
         .with_detail(format!("stored task could not be read: {err}"))
+}
+
+/// Refuses a molecule workload whose Git write grants set a restriction no
+/// runner reports enforcing.
+pub(crate) fn refuse_unsupported_git(
+    support: &RunnerGitSupport,
+    grants: &[daimyo_types::crd::GrantSpec],
+) -> Result<(), Problem> {
+    let missing = support.missing(&daimyo_types::grant_scope::git_restrictions_spec(grants));
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Problem::new(ProblemKind::PolicyDenied)
+        .with_detail(format!(
+            "no molecule runner enforces the git write restriction(s): {}",
+            restriction_names(&missing)
+        ))
+        .with_extra("code", json!("scoped_git_unsupported_runtime")))
 }
 
 #[cfg(test)]

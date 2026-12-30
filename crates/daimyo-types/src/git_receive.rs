@@ -156,7 +156,7 @@ pub fn scan_command_block(buf: &[u8], eof: bool) -> ScanOutcome {
                 }
                 push_options = caps_bytes
                     .split(|b| b.is_ascii_whitespace())
-                    .any(|cap| cap == b"push-options");
+                    .any(|cap| cap == b"push-options" || cap.starts_with(b"push-options="));
                 &payload[..nul]
             }
             None => payload,
@@ -417,6 +417,8 @@ mod tests {
             "push-options\n",
             "report-status push-options side-band-64k\n",
             "report-status push-options\n",
+            "report-status push-options=1 side-band-64k\n",
+            "push-options=\n",
         ] {
             let mut body = Vec::new();
             body.extend_from_slice(&pkt_line(

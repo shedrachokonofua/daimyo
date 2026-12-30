@@ -25,6 +25,7 @@ use daimyo_types::crd::{
     Agent, AgentSpec, Condition, ConfigBundle, ConfigBundleSpec, EndpointSpec, HarnessKind, Org,
     Policy, Project, RevisionRef, SandboxClass, Status, Workflow, config_namespace,
 };
+use daimyo_types::git_route::{RunnerGitSupport, restriction_names};
 use daimyo_types::ids::{AgentName, OrgName, RevisionId};
 
 use crate::compile::{self, KubeConfigMapSchemas, SchemaResolver, compile_revision};
@@ -121,6 +122,30 @@ pub struct ControllerConfig {
     pub object_stores: Option<Arc<daimyo_archive::ObjectStores>>,
     /// Best-effort external cleanup invoked when an `Org` CR is deleted.
     pub org_cleanup: Option<Arc<dyn OrgCleanupHook>>,
+    /// What the molecule runner pool enforces on Git writes: a molecule agent
+    /// whose grants set a restriction no runner reports is not `Ready`.
+    pub molecule_git: Arc<dyn MoleculeGitSupport>,
+    /// How often agents with restricted Git write grants are reconciled
+    /// again, so `Ready` follows the runners without a spec change.
+    pub molecule_git_recheck_interval: std::time::Duration,
+}
+
+/// The molecule runner pool's support report.
+#[async_trait::async_trait]
+pub trait MoleculeGitSupport: Send + Sync + std::fmt::Debug {
+    /// What each live runner reports it enforces.
+    async fn git_support(&self) -> RunnerGitSupport;
+}
+
+/// An install without a molecule runner pool enforces nothing there.
+#[derive(Debug)]
+pub struct NoMoleculeRunners;
+
+#[async_trait::async_trait]
+impl MoleculeGitSupport for NoMoleculeRunners {
+    async fn git_support(&self) -> RunnerGitSupport {
+        RunnerGitSupport::default()
+    }
 }
 
 impl Default for ControllerConfig {
@@ -135,6 +160,8 @@ impl Default for ControllerConfig {
             instance: DEFAULT_INSTANCE.to_owned(),
             object_stores: None,
             org_cleanup: None,
+            molecule_git: Arc::new(NoMoleculeRunners),
+            molecule_git_recheck_interval: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -180,7 +207,9 @@ pub enum ControllerError {
 /// (`Ready` and `Compiled`). When the store already holds a newer generation
 /// than `generation`, nothing is written or compiled and the outcome is
 /// [`ReconcileOutcome::Superseded`] with no conditions: the reconcile of the
-/// newer generation owns the result.
+/// newer generation owns the result. An agent that is otherwise ready but
+/// whose grants its runtime cannot enforce reports `Ready=False` here; the
+/// stored revision keeps its own gate, and admission refuses the launch.
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile_agent(
     store: &Store,
@@ -209,7 +238,7 @@ pub async fn reconcile_agent(
             ],
         ));
     }
-    mirror_agent(
+    let (outcome, mut conditions) = mirror_agent(
         store,
         schemas,
         org,
@@ -220,7 +249,63 @@ pub async fn reconcile_agent(
         config,
         Origin::Crd,
     )
-    .await
+    .await?;
+    if restricts_git_writes(agent)
+        && let Some(revision) = outcome.revision()
+        && let Some(gap) = unenforced_git(store, org, agent_name, revision, config).await?
+    {
+        for condition in &mut conditions {
+            if condition.r#type == "Ready" && condition.status == "True" {
+                *condition = gap.clone();
+            }
+        }
+    }
+    Ok((outcome, conditions))
+}
+
+fn restricts_git_writes(agent: &AgentSpec) -> bool {
+    daimyo_types::grant_scope::has_scoped_git_write_spec(&agent.grants)
+}
+
+/// The `Ready=False` condition of a molecule revision whose Git write grants
+/// set a restriction no live runner reports.
+async fn unenforced_git(
+    store: &Store,
+    org: &OrgName,
+    agent_name: &AgentName,
+    revision: &RevisionId,
+    config: &ControllerConfig,
+) -> Result<Option<Condition>, ControllerError> {
+    let mut tx = store.engine_tx().await?;
+    let row = daimyo_store::revisions::get(
+        &mut tx,
+        org.as_str(),
+        agent_name.as_str(),
+        revision.as_str(),
+    )
+    .await?;
+    drop(tx);
+    let Some(compiled) =
+        row.and_then(|row| serde_json::from_value::<compile::CompiledRevision>(row.compiled).ok())
+    else {
+        return Ok(None);
+    };
+    if !compiled.harness.is_some_and(|kind| kind.is_molecule()) {
+        return Ok(None);
+    }
+    let required = daimyo_types::grant_scope::git_restrictions_spec(&compiled.grants);
+    let missing = config.molecule_git.git_support().await.missing(&required);
+    Ok((!missing.is_empty()).then(|| {
+        Condition::new(
+            "Ready",
+            "False",
+            compile::reason::GIT_RESTRICTION_UNSUPPORTED,
+            format!(
+                "no molecule runner enforces the git write restriction(s): {}",
+                restriction_names(&missing)
+            ),
+        )
+    }))
 }
 
 /// Mirrors and compiles one agent: what [`reconcile_agent`] does for an
@@ -1173,6 +1258,27 @@ impl Controller {
             })
             .await;
         });
+        let (client, store, config, recheck_shutdown) = (
+            self.client.clone(),
+            self.store.share(),
+            self.config.clone(),
+            shutdown.clone(),
+        );
+        tasks.spawn(async move {
+            daimyo_supervise::supervise_fallible(
+                "runner support recheck",
+                &recheck_shutdown,
+                || {
+                    runner_support_recheck_loop(
+                        client.clone(),
+                        store.share(),
+                        config.clone(),
+                        recheck_shutdown.clone(),
+                    )
+                },
+            )
+            .await;
+        });
         tasks
     }
 
@@ -1204,6 +1310,43 @@ impl Controller {
             })
             .await;
         });
+    }
+}
+
+/// Reconciles agents with restricted Git write grants on an interval until
+/// shutdown: runners are replaced without any watched object changing.
+async fn runner_support_recheck_loop(
+    client: kube::Client,
+    store: Store,
+    config: ControllerConfig,
+    shutdown: CancellationToken,
+) -> Result<(), ControllerError> {
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = tokio::time::sleep(config.molecule_git_recheck_interval) => {}
+        }
+        // Undecodable agents are skipped; their watch reports them.
+        let api: Api<Watched<Agent>> = Api::all(client.clone());
+        let selector = ListParams::default().labels(&instance_selector(&config.instance)?);
+        let agents = match api.list(&selector).await {
+            Ok(agents) => agents,
+            Err(err) => {
+                tracing::warn!(error = %err, "runner support recheck failed");
+                continue;
+            }
+        };
+        for agent in agents {
+            let Watched::Valid(agent) = agent else {
+                continue;
+            };
+            if !in_org_namespace(&agent) || !restricts_git_writes(&agent.spec) {
+                continue;
+            }
+            if let Err(err) = reconcile_live_agent(&store, client.clone(), &agent, &config).await {
+                tracing::warn!(agent = %agent.name_any(), error = %err, "runner support status refresh failed");
+            }
+        }
     }
 }
 

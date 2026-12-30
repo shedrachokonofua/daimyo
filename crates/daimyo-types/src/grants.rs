@@ -16,6 +16,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crd::GitAccess;
+use crate::git_route::GitRestriction;
 use crate::tool_files::McpFileRule;
 use crate::tool_policy::{McpTool, ToolPolicies};
 use crate::workload::Workload;
@@ -121,6 +122,14 @@ impl GrantsFile {
         let mut file = Self::new(workload, Vec::new());
         file.revoked = true;
         file
+    }
+
+    /// The restrictions the Git write grants set.
+    pub fn git_restrictions(&self) -> std::collections::BTreeSet<GitRestriction> {
+        self.grants
+            .iter()
+            .flat_map(IssuedGrant::git_restrictions)
+            .collect()
     }
 
     /// Whether this grants file carries any ref-scoped Git write grant that
@@ -477,23 +486,38 @@ impl fmt::Display for SecretString {
 }
 
 impl IssuedGrant {
+    /// The restrictions this grant sets on a Git write; empty for every other
+    /// grant.
+    pub fn git_restrictions(&self) -> std::collections::BTreeSet<GitRestriction> {
+        let Self::Git {
+            access: GitAccess::Write,
+            refs,
+            expected_old_sha,
+            fast_forward_only,
+            allow_push_options,
+            ..
+        } = self
+        else {
+            return Default::default();
+        };
+        [
+            (refs.is_some(), GitRestriction::Refs),
+            (expected_old_sha.is_some(), GitRestriction::ExpectedOldSha),
+            (*fast_forward_only, GitRestriction::FastForwardOnly),
+            (
+                *allow_push_options == Some(false),
+                GitRestriction::PushOptions,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(set, restriction)| set.then_some(restriction))
+        .collect()
+    }
+
     /// Whether this grant is a scoped Git write grant requiring proxy-side
     /// `git-receive-pack` validation (`scoped-git-writes`, §8.6, 1.5).
     pub fn is_scoped_git_write(&self) -> bool {
-        matches!(
-            self,
-            Self::Git {
-                access: GitAccess::Write,
-                refs,
-                expected_old_sha,
-                fast_forward_only,
-                allow_push_options,
-                ..
-            } if refs.is_some()
-                || expected_old_sha.is_some()
-                || *fast_forward_only
-                || *allow_push_options == Some(false)
-        )
+        !self.git_restrictions().is_empty()
     }
 }
 
