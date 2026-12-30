@@ -419,7 +419,7 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
     let mut argv = Vec::new();
     let mut has_stdin = false;
     let helper = format!(
-        "python3' '{}'",
+        "python3' '{}",
         cluster
             .lock()
             .unwrap()

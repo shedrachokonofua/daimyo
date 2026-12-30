@@ -228,7 +228,7 @@ elif [ -e "$target/.git" ]; then
     git -C "$target" remote add origin "$url"
   fi
   dirty="$(git -C "$target" status --porcelain)"
-  unpushed="$(git -C "$target" rev-list --not --remotes HEAD 2>/dev/null | head -n 1 || true)"
+  unpushed="$(git -C "$target" rev-list HEAD --not --remotes 2>/dev/null | head -n 1 || true)"
   if [ -n "$dirty" ] || [ -n "$unpushed" ]; then
     fetch_commit "$target"
     wt="${{target%/}}.wt-$short"
