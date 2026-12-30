@@ -2562,6 +2562,8 @@ pub(crate) struct MachineTurn<'a> {
     pub withheld: Vec<String>,
     /// The context the turn starts from (D9); `carry` changes nothing.
     pub context: daimyo_types::machine::ContextPolicy,
+    /// Optional sandbox pod UID required for this turn (`runTurn.requireSandbox`).
+    pub require_sandbox_pod_uid: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2893,6 +2895,14 @@ pub(crate) async fn queue_turn_inner(
             .unwrap_or(daimyo_store::lease_groups::MAX_EXECUTION_BUDGET_SECS)
             .min(daimyo_store::lease_groups::MAX_EXECUTION_BUDGET_SECS);
         daimyo_store::lease_groups::set_task_execution_budget(conn, &task, budget_secs)
+            .await
+            .map_err(unavailable)?;
+    }
+    if let Some(uid) = machine.and_then(|m| m.require_sandbox_pod_uid.as_deref()) {
+        tasks::set_required_sandbox_pod_uid(conn, &task, uid)
+            .await
+            .map_err(unavailable)?;
+        daimyo_store::swarm_sandbox_slots::unpark_for_pod(conn, row.id.as_str(), uid)
             .await
             .map_err(unavailable)?;
     }

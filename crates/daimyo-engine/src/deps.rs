@@ -45,6 +45,21 @@ pub trait TaskTerminal: Send + Sync {
 pub trait SandboxCleaner: Send + Sync {
     /// Deletes every sandbox owned by `workload`; idempotent.
     async fn delete_owned_by(&self, workload: &daimyo_types::workload::Workload);
+
+    /// Verifies that a swarm member session currently holds a bound slot in a
+    /// ready pod whose UID matches `expected_uid`. Returns an error starting
+    /// with `sandbox_replaced:` on mismatch.
+    async fn verify_required_sandbox(
+        &self,
+        _org: &OrgName,
+        _swarm: &str,
+        _session: &str,
+        expected_uid: &str,
+    ) -> Result<(), String> {
+        Err(format!(
+            "sandbox_replaced: expected pod {expected_uid}, observed sandbox service unavailable"
+        ))
+    }
 }
 
 #[async_trait]
@@ -53,6 +68,17 @@ impl SandboxCleaner for daimyo_sandbox::SandboxService {
         if let Err(err) = daimyo_sandbox::SandboxService::delete_owned_by(self, workload).await {
             tracing::warn!(%workload, error = %err, "workload-owned sandbox cleanup failed");
         }
+    }
+
+    async fn verify_required_sandbox(
+        &self,
+        org: &OrgName,
+        swarm: &str,
+        session: &str,
+        expected_uid: &str,
+    ) -> Result<(), String> {
+        daimyo_sandbox::SandboxService::verify_required_sandbox(self, org, swarm, session, expected_uid)
+            .await
     }
 }
 

@@ -344,6 +344,44 @@ The adapter retries for up to 5 minutes while the pod starts or the
 member's container resets. It fails clearly when every slot is held.
 Other runs keep the local `/work`.
 
+## Preparation before a turn
+
+A session machine can prepare its member's sandbox checkout and run ordered
+commands before starting a turn with `prepareSandbox` (contract
+`sandbox-prepare-v1`). The machine receives one `sandboxPrepared` event named
+by the action's `name`.
+
+- **Execution boundary.** `prepareSandbox` runs in the engine's out-of-band
+  `machine_host::prepare` worker using the existing `machine_effects` outbox
+  and dedupe key `prepare:<instance>:<journal_seq>:<ordinal>`. It constructs
+  the member session's own `Principal::Workload` from the authoritative
+  `sessions` row (never `machine_instances.principal`), so class limits, git
+  proxy tokens and lease push fences match ordinary member calls. No new HTTP
+  route or role is added.
+- **Allocation vs timeout.** A timeout before the member obtains a running
+  sandbox reports `failure.kind: "allocation"` (fields for unreached stages
+  are absent or null). A timeout after a running sandbox is acquired reports
+  `failure.kind: "timeout"`.
+- **Checkout safety.** Preparation checks out the exact 40-hex commit into
+  `checkout.path` relative to `/workspace/work`. If the directory holds
+  uncommitted files or unpushed commits, preparation leaves it untouched and
+  creates a detached git worktree at a sibling path, reporting that absolute
+  path as `checkoutPath`.
+- **Commands and redaction.** Commands run in order inside `checkoutPath`
+  under the class's Nix and Landlock policy. Every command records `head`,
+  `podUid`, `command` and `exitCode`. A Ready pod alone never reports `ok: true`
+  when a command fails. `outputTail` and `failure.message` are bounded to
+  8 KiB and secret-redacted before delivery.
+- **Slot holding and pod guard.** After preparation, the slot parks for at
+  most the class `idleTtl`. While a turn with `runTurn.requireSandbox.podUid`
+  is queued or active for that pod UID, the slot stays held (excluded from
+  `park`, `park_cold`, `to_release` and `spare_pods!`) until the turn ends or
+  is canceled. A second preparation while held reuses the same slot and leaves
+  checkouts at other paths unchanged. On pod UID mismatch, turn start fails
+  before any model call with `turnEnded` outcome `failed` and error beginning
+  `sandbox_replaced:`, and any sandbox call during the turn refuses with
+  `sandbox_replaced:` without allocating a replacement pod.
+
 ## Not yet
 
 - **Shared `/nix`.** The store is writable by every member, so one member

@@ -56,11 +56,11 @@ const RELAUNCH_AFTER: TimeDelta = TimeDelta::seconds(30);
 /// How long one request waits for a container before it is told to ask again.
 const HOLD: Duration = Duration::from_secs(20);
 /// How long a waiting request goes without a look when no wake comes.
-const WAIT_BACKSTOP: Duration = Duration::from_secs(3);
+pub(super) const WAIT_BACKSTOP: Duration = Duration::from_secs(3);
 /// How long a file operation may run.
-const OP_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most bytes a file operation's reply may hold.
-const OP_REPLY_CAP: usize = 192 * 1024 * 1024;
+pub(super) const OP_REPLY_CAP: usize = 192 * 1024 * 1024;
 /// How much longer than its own timeout a shell command is given before the
 /// exec is cut from outside: `daimyo-exec` reports its own timeout first.
 const SHELL_GRACE: Duration = Duration::from_secs(15);
@@ -74,13 +74,13 @@ const SWEEP_BATCH: i64 = 64;
 const RELEASE_CONCURRENCY: usize = 8;
 
 /// A member session entitled to a member container, as [`SandboxService::member`] found it.
-struct Member {
-    org: OrgName,
-    swarm: String,
-    session: String,
-    alias: String,
-    spec: SwarmSandboxSpec,
-    class: SandboxClassSpec,
+pub(super) struct Member {
+    pub(super) org: OrgName,
+    pub(super) swarm: String,
+    pub(super) session: String,
+    pub(super) alias: String,
+    pub(super) spec: SwarmSandboxSpec,
+    pub(super) class: SandboxClassSpec,
 }
 
 fn refused(kind: ProblemKind, detail: impl Into<String>) -> SandboxError {
@@ -163,7 +163,7 @@ pub(super) fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) ->
 }
 
 /// What stands between a member and its container.
-enum Waiting {
+pub(super) enum Waiting {
     /// The pod is starting, or waits for room for `reason` (node, quota, org, api).
     Pod { id: String, reason: Option<String> },
     /// The pod gives its containers back and a new one follows.
@@ -177,7 +177,7 @@ enum Waiting {
 impl Waiting {
     /// The answer to a request that waited long enough. `queued` tells the
     /// caller that asking again gets it there, however long that takes.
-    fn refusal(self) -> SandboxError {
+    pub(super) fn refusal(self) -> SandboxError {
         let (kind, detail, after) = match self {
             Self::Pod { id, reason } => (
                 ProblemKind::Unavailable,
@@ -798,12 +798,12 @@ impl SandboxService {
             .map_err(Into::into)
     }
 
-    fn member_nix(&self, class: &SandboxClassSpec) -> bool {
+    pub(super) fn member_nix(&self, class: &SandboxClassSpec) -> bool {
         class.nix && self.nix
     }
 
     /// The member `principal` is, when it gets a member container.
-    async fn member(&self, principal: &Principal) -> Result<Option<Member>> {
+    pub(super) async fn member(&self, principal: &Principal) -> Result<Option<Member>> {
         let Principal::Workload {
             workload: Workload::Session(session),
             swarm: Some(identity),
@@ -896,8 +896,55 @@ impl SandboxService {
                 "swarm sandbox calls are for member sessions of a role its `sandbox` names",
             )
         })?;
+        let required_pod_uid = {
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let uid = daimyo_store::tasks::active_required_sandbox_pod_uid(&mut tx, &member.session)
+                .await?;
+            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            uid
+        };
+        if let Some(expected_uid) = required_pod_uid.as_deref()
+            && let Err(message) = self
+                .verify_required_sandbox(&member.org, &member.swarm, &member.session, expected_uid)
+                .await
+        {
+            return Err(SandboxError::Refused(Box::new(
+                Problem::new(ProblemKind::Conflict)
+                    .with_detail(message)
+                    .with_extra("code", json!("sandbox_replaced")),
+            )));
+        }
         let queue_started = std::time::Instant::now();
-        let (pod, slot) = self.place(&member).await?;
+        let (pod, slot) = if let Some(expected_uid) = required_pod_uid.as_deref() {
+            // Never allocate a replacement pod for a guarded turn.
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let slot = swarm_sandbox_slots::held_by(&mut tx, &member.swarm, &member.session)
+                .await?
+                .ok_or_else(|| {
+                    SandboxError::Refused(Box::new(
+                        Problem::new(ProblemKind::Conflict)
+                            .with_detail(format!(
+                                "sandbox_replaced: expected pod {expected_uid}, observed none"
+                            ))
+                            .with_extra("code", json!("sandbox_replaced")),
+                    ))
+                })?;
+            let pod = sandboxes::get(&mut tx, &slot.sandbox_id)
+                .await?
+                .ok_or_else(|| {
+                    SandboxError::Refused(Box::new(
+                        Problem::new(ProblemKind::Conflict)
+                            .with_detail(format!(
+                                "sandbox_replaced: expected pod {expected_uid}, observed pod missing"
+                            ))
+                            .with_extra("code", json!("sandbox_replaced")),
+                    ))
+                })?;
+            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            (pod, slot)
+        } else {
+            self.place(&member).await?
+        };
         let queue_ms = u64::try_from(queue_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         span.record("sandbox_id", pod.id.as_str());
         span.record("slot", slot.slot);
@@ -1476,7 +1523,7 @@ impl SandboxService {
     }
 
     /// Materializes the member's mounts in its container once per bind.
-    async fn prepare(
+    pub(super) async fn prepare(
         &self,
         member: &Member,
         pod: &SandboxRow,
@@ -1622,7 +1669,7 @@ impl SandboxService {
 
     /// The swarm's ready swarm pod, or what to wait for: starts one when it
     /// has none, or only a failed or deleted one.
-    async fn swarm_pod(&self, member: &Member) -> Result<std::result::Result<SandboxRow, Waiting>> {
+    pub(super) async fn swarm_pod(&self, member: &Member) -> Result<std::result::Result<SandboxRow, Waiting>> {
         loop {
             let mut tx = self.store.org_tx(&member.org).await?;
             let head = swarm_sandbox_slots::lock(&mut tx, &member.swarm)
@@ -1785,7 +1832,7 @@ impl SandboxService {
     }
 
     /// The slot the member holds, binding a free one on first use.
-    async fn bind(
+    pub(super) async fn bind(
         &self,
         member: &Member,
         pod: &SandboxRow,
@@ -1812,7 +1859,7 @@ impl SandboxService {
     /// Runs `argv` in the slot's container and collects its output, each
     /// stream capped at `cap` bytes.
     #[allow(clippy::too_many_arguments)]
-    async fn run_in(
+    pub(super) async fn run_in(
         &self,
         principal: &Principal,
         pod: &SandboxRow,

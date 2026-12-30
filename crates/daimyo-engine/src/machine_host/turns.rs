@@ -58,6 +58,7 @@ pub(super) async fn run_turn(
     capabilities: &Capabilities,
     withheld: Vec<String>,
     context: ContextPolicy,
+    require_sandbox_pod_uid: Option<&str>,
 ) -> Result<TurnView, Problem> {
     let mut sp = conn.begin().await.map_err(unavailable)?;
     let result = async {
@@ -106,6 +107,7 @@ pub(super) async fn run_turn(
                 caps: capabilities,
                 withheld,
                 context,
+                require_sandbox_pod_uid: require_sandbox_pod_uid.map(str::to_owned),
             }),
         )
         .await?;
@@ -383,6 +385,7 @@ async fn retry_launch(
         reasoning_effort,
         context,
         capabilities,
+        require_sandbox_pod_uid,
         ..
     } = serde_json::from_value(request["effect"].clone()).map_err(internal)?
     else {
@@ -445,6 +448,7 @@ async fn retry_launch(
         &capabilities,
         withheld,
         context,
+        require_sandbox_pod_uid.as_deref(),
     )
     .await
     else {

@@ -994,6 +994,7 @@ async fn claim_effects_after(
            AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
            AND NOT EXISTS (SELECT FROM machine_instances m WHERE m.id=machine_effects.instance_id AND m.status IN ('faulted','draining'))
            AND effect->>'effect' IS DISTINCT FROM 'call' \
+           AND effect->>'effect' IS DISTINCT FROM 'prepareSandbox' \
          ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
     .bind(instance_id)
@@ -1018,6 +1019,50 @@ async fn claim_effects_after(
 
 /// Time to prepare and settle a call outside its transport timeout.
 pub const CALL_CLAIM_MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Claims up to `limit` pending `prepareSandbox` effects with a lease covering
+/// each effect's own `timeoutSecs` plus [`CALL_CLAIM_MARGIN`].
+pub async fn claim_prepares(
+    conn: &mut PgConnection,
+    limit: i64,
+    max_lease: std::time::Duration,
+) -> Result<Vec<EffectRow>> {
+    let rows = sqlx::query(
+        "UPDATE machine_effects SET claimed_until = now() + interval '1 second' * \
+             CASE WHEN jsonb_typeof(effect->'timeoutSecs') = 'number' \
+                  THEN LEAST($2::float8, (effect->>'timeoutSecs')::float8 + $3::float8) \
+                  ELSE $2 END, \
+             attempts = attempts + 1 \
+         WHERE id IN (SELECT id FROM machine_effects \
+                      WHERE status = 'pending' AND effect->>'effect' = 'prepareSandbox' \
+                        AND NOT uncertain \
+                        AND EXISTS (SELECT FROM machine_instances m WHERE m.id = machine_effects.instance_id \
+                                    AND m.status = 'active' AND NOT m.recovery_hold) \
+                        AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = machine_effects.id) \
+                        AND (claimed_until IS NULL OR claimed_until <= now()) \
+                        AND (not_before IS NULL OR not_before <= now()) \
+                      ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) \
+         RETURNING id, instance_id, journal_seq, ordinal, effect, attempts, retry_policy",
+    )
+    .bind(limit)
+    .bind(max_lease.as_secs_f64())
+    .bind(CALL_CLAIM_MARGIN.as_secs_f64())
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(EffectRow {
+                id: row.try_get("id")?,
+                instance_id: row.try_get("instance_id")?,
+                journal_seq: row.try_get("journal_seq")?,
+                ordinal: row.try_get("ordinal")?,
+                effect: row.try_get("effect")?,
+                attempts: row.try_get("attempts")?,
+                reconcile: false,
+            })
+        })
+        .collect()
+}
 
 /// Claims up to `limit` due calls (INV-CALL-1) for at most `lease`.
 /// A safe read needs only its own timeout plus the settlement margin.

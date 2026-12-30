@@ -2786,6 +2786,53 @@ impl Guard {
         {
             return Ok(());
         }
+        // Fail before any model call when a guarded turn's sandbox pod was replaced.
+        let required_pod_uid = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            tasks::required_sandbox_pod_uid(&mut conn, &task)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(expected_uid) = required_pod_uid.as_deref() {
+            let guard_err = match (self.row.swarm_id.as_deref(), self.deps.sandbox.as_ref()) {
+                (Some(swarm_id), Some(sandbox)) => match self.org() {
+                    Ok(org) => sandbox
+                        .verify_required_sandbox(&org, swarm_id, &self.row.id, expected_uid)
+                        .await
+                        .err(),
+                    Err(err) => Some(format!(
+                        "sandbox_replaced: expected pod {expected_uid}, invalid org: {err}"
+                    )),
+                },
+                (None, _) => Some(format!(
+                    "sandbox_replaced: expected pod {expected_uid}, session is not a swarm member"
+                )),
+                (_, None) => Some(format!(
+                    "sandbox_replaced: expected pod {expected_uid}, sandbox service unavailable"
+                )),
+            };
+            if let Some(message) = guard_err {
+                return self
+                    .finish_turn(
+                        &client,
+                        &task,
+                        &mut turn,
+                        &events,
+                        Terminal::Failed {
+                            message,
+                            reason: None,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(DriveTurnError::Other);
+            }
+        }
         let gate = if turn.state == TaskState::Admitted {
             self.background_budget_gate(turn.created_at).await?
         } else {

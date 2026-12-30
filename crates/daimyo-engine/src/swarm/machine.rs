@@ -456,18 +456,21 @@ pub struct SwarmMachineSpec {
     pub grants_from: Option<String>,
 }
 
-/// What is wrong with a swarm machine's calls: a `call` needs `grantsFrom`.
+/// What is wrong with a swarm machine's calls and sandbox preparation: a
+/// `call` needs `grantsFrom`, and `prepareSandbox` runs only on session machines.
 pub fn validate_calls(spec: &SwarmMachineSpec) -> Vec<String> {
     use daimyo_types::machine::Action;
     let mut out = Vec::new();
-    if spec.grants_from.is_some() {
-        return out;
-    }
     for (name, state) in &spec.machine.states {
-        let mut actions = daimyo_machine::caps::state_actions(&spec.machine, state);
-        if actions.any(|a| matches!(a, Action::Call(_))) {
+        let actions: Vec<_> = daimyo_machine::caps::state_actions(&spec.machine, state).collect();
+        if spec.grants_from.is_none() && actions.iter().any(|a| matches!(a, Action::Call(_))) {
             out.push(format!(
                 "states.{name}: a call needs grantsFrom, the agent whose grants it uses"
+            ));
+        }
+        if actions.iter().any(|a| matches!(a, Action::PrepareSandbox(_))) {
+            out.push(format!(
+                "states.{name}: prepareSandbox is supported only on session machines"
             ));
         }
     }

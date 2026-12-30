@@ -68,8 +68,8 @@ pub async fn health(conn: &mut PgConnection, id: &str) -> Result<Value> {
         'waitingFor',jsonb_build_object(
         'draining',m.recovery_hold,'turn',m.turn_task,
         'approvals',ARRAY(SELECT id FROM approvals WHERE machine_instance_id=m.id AND kind='machine' AND state='open' ORDER BY id LIMIT 64),
-        'calls',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect'='call' ORDER BY id LIMIT 64),
-        'effects',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect'<>'call' ORDER BY id LIMIT 64),
+        'calls',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect' IN ('call','prepareSandbox') ORDER BY id LIMIT 64),
+        'effects',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect' NOT IN ('call','prepareSandbox') ORDER BY id LIMIT 64),
         'boardItems',ARRAY(SELECT id FROM (
             SELECT b.id FROM board_items b
               WHERE m.host_kind='swarm' AND b.org_id=m.org_id AND b.swarm_id=m.host_id AND b.completion IS NULL

@@ -542,3 +542,22 @@ pub async fn next_event(conn: &mut PgConnection, id: &str) -> Result<SandboxEven
         class: row.class,
     })
 }
+
+/// Records the Kubernetes `metadata.uid` of the sandbox's backing pod.
+pub async fn set_pod_uid(conn: &mut PgConnection, id: &str, pod_uid: &str) -> Result<()> {
+    sqlx::query("UPDATE sandboxes SET pod_uid = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(jsonb::text(pod_uid).as_ref())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Reads the recorded Kubernetes `metadata.uid` of `id`, if known.
+pub async fn pod_uid(conn: &mut PgConnection, id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT pod_uid FROM sandboxes WHERE id = $1")
+        .bind(id)
+        .fetch_optional(conn)
+        .await?
+        .flatten())
+}

@@ -575,6 +575,17 @@ async fn start(
                 Ok(())
             }
         });
+        // Machine `prepareSandbox` effects (contract `sandbox-prepare-v1`).
+        let prepare_deps = deps.clone();
+        let prepare_sandbox = sandbox.clone();
+        spawn_supervised(tasks, "machine prepares", shutdown, move |shutdown| {
+            let deps = prepare_deps.clone();
+            let sandbox = prepare_sandbox.clone();
+            async move {
+                daimyo_engine::machine_host::prepare::run(deps, sandbox, shutdown).await;
+                Ok(())
+            }
+        });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
         let engine_workflow_deps = workflow_deps.clone();
         spawn_supervised(tasks, "workflow engine", shutdown, move |shutdown| {

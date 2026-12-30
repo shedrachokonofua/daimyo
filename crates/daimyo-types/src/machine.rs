@@ -439,6 +439,9 @@ pub enum EventKind {
     /// correlation key; payload: approvalId, key, state, decision, values,
     /// resolvedBy, at). Delivered once (INV-APPROVAL-1).
     ApprovalResolved,
+    /// A `prepareSandbox` action ended (name: action name; payload follows
+    /// contract `sandbox-prepare-v1`). Delivered once.
+    SandboxPrepared,
 }
 
 impl EventKind {
@@ -459,6 +462,7 @@ impl EventKind {
             Self::CallEnded => "callEnded",
             Self::EffectEnded => "effectEnded",
             Self::ApprovalResolved => "approvalResolved",
+            Self::SandboxPrepared => "sandboxPrepared",
         }
     }
 
@@ -479,6 +483,7 @@ impl EventKind {
             "callEnded" => Self::CallEnded,
             "effectEnded" => Self::EffectEnded,
             "approvalResolved" => Self::ApprovalResolved,
+            "sandboxPrepared" => Self::SandboxPrepared,
             _ => return None,
         })
     }
@@ -556,6 +561,45 @@ pub enum Action {
     RequestApproval(RequestApprovalAction),
     /// Take back a question this instance no longer needs answered.
     WithdrawApproval(WithdrawApprovalAction),
+    /// Prepare the member session's sandbox checkout and run ordered shell
+    /// commands inside it. Its outcome comes back once as `sandboxPrepared`
+    /// (contract `sandbox-prepare-v1`).
+    PrepareSandbox(PrepareSandboxAction),
+}
+
+/// `prepareSandbox` action (contract `sandbox-prepare-v1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareSandboxAction {
+    /// Event name delivered on `sandboxPrepared`.
+    pub name: String,
+    /// Total budget covering allocation, checkout and commands.
+    pub timeout: Duration,
+    /// Checkout specification inside the sandbox working directory.
+    pub checkout: PrepareSandboxCheckout,
+    /// CEL expression evaluating to `string[]`, run in order in the checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<String>,
+}
+
+/// Checkout specification for `prepareSandbox`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareSandboxCheckout {
+    /// CEL expression evaluating to a directory relative to the sandbox working directory.
+    pub path: String,
+    /// CEL expression evaluating to a git repo path (for example `org/app`).
+    pub repo: String,
+    /// CEL expression evaluating to a 40-character hex commit SHA.
+    pub commit: String,
+}
+
+/// `runTurn.requireSandbox` guard (contract `sandbox-prepare-v1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequireSandbox {
+    /// CEL expression evaluating to the expected Kubernetes pod UID string.
+    pub pod_uid: String,
 }
 
 /// `runTurn`.
@@ -577,6 +621,9 @@ pub struct RunTurnAction {
     /// CEL for the turn input; the triggering event's payload when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// Guard requiring the turn to run only in this sandbox pod UID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_sandbox: Option<RequireSandbox>,
 }
 
 /// An action carrying one CEL input.

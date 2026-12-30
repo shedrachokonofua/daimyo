@@ -256,6 +256,9 @@ pub enum Effect {
         context: ContextPolicy,
         /// The capabilities the turn runs with.
         capabilities: Capabilities,
+        /// Optional sandbox pod UID guard pinned across retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_sandbox_pod_uid: Option<String>,
     },
     /// Deliver into the running turn.
     Steer {
@@ -511,6 +514,22 @@ pub enum Effect {
     Failed {
         /// Why.
         reason: String,
+    },
+    /// Prepare the member session's sandbox checkout and run ordered commands
+    /// (contract `sandbox-prepare-v1`).
+    PrepareSandbox {
+        /// Event name delivered on `sandboxPrepared`.
+        name: String,
+        /// Total budget in seconds covering allocation, checkout and commands.
+        timeout_secs: u64,
+        /// Checkout directory relative to the sandbox working directory.
+        path: String,
+        /// Git repository path (for example `org/app`).
+        repo: String,
+        /// Exact 40-character lowercase hex commit SHA.
+        commit: String,
+        /// Commands run in order in the checkout (may be empty).
+        commands: Vec<String>,
     },
 }
 
@@ -938,9 +957,11 @@ fn evaluate_step(
     if def.supervised() {
         items.retain(|item| {
             if item.author_kind == AuthorKind::Engine
-                && (matches!(item.kind, EventKind::CallEnded | EventKind::EffectEnded)
-                    || (item.kind == EventKind::Board
-                        && item.name.as_deref() == Some("effectFailed")))
+                && (matches!(
+                    item.kind,
+                    EventKind::CallEnded | EventKind::EffectEnded | EventKind::SandboxPrepared
+                ) || (item.kind == EventKind::Board
+                    && item.name.as_deref() == Some("effectFailed")))
                 && item.payload["sourceVisit"]
                     .as_u64()
                     .is_some_and(|visit| visit != snap.visit)
@@ -1159,7 +1180,10 @@ fn evaluate_step(
             && !(item.kind == EventKind::EffectEnded && item.payload["reportedByBoard"] == true)
             && ((matches!(
                 item.kind,
-                EventKind::CallEnded | EventKind::EffectEnded | EventKind::TurnEnded
+                EventKind::CallEnded
+                    | EventKind::EffectEnded
+                    | EventKind::TurnEnded
+                    | EventKind::SandboxPrepared
             ) && (item.payload["ok"] == false
                 || matches!(
                     item.payload["outcome"].as_str(),
@@ -1619,9 +1643,20 @@ fn run_turn(
             _ => return Err("runTurn.item expected a string".into()),
         },
     };
+    let require_sandbox_pod_uid = match &action.require_sandbox {
+        None => None,
+        Some(guard) => match eval(&guard.pod_uid, scope, "runTurn.requireSandbox.podUid")? {
+            Value::String(uid) if !uid.trim().is_empty() => Some(uid),
+            _ => return Err("runTurn.requireSandbox.podUid expected a non-empty string".into()),
+        },
+    };
     let mut arrival = arrival(state, decision.snapshot.turn_in_flight, trigger);
-    // Steering would silently execute the input under the running operation.
-    if (item.is_some() || action.select.is_some() || action.retry.is_some())
+    // Steering would silently execute the input under the running operation or
+    // inside a different sandbox pod.
+    if (item.is_some()
+        || action.select.is_some()
+        || action.retry.is_some()
+        || require_sandbox_pod_uid.is_some())
         && arrival == Arrival::Steer
     {
         arrival = Arrival::Queue;
@@ -1641,6 +1676,7 @@ fn run_turn(
         arrival,
         context,
         capabilities,
+        require_sandbox_pod_uid,
     })
 }
 
@@ -1819,6 +1855,7 @@ fn resolve(
             }
         }
         Action::Call(a) => call(def, a, scope, host, state_name)?,
+        Action::PrepareSandbox(a) => prepare_sandbox(a, scope)?,
         Action::RequestApproval(a) => request_approval(a, scope, host, completion)?,
         Action::WithdrawApproval(a) => Effect::WithdrawApproval {
             key: approval_key(&a.key, scope, "withdrawApproval.key")?,
@@ -2029,10 +2066,132 @@ fn fanout_items(list: Value, group: Option<&str>) -> Result<Vec<FanoutItem>, Str
 pub const CALL_TIMEOUT_SECS: u64 = 30;
 /// Longest per-attempt timeout of a `call`, seconds.
 pub const MAX_CALL_TIMEOUT_SECS: u64 = 300;
+/// Longest timeout of a `prepareSandbox` action, seconds (matches shell max).
+pub const MAX_PREPARE_TIMEOUT_SECS: u64 = 4 * 3600;
 /// Default retries of a `call`.
 pub const CALL_RETRIES: u32 = 2;
 /// Most retries of a `call`.
 pub const MAX_CALL_RETRIES: u32 = 5;
+
+/// Validates a relative checkout directory inside the sandbox working directory.
+fn valid_relative_checkout_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut saw_normal = false;
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return false;
+        }
+        saw_normal = true;
+    }
+    saw_normal
+}
+
+/// Validates a git repository path such as `org/app`.
+fn valid_repo_path(repo: &str) -> bool {
+    if repo.is_empty()
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || repo.contains("://")
+        || repo.contains('\\')
+        || repo.contains('?')
+        || repo.contains('#')
+        || repo.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let parts: Vec<&str> = repo.split('/').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && *part != "." && *part != "..")
+}
+
+/// Resolves a `prepareSandbox` action into a concrete outbox effect.
+fn prepare_sandbox(
+    action: &daimyo_types::machine::PrepareSandboxAction,
+    scope: &Scope,
+) -> Result<Effect, Refusal> {
+    if action.name.trim().is_empty() {
+        return Err("prepareSandbox.name must not be empty".into());
+    }
+    let timeout_secs = action.timeout.as_secs();
+    if timeout_secs == 0 || timeout_secs > MAX_PREPARE_TIMEOUT_SECS {
+        return Err(format!(
+            "prepareSandbox.timeout must be between 1s and {MAX_PREPARE_TIMEOUT_SECS}s"
+        )
+        .into());
+    }
+    let path = match eval(&action.checkout.path, scope, "prepareSandbox.checkout.path")? {
+        Value::String(path) if valid_relative_checkout_path(&path) => path,
+        _ => {
+            return Err(
+                "prepareSandbox.checkout.path expected a relative directory without `..`".into(),
+            );
+        }
+    };
+    let repo = match eval(&action.checkout.repo, scope, "prepareSandbox.checkout.repo")? {
+        Value::String(repo) if valid_repo_path(&repo) => repo,
+        _ => {
+            return Err(
+                "prepareSandbox.checkout.repo expected a git repo path like org/app".into(),
+            );
+        }
+    };
+    let commit = match eval(
+        &action.checkout.commit,
+        scope,
+        "prepareSandbox.checkout.commit",
+    )? {
+        Value::String(commit)
+            if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            commit.to_ascii_lowercase()
+        }
+        _ => {
+            return Err(
+                "prepareSandbox.checkout.commit expected a 40-character hex commit SHA".into(),
+            );
+        }
+    };
+    let commands = match &action.commands {
+        None => Vec::new(),
+        Some(expr) => match eval(expr, scope, "prepareSandbox.commands")? {
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.into_iter().enumerate() {
+                    match item {
+                        Value::String(cmd) => out.push(cmd),
+                        _ => {
+                            return Err(format!(
+                                "prepareSandbox.commands[{i}] expected a string"
+                            )
+                            .into());
+                        }
+                    }
+                }
+                out
+            }
+            _ => return Err("prepareSandbox.commands expected a list of strings".into()),
+        },
+    };
+    Ok(Effect::PrepareSandbox {
+        name: action.name.clone(),
+        timeout_secs,
+        path,
+        repo,
+        commit,
+        commands,
+    })
+}
 
 /// Resolves a `call` (INV-CALL-1): its grant (and MCP tool) within the
 /// state's capabilities, every expression evaluated now, so the effect is
