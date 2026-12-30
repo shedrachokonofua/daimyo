@@ -8053,13 +8053,13 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let mol_err = admission
         .create_task(&principal, &mol_req)
         .await
-        .expect_err("no molecule runner reports the refs restriction");
+        .expect_err("no molecule runner reports either restriction of the grant");
     assert_eq!(mol_err.kind, ProblemKind::PolicyDenied);
     assert!(
         mol_err
             .detail
             .as_deref()
-            .is_some_and(|detail| detail.ends_with(": refs")),
+            .is_some_and(|detail| detail.ends_with(": refs, allowPushOptions")),
         "{mol_err:?}"
     );
     assert_eq!(
@@ -8218,11 +8218,11 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
         ended.failure_message
     );
 
-    // 3. The same molecule agent launches once a runner reports the
+    // 3. The same molecule agent launches once a runner reports every
     //    restriction its grant sets.
     let reporting = Arc::new(
         daimyo_launcher::FakeBackend::new().with_molecule_git_support(RunnerGitSupport(vec![
-            std::iter::once(GitRestriction::Refs).collect(),
+            [GitRestriction::Refs, GitRestriction::PushOptions].into(),
         ])),
     );
     let deps = Arc::new(daimyo_engine::EngineDeps {
