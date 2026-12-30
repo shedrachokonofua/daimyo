@@ -10,10 +10,35 @@ pub async fn fault(
     code: &str,
     event: Option<&str>,
 ) -> Result<()> {
+    latch(conn, id, code, event, None).await
+}
+
+/// The [`fault`] latch for a dead-lettered event, with why when it is known.
+///
+/// `cause` is the serialized `daimyo_machine::Cause` (`reasonCode`, `grant`).
+/// The fault leaves the database through alerts and notices, so nothing else
+/// may be passed here: no error text, event data or expression.
+pub async fn dead_letter(
+    conn: &mut PgConnection,
+    id: &str,
+    event: &str,
+    cause: Option<&Value>,
+) -> Result<()> {
+    latch(conn, id, "deadLetter", Some(event), cause).await
+}
+
+async fn latch(
+    conn: &mut PgConnection,
+    id: &str,
+    code: &str,
+    event: Option<&str>,
+    cause: Option<&Value>,
+) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET status='faulted',needs_pump=false,version=version+1,
-        fault=jsonb_build_object('code',$2::text,'eventId',$3::text,'state',state,'journal',journal_seq,'at',now()),
+        fault=coalesce($4::jsonb,'{}'::jsonb) || jsonb_build_object('code',$2::text,'eventId',$3::text,'state',state,'journal',journal_seq,'at',now()),
         updated_at=now() WHERE id=$1 AND status='active'")
-        .bind(id).bind(code).bind(event).execute(conn).await?;
+        .bind(id).bind(crate::jsonb::text(code).as_ref()).bind(crate::jsonb::text_opt(event).as_deref())
+        .bind(cause).execute(conn).await?;
     Ok(())
 }
 
@@ -86,7 +111,7 @@ pub async fn sweep(conn: &mut PgConnection) -> Result<bool> {
         "SELECT m.id FROM machine_instances m
         WHERE m.status='active' AND m.def->>'version'='2' AND NOT m.needs_pump
         AND m.def->'states'->m.state->'timeout' IS NULL
-        AND NOT EXISTS(SELECT FROM approvals a WHERE a.machine_instance_id=m.id AND a.state='open')
+        AND NOT EXISTS(SELECT FROM approvals a WHERE a.machine_instance_id=m.id AND a.kind='machine' AND a.state='open')
         AND NOT EXISTS(SELECT FROM machine_effects e WHERE e.instance_id=m.id AND e.status='pending'
             AND e.effect->>'effect'='requestApproval')
         LIMIT 64 FOR UPDATE OF m SKIP LOCKED",
@@ -153,7 +178,7 @@ pub async fn sweep(conn: &mut PgConnection) -> Result<bool> {
 /// Record an alert in the producer transaction.
 pub async fn alert(conn: &mut PgConnection, id: &str, reason: &str, detail: Value) -> Result<()> {
     sqlx::query("INSERT INTO machine_alerts(org_id,instance_id,reason,detail) SELECT org_id,id,$2,$3 FROM machine_instances WHERE id=$1")
-        .bind(id).bind(reason).bind(detail).execute(conn).await?;
+        .bind(id).bind(crate::jsonb::text(reason).as_ref()).bind(crate::jsonb::value(&detail)?.as_ref()).execute(conn).await?;
     Ok(())
 }
 

@@ -27,10 +27,14 @@ variables:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
-  # The runner uses if-not-present. Select ci-image@1’s content tag so a
+  # The runner uses if-not-present. Select the CI image's content tag so a
   # cached :latest cannot silently leave a node without rsync or mold.
-  DAIMYO_CI_INPUTS: "18e0705234b76da1"
+  DAIMYO_CI_INPUTS: "11877a1f8eb5df00"
   DAIMYO_CI_TAG: "in-$DAIMYO_CI_INPUTS"
+  # Heavy Rust jobs (clippy, build, rust-test, rust-test-engine) expand this
+  # tag from workflow:rules so protected refs use build-stack-protected while
+  # MRs and unprotected branches stay strictly on build-stack-heavy.
+  RUST_HEAVY_TAG: "build-stack-heavy"
 
 # Cancel superseded pipelines before they compete for runners and the shared
 # registry-backed layer cache.
@@ -43,14 +47,23 @@ workflow:
     - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
       variables:
         DAIMYO_CI_TAG: latest
+        RUST_HEAVY_TAG: build-stack-heavy
     - if: $CI_COMMIT_TAG
+      variables:
+        RUST_HEAVY_TAG: build-stack-protected
     # Unprotected branches publish the CI image only at their SHA.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: [deploy/ci/**]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: &ci-image-paths [deploy/ci/**/*, rust-toolchain.toml]
       variables:
         DAIMYO_CI_TAG: $CI_COMMIT_SHA
+        RUST_HEAVY_TAG: build-stack-protected
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *ci-image-paths
+      variables:
+        DAIMYO_CI_TAG: $CI_COMMIT_SHA
+        RUST_HEAVY_TAG: build-stack-heavy
     - changes:
-        paths:
+        paths: &workflow-paths
           - Cargo.toml
           - Cargo.lock
           - .cargo/**/*
@@ -69,7 +82,14 @@ workflow:
           - flake.nix
           - flake.lock
           - scripts/**/*
-      if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      variables:
+        RUST_HEAVY_TAG: build-stack-protected
+    - changes:
+        paths: *workflow-paths
+      if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      variables:
+        RUST_HEAVY_TAG: build-stack-heavy
 
 # Check/test jobs run in the CI image (deploy/ci) that carries the Rust
 # toolchain, the postgres client, curl, uv and the pinned bun. The image
@@ -125,7 +145,10 @@ scripts-test:
     - bash scripts/tests/e2e-aether-test.sh
     - bash scripts/tests/memory-eval-test.sh
     - sh scripts/tests/build-native-images-test.sh
+    - bash scripts/tests/ci-libtest-threads-test.sh
+    - python3 -B scripts/tests/ci_rust_test.py
     - sh scripts/tests/buildctl-publish-test.sh
+    - bash scripts/tests/bun-version-guard-test.sh
     - bash scripts/check-ci-image.sh
 
 python-test:

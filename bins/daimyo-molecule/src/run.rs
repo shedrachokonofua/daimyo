@@ -906,6 +906,8 @@ pub struct Shared {
     pub spawn: SpawnPolicy,
     /// HTTP client for model calls (no total timeout: generations stream).
     pub model_client: molecule_reqwest::Client,
+    /// HTTP client for gateway model calls (no redirects, no automatic retries).
+    pub gateway_model_client: molecule_reqwest::Client,
     /// HTTP client for git remotes (never follows redirects).
     pub git_client: molecule_reqwest::Client,
     /// Streaming HTTP client for `$file`/`$out` tool transfers (§9.6).
@@ -921,6 +923,9 @@ pub struct Shared {
     /// Optional runner-wide WebAssembly memory ledger shared across all runs,
     /// subagents, commands, and Code Mode scripts.
     pub memory_budget: Option<molecule_host::limits::SharedMemoryBudget>,
+    /// Shared drain flag set when the runner begins graceful shutdown; checked
+    /// atomically at fresh-turn admission after idempotent delivery lookup.
+    pub draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type SteerReceipt = watch::Receiver<Option<(bool, bool)>>;
@@ -1057,6 +1062,9 @@ pub enum RunError {
     /// A duplicate `messageId` arrived with a conflicting payload (`409 Conflict`).
     #[error("{0}")]
     Conflict(String),
+    /// The runner is draining for shutdown and refuses fresh turns (`503 Service Unavailable`).
+    #[error("the runner is draining and not accepting new turns")]
+    Draining,
     /// A different operation cannot steer this turn.
     #[error("task is not steerable for this operation")]
     NotSteerable,
@@ -1299,6 +1307,60 @@ impl Run {
             .collect()
     }
 
+    /// Inserts an active (non-terminal) synthetic task record so tests can
+    /// exercise cancel, resubscribe, and drain behavior deterministically.
+    #[cfg(test)]
+    pub(crate) async fn insert_active_test_task(
+        &self,
+        delivery_id: &str,
+        payload_hash: [u8; 32],
+    ) -> (String, watch::Receiver<bool>) {
+        let task_id = ulid::Ulid::generate().to_string();
+        let (live, _) = broadcast::channel(16);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let operation = self.doc.operations[0].clone();
+        let task = Task {
+            kind: KIND_TASK.to_owned(),
+            id: task_id.clone(),
+            context_id: "test-ctx".to_owned(),
+            status: status_of(TaskState::Working, None),
+            history: None,
+            artifacts: None,
+            metadata: None,
+        };
+        let opening = StreamResult::Task(task.clone());
+        let mut state = self.tasks.write().await;
+        state.tasks.push(TaskRecord {
+            task,
+            events: vec![opening.clone()],
+            live,
+            cancel: cancel_tx,
+            control: RunControl::new(),
+            steers: HashMap::new(),
+            accepting_steers: true,
+            turn_number: Some(1),
+            operation,
+        });
+        if !delivery_id.is_empty() {
+            state.delivery_order.push_back(delivery_id.to_owned());
+            state.deliveries.insert(
+                delivery_id.to_owned(),
+                DeliveryRecord {
+                    task_id: task_id.clone(),
+                    payload_hash,
+                    fallback_events: vec![opening],
+                },
+            );
+        }
+        (task_id, cancel_rx)
+    }
+
+    /// Exposes the turn serialization mutex to unit tests simulating slow retirements.
+    #[cfg(test)]
+    pub(crate) fn turn_mutex(&self) -> &Arc<Mutex<()>> {
+        &self.turn
+    }
+
     /// Whether a turn is running now (`GET /status`).
     pub async fn busy(&self) -> bool {
         self.tasks
@@ -1504,6 +1566,14 @@ impl Run {
                 return Ok((existing.fallback_events.clone(), None));
             }
 
+            if self
+                .shared
+                .draining
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RunError::Draining);
+            }
+
             let task_id = ulid::Ulid::generate().to_string();
             let (live, receiver) = broadcast::channel(1024);
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1640,8 +1710,11 @@ impl Run {
             if !record.accepting_steers || record.task.status.state.is_terminal() {
                 return Err(RunError::NotCancelable);
             }
-            let text = render_prompt(&record.operation, &input, &[], &[], false)
-                .map_err(RunError::Invalid)?;
+            let text = match daimyo_types::session::plain_text_steer(&input) {
+                Some(note) => note.to_owned(),
+                None => render_prompt(&record.operation, &input, &[], &[], false)
+                    .map_err(RunError::Invalid)?,
+            };
             let receipt = record.control.steer(text.clone());
             let (tx, result) = watch::channel(None);
             record
@@ -1888,7 +1961,7 @@ impl Run {
         let email = format!("{}.{}@daimyo.invalid", target.agent, target.org);
         let mut env: Vec<(String, String)> = [
             ("HOME", "/work"),
-            ("TMPDIR", "/work/tmp"),
+            ("TMPDIR", "/tmp"),
             ("DAIMYO_SKILLS_DIR", "/skills"),
             ("PI_CODING_AGENT_DIR", "/"),
             ("DAIMYO_WORKSPACE", "/workspace"),
@@ -1956,7 +2029,7 @@ impl DeliveryAdmission {
 
 /// Computes a key-order-independent SHA-256 digest of a JSON value for
 /// idempotent delivery payload verification.
-fn canonical_json_hash(value: &Value) -> [u8; 32] {
+pub(crate) fn canonical_json_hash(value: &Value) -> [u8; 32] {
     fn write_canonical(value: &Value, hasher: &mut Sha256) {
         match value {
             Value::Null => hasher.update(b"null"),
@@ -2524,39 +2597,22 @@ impl Turn {
         }
     }
 
-    /// Records that this admitted turn placed these completions in model
-    /// context. The engine claims a completion for one task; the registry
-    /// refuses a second placement, so one completion never enters two model
-    /// contexts. A refusal is a contract fault, not something to paper over.
+    /// Records that this admitted turn placed current-generation native
+    /// completions in `SessionJobs` and returns only the entries placed so an
+    /// aborted pre-model turn unplaces exactly what it recorded.
     async fn place_deliveries(
         &self,
         deliveries: &[daimyo_types::jobs::JobDelivery],
         engine_task: &daimyo_types::ids::TaskId,
-    ) -> Result<(), String> {
-        // Only native jobs (command, subagent) live in SessionJobs. Engine-owned
-        // `agent_call` deliveries are admitted directly in the prompt and receipted
-        // through DeliveryAdmission without touching SessionJobs.
-        let native: Vec<_> = deliveries
-            .iter()
-            .filter(|delivery| delivery.job.kind.is_native())
-            .map(
-                |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
-                    id: delivery.id.clone(),
-                    native_id: delivery.job.native_id.clone(),
-                },
-            )
-            .collect();
-        if native.is_empty() {
-            return Ok(());
-        }
-        let Some(jobs) = &self.run.jobs else {
-            return Err(
-                "background job deliveries arrived on a run without session jobs".to_string(),
-            );
-        };
-        jobs.deliver(&native, engine_task.as_ref())
-            .await
-            .map(|_| ())
+    ) -> Result<Vec<molecule_host::bindings::molecule::agent::types::JobDelivery>, String> {
+        place_native_deliveries(
+            self.run.jobs.as_ref(),
+            self.run.spec.target.workload.session(),
+            self.run.reporter.as_ref().map(JobReporter::generation),
+            deliveries,
+            engine_task,
+        )
+        .await
     }
 
     /// Runs the agent once inside a trace-linked span and returns how the turn ended.
@@ -2637,7 +2693,7 @@ impl Turn {
         }
         let current = run.grants.current();
         let effective = run.doc.effective(&operation, &message.task);
-        let Some((model_url, model_key)) = current.model_named(
+        let Some(primary_grant) = current.model_grant_named(
             run.doc
                 .model_grants
                 .get(&effective.model)
@@ -2645,6 +2701,17 @@ impl Turn {
         ) else {
             return failed("the run holds no model grant".to_owned());
         };
+        if !primary_grant.allows_model(&effective.model) {
+            return failed(format!(
+                "requested model {} is not permitted by this gateway grant",
+                effective.model
+            ));
+        }
+        let (model_url, model_key, primary_gateway) = (
+            primary_grant.upstream,
+            primary_grant.token,
+            primary_grant.gateway,
+        );
         // Resolve attached memory stores dynamically on every turn from live grants,
         // never fixed at pool or session creation.
         let mem_mounts = match resolve_memory_mounts(&run.dirs.memory, &current.file) {
@@ -2700,9 +2767,10 @@ impl Turn {
                 budget: false,
             };
         }
-        if let Err(error) = self.place_deliveries(deliveries, &message.task.id).await {
-            return failed(error);
-        }
+        let placed = match self.place_deliveries(deliveries, &message.task.id).await {
+            Ok(placed) => placed,
+            Err(error) => return failed(error),
+        };
         let admission = Arc::new(DeliveryAdmission {
             reporter: run.reporter.clone(),
             deliveries: deliveries.to_vec(),
@@ -2732,19 +2800,41 @@ impl Turn {
         let control_source: Arc<dyn molecule_host::hooks::ControlSource> =
             Arc::new(control.clone());
         let http_handler = Arc::new(GrantHttpHandler::new(run.grants.clone()));
+        // Probe the member's remote swarm sandbox BEFORE building `code_mode`
+        // so remote sessions never silently mount blind local `/work`.
+        let swarm_sandbox = crate::swarm_sandbox::for_run(
+            run.grants.clone(),
+            run.reporter
+                .as_ref()
+                .map(|reporter| reporter.generation().to_owned()),
+        )
+        .await;
+        struct TunnelGuard(tokio_util::sync::CancellationToken);
+        impl Drop for TunnelGuard {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let tunnel_guard = TunnelGuard(tokio_util::sync::CancellationToken::new());
+        let _tunnel_task = swarm_sandbox
+            .as_ref()
+            .map(|member| member.spawn_tunnel(run.grants.clone(), tunnel_guard.0.clone()));
         let agent_env = run.agent_env(&mem_mounts);
-        let code_mode = (run.shared.registry.get("js").is_some() && run.doc.tools.bash.enabled())
-            .then(|| CodeModeContext {
-                registry: run.shared.registry.clone(),
-                work_dir: run.dirs.work.clone(),
-                extra_mounts: extra_mounts.clone(),
-                env: agent_env.clone(),
-                limits,
-                policy: policy.clone(),
-                control: control_source.clone(),
-                http_handler: http_handler.clone(),
-                workspace_alias: true,
-            });
+        let code_mode = code_mode_enabled(
+            run.shared.registry.get("js").is_some(),
+            swarm_sandbox.is_some(),
+        )
+        .then(|| CodeModeContext {
+            registry: run.shared.registry.clone(),
+            work_dir: run.dirs.work.clone(),
+            extra_mounts: extra_mounts.clone(),
+            env: agent_env.clone(),
+            limits,
+            policy: policy.clone(),
+            control: control_source.clone(),
+            http_handler: http_handler.clone(),
+            workspace_alias: true,
+        });
         let traceparent = run
             .spec
             .env
@@ -2819,7 +2909,11 @@ impl Turn {
             .shared
             .model_limits
             .resolve_context_window(
-                &run.shared.model_client,
+                if primary_gateway {
+                    &run.shared.gateway_model_client
+                } else {
+                    &run.shared.model_client
+                },
                 model_url.as_str(),
                 model_key.expose(),
                 &effective.model,
@@ -2880,14 +2974,30 @@ impl Turn {
                         fallbacks: &[String],
                         cooldowns: &Arc<ModelCooldowns>| {
             let primary = role == "primary";
+            let grant_name = run.doc.model_grants.get(alias).map(String::as_str);
+            let (role_url, role_key, gateway) = match current.model_grant_named(grant_name) {
+                Some(grant) => (grant.upstream, grant.token, grant.gateway),
+                None => (model_url, model_key, primary_gateway),
+            };
             let inner = ResilientOpenAiProvider::new(ProviderConfig {
-                client: run.shared.model_client.clone(),
-                upstream_base: model_url.as_str().to_owned(),
+                gateway,
+                client: if gateway {
+                    run.shared.gateway_model_client.clone()
+                } else {
+                    run.shared.model_client.clone()
+                },
+                upstream_base: role_url.as_str().to_owned(),
                 primary_model: alias.to_owned(),
-                api_key: model_key.expose().to_owned(),
+                api_key: role_key.expose().to_owned(),
                 org: run.org().to_owned(),
                 temperature: effective.temperature,
-                fallbacks: [(alias.to_owned(), fallbacks.to_vec())].into(),
+                // A gateway grant has no host-side fallback chain, even when an
+                // older grants file still carries one.
+                fallbacks: if gateway {
+                    BTreeMap::new()
+                } else {
+                    [(alias.to_owned(), fallbacks.to_vec())].into()
+                },
                 cooldowns: cooldowns.clone(),
                 model_limits: run.shared.model_limits.clone(),
                 primary_context_window: context_window,
@@ -2983,7 +3093,6 @@ impl Turn {
         }
         // A swarm member of a role in the swarm sandbox works in its own
         // container of the swarm's pod (roadmap #17).
-        let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
         if let Some(member) = &swarm_sandbox {
             config = config.remote_workspace(member.clone());
             run.mcp.set_turn_remote_workspace(Some(
@@ -3118,6 +3227,7 @@ impl Turn {
             self.publish_jobs(jobs).await;
         }
         let outcome = handle.join().await;
+        tunnel_guard.0.cancel();
         run.mcp.clear_turn_context();
         if !mem_mounts.is_empty() && !run.retired() {
             let _ = run.sync_memory().await;
@@ -3131,21 +3241,10 @@ impl Turn {
             tracing::warn!(%error, "syncing the member's workspace from its container failed");
         }
         if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
+            && !placed.is_empty()
             && let Some(jobs) = &run.jobs
         {
-            let placed: Vec<_> = deliveries
-                .iter()
-                .filter(|delivery| delivery.job.kind.is_native())
-                .map(
-                    |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
-                        id: delivery.id.clone(),
-                        native_id: delivery.job.native_id.clone(),
-                    },
-                )
-                .collect();
-            if !placed.is_empty() {
-                jobs.unplace(&placed, message.task.id.as_ref()).await;
-            }
+            jobs.unplace(&placed, message.task.id.as_ref()).await;
         }
         while let Ok(event) = events_rx.try_recv() {
             self.forward(event, turn_number).await;
@@ -3435,6 +3534,123 @@ fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -
         last_chunk: Some(true),
         metadata: None,
     })
+}
+
+/// Places current-generation native job deliveries into the session's live
+/// `SessionJobs` registry and returns the exact subset placed.
+///
+/// Only native jobs (`command`, `subagent`) owned by `runtime_generation` live
+/// in `SessionJobs`. Engine-owned kinds (`agent_call`, `swarm_*`,
+/// `session_alarm`), engine-owned durable remote commands (`generation ==
+/// ENGINE_GENERATION`), and terminal completions owed from an older runtime
+/// generation (`job.generation != runtime_generation`) are admitted directly
+/// from their durable snapshots and receipted via `DeliveryAdmission` (the
+/// engine settles non-current generations via `AckPath::Older`). Passing their
+/// `native_id` (e.g. `job-1`) into the current generation's registry would
+/// either fail with `names unknown job` or silently alias an unrelated job of
+/// the new generation.
+///
+/// Current-generation native jobs that are no longer in `SessionJobs` (for
+/// example after terminal-job eviction past `MAX_RETAINED_TERMINAL_JOBS` or an
+/// in-place restart under the same generation) are likewise admitted from
+/// their durable snapshot while still enforcing `placed_in` against duplicate
+/// placement in another task.
+async fn place_native_deliveries(
+    jobs: Option<&molecule_host::jobs::SessionJobs>,
+    run_session: Option<&daimyo_types::ids::SessionId>,
+    runtime_generation: Option<&str>,
+    deliveries: &[daimyo_types::jobs::JobDelivery],
+    engine_task: &daimyo_types::ids::TaskId,
+) -> Result<Vec<molecule_host::bindings::molecule::agent::types::JobDelivery>, String> {
+    let mut placed = Vec::new();
+    for delivery in deliveries {
+        if run_session != Some(&delivery.job.session) {
+            if let Some(jobs) = jobs {
+                jobs.unplace(&placed, engine_task.as_ref()).await;
+            }
+            return Err(format!(
+                "delivery {} belongs to session {}, not this run",
+                delivery.id, delivery.job.session
+            ));
+        }
+        if !delivery.job.kind.is_native() {
+            continue;
+        }
+        if delivery.job.generation == daimyo_types::jobs::ENGINE_GENERATION
+            || runtime_generation != Some(delivery.job.generation.as_str())
+        {
+            tracing::info!(
+                delivery_id = %delivery.id,
+                job_id = %delivery.job.id,
+                job_generation = %delivery.job.generation,
+                runtime_generation = ?runtime_generation,
+                native_id = %delivery.job.native_id,
+                "admitting non-current-generation native job delivery without SessionJobs placement"
+            );
+            continue;
+        }
+        let Some(jobs) = jobs else {
+            return Err(
+                "background job deliveries arrived on a run without session jobs".to_string(),
+            );
+        };
+        let native = molecule_host::bindings::molecule::agent::types::JobDelivery {
+            id: delivery.id.clone(),
+            native_id: delivery.job.native_id.clone(),
+        };
+        match jobs
+            .deliver(std::slice::from_ref(&native), engine_task.as_ref())
+            .await
+        {
+            Ok(_) => placed.push(native),
+            Err(error)
+                if error
+                    == format!(
+                        "delivery {} names unknown job {}",
+                        native.id, native.native_id
+                    ) =>
+            {
+                if let Some(prior) = jobs.placed_in(&delivery.id).await
+                    && prior != engine_task.as_ref()
+                {
+                    jobs.unplace(&placed, engine_task.as_ref()).await;
+                    return Err(format!(
+                        "delivery {} was already placed in task {prior}",
+                        delivery.id
+                    ));
+                }
+                tracing::warn!(
+                    delivery_id = %delivery.id,
+                    job_id = %delivery.job.id,
+                    generation = %delivery.job.generation,
+                    native_id = %delivery.job.native_id,
+                    "native job is absent from in-memory SessionJobs (evicted or runner restarted); admitting durable snapshot directly"
+                );
+            }
+            Err(error) => {
+                jobs.unplace(&placed, engine_task.as_ref()).await;
+                return Err(error);
+            }
+        }
+    }
+    Ok(placed)
+}
+
+/// Whether harness-side `code_mode` (`js.wasm`) mounts the local workspace.
+/// Decoupled from `tools.bash.enabled()`, and disabled when the run's files
+/// live in a remote sandbox so it never silently mounts blind local `/work`.
+fn code_mode_enabled(has_js: bool, has_remote_workspace: bool) -> bool {
+    has_js && !has_remote_workspace
+}
+
+#[cfg(test)]
+mod code_mode_tests {
+    #[test]
+    fn code_mode_is_decoupled_from_bash_and_refuses_blind_local_work_when_remote() {
+        assert!(super::code_mode_enabled(true, false));
+        assert!(!super::code_mode_enabled(false, false));
+        assert!(!super::code_mode_enabled(true, true));
+    }
 }
 
 #[cfg(test)]
@@ -4192,6 +4408,7 @@ mod tests {
         // 1) Both temperature = 0.0 and reasoning_effort = "high" arrive directly
         //    on the wire without spawning any loopback TCP proxy.
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: client.clone(),
             upstream_base: base_url.clone(),
             primary_model: "foundry/judge".to_owned(),
@@ -4220,6 +4437,7 @@ mod tests {
 
         // 2) temperature = None omits `temperature` on the wire.
         let direct = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client,
             upstream_base: base_url,
             primary_model: "foundry/judge".to_owned(),
@@ -4657,6 +4875,7 @@ mod tests {
                 max_concurrency: 4,
             },
             model_client: crate::model::build_model_client().unwrap(),
+            gateway_model_client: crate::model::build_gateway_model_client().unwrap(),
             git_client: molecule_cli::git::client().unwrap(),
             files_client: daimyo_sidecar::proxy::Clients::new(
                 daimyo_sidecar::proxy::tls_config(None).unwrap(),
@@ -4667,6 +4886,7 @@ mod tests {
             cooldowns: Default::default(),
             metrics: Arc::default(),
             memory_budget: None,
+            draining: Arc::default(),
         };
         let run = Arc::new(
             Run::new(
@@ -4800,5 +5020,536 @@ mod tests {
 
         run.retire().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn gateway_sandbox_tools_exclude_token_from_env_files_and_output() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use daimyo_types::grants::{GrantsFile, SecretString};
+        use molecule_host::hooks::ToolProvider as _;
+
+        const GATEWAY_TOKEN: &str = "gw-secret-token-tool-check-9911";
+        const API_TOKEN: &str = "tok-sandbox-api-only";
+
+        #[derive(Clone)]
+        struct FakeApiState {
+            work_dir: PathBuf,
+            agent_env: Vec<(String, String)>,
+            auths: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        async fn record_auth(state: &FakeApiState, headers: &http::HeaderMap) {
+            state.auths.lock().await.push(
+                headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            );
+        }
+
+        async fn exec_command(
+            State(state): State<FakeApiState>,
+            headers: http::HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::response::Response {
+            record_auth(&state, &headers).await;
+            let argv: Vec<String> = body["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect();
+            let path =
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+            let output = tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&state.work_dir)
+                .env_clear()
+                .envs(state.agent_env.iter().cloned())
+                .env("PATH", path)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut sse = String::new();
+            sse.push_str("data: ");
+            sse.push_str(&json!({"type": "stdout", "data": stdout}).to_string());
+            sse.push_str("\n\n");
+            if !stderr.is_empty() {
+                sse.push_str("data: ");
+                sse.push_str(&json!({"type": "stderr", "data": stderr}).to_string());
+                sse.push_str("\n\n");
+            }
+            sse.push_str("data: ");
+            sse.push_str(
+                &json!({
+                    "type": "exit",
+                    "exitCode": output.status.code(),
+                    "timedOut": false,
+                })
+                .to_string(),
+            );
+            sse.push_str("\n\n");
+            axum::response::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }
+
+        async fn read_file(
+            State(state): State<FakeApiState>,
+            headers: http::HeaderMap,
+        ) -> axum::response::Response {
+            record_auth(&state, &headers).await;
+            let bytes = std::fs::read(state.work_dir.join("note.txt")).unwrap();
+            axum::response::Response::builder()
+                .status(http::StatusCode::OK)
+                .body(axum::body::Body::from(bytes))
+                .unwrap()
+        }
+
+        let assert_no_secret = |label: &str, value: &str| {
+            assert!(
+                !value.contains(GATEWAY_TOKEN),
+                "{label} leaked gateway token: {value}"
+            );
+            assert!(
+                !value.to_ascii_lowercase().contains("bearer "),
+                "{label} leaked bearer header: {value}"
+            );
+        };
+
+        let (base, run, task_id) = task_run();
+        std::fs::write(run.dirs.work.join("note.txt"), b"sandbox-file-sentinel\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let file = GrantsFile::new(
+            daimyo_types::workload::Workload::Task(task_id),
+            vec![
+                IssuedGrant::Model {
+                    name: "gw".to_owned(),
+                    upstream: "http://gateway.test/v1".parse().unwrap(),
+                    token: SecretString::new(GATEWAY_TOKEN),
+                    fallbacks: BTreeMap::new(),
+                    gateway: true,
+                    models: vec!["tier/strong".to_owned()],
+                },
+                IssuedGrant::DaimyoApi {
+                    name: "daimyo_api".to_owned(),
+                    upstream: format!("http://{addr}/").parse().unwrap(),
+                    token: SecretString::new(API_TOKEN),
+                },
+            ],
+        )
+        .with_sandboxes(vec!["default".to_owned()]);
+        run.grants.replace(file);
+
+        let current = run.grants.current();
+        let model_grant = current.model_grant_named(Some("gw")).unwrap();
+        assert!(model_grant.gateway);
+        assert_eq!(model_grant.token.expose(), GATEWAY_TOKEN);
+
+        let agent_env = run.agent_env(&[]);
+        assert!(
+            agent_env
+                .iter()
+                .any(|(k, v)| k == "DAIMYO_WORKSPACE" && v == "/workspace"),
+            "agent_env must carry DAIMYO_WORKSPACE"
+        );
+        assert!(
+            agent_env.iter().any(|(k, v)| k == "HOME" && v == "/work"),
+            "agent_env must carry HOME"
+        );
+        for (k, v) in &agent_env {
+            assert_no_secret("agent_env key", k);
+            assert_no_secret("agent_env value", v);
+        }
+
+        let auths = Arc::new(Mutex::new(Vec::new()));
+        let state = FakeApiState {
+            work_dir: run.dirs.work.clone(),
+            agent_env,
+            auths: auths.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/v1/sandboxes/sbx-1/exec", post(exec_command))
+                .route("/v1/sandboxes/sbx-1/files/note.txt", get(read_file))
+                .with_state(state);
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tools = SharedMcpTools(run.mcp.clone());
+        let listed = tools.list().await.unwrap();
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.name == crate::sandbox::MCP_SANDBOX_EXEC)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.name == crate::sandbox::MCP_SANDBOX_READ_FILE)
+        );
+
+        let script = concat!(
+            "env; echo '---FILES---'; ",
+            "walk() { ",
+            "for p in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do ",
+            "[ -e \"$p\" ] || continue; ",
+            "[ -L \"$p\" ] && continue; ",
+            "if [ -d \"$p\" ]; then walk \"$p\"; ",
+            "elif [ -f \"$p\" ]; then ",
+            "echo \"FILE:$p\"; ",
+            "while IFS= read -r l || [ -n \"$l\" ]; do echo \"$l\"; done < \"$p\"; ",
+            "fi; ",
+            "done; ",
+            "}; walk .",
+        );
+        let exec_out = tools
+            .invoke_rich(
+                crate::sandbox::MCP_SANDBOX_EXEC.to_owned(),
+                json!({
+                    "sandboxId": "sbx-1",
+                    "command": ["/bin/sh", "-c", script],
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(!exec_out.is_error, "{}", exec_out.text);
+        assert!(exec_out.blocks.is_empty());
+        assert!(
+            exec_out.text.contains("\"exitCode\": 0"),
+            "{}",
+            exec_out.text
+        );
+        assert!(
+            exec_out.text.contains("DAIMYO_WORKSPACE=/workspace"),
+            "{}",
+            exec_out.text
+        );
+        assert!(
+            exec_out.text.contains("sandbox-file-sentinel"),
+            "{}",
+            exec_out.text
+        );
+        assert_no_secret("sandbox_exec text", &exec_out.text);
+        if let Some(structured) = &exec_out.structured_json {
+            assert_no_secret("sandbox_exec structured_json", structured);
+        }
+        if let Some(meta) = &exec_out.meta_json {
+            assert_no_secret("sandbox_exec meta_json", meta);
+        }
+
+        let read_out = tools
+            .invoke_rich(
+                crate::sandbox::MCP_SANDBOX_READ_FILE.to_owned(),
+                json!({
+                    "sandboxId": "sbx-1",
+                    "path": "note.txt",
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(!read_out.is_error, "{}", read_out.text);
+        assert!(read_out.blocks.is_empty());
+        assert!(
+            read_out.text.contains("sandbox-file-sentinel"),
+            "{}",
+            read_out.text
+        );
+        assert_no_secret("sandbox_read_file text", &read_out.text);
+        if let Some(structured) = &read_out.structured_json {
+            assert_no_secret("sandbox_read_file structured_json", structured);
+        }
+        if let Some(meta) = &read_out.meta_json {
+            assert_no_secret("sandbox_read_file meta_json", meta);
+        }
+
+        let seen_auths = auths.lock().await;
+        assert_eq!(seen_auths.len(), 2);
+        for auth in seen_auths.iter() {
+            assert_eq!(auth.as_deref(), Some("Bearer tok-sandbox-api-only"));
+        }
+        drop(seen_auths);
+
+        server.abort();
+        run.retire().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_delivery(
+        session: &daimyo_types::ids::SessionId,
+        generation: &str,
+        native_id: &str,
+        kind: daimyo_types::jobs::JobKind,
+    ) -> daimyo_types::jobs::JobDelivery {
+        let id = daimyo_types::jobs::scoped_job_id(session, generation, native_id);
+        let now = Utc::now();
+        daimyo_types::jobs::JobDelivery {
+            id: format!("del-{id}"),
+            job: daimyo_types::jobs::BackgroundJob {
+                id,
+                session: session.clone(),
+                generation: generation.to_owned(),
+                native_id: native_id.to_owned(),
+                revision: 2,
+                kind,
+                mode: None,
+                origin_task: "remote".to_owned(),
+                origin_turn: 1,
+                parent_tool_call_id: "tc-1".to_owned(),
+                parent_job_id: None,
+                label: "cmd".to_owned(),
+                state: daimyo_types::jobs::JobState::Succeeded,
+                created_at: now,
+                started_at: Some(now),
+                ended_at: Some(now),
+                command: Some("true".to_owned()),
+                cwd: Some("/work".to_owned()),
+                exit_code: Some(0),
+                summary: Some("exit 0".to_owned()),
+                result: None,
+                output_cursor: Some(0),
+                delivery_error: None,
+                output_snapshot: None,
+                child_task: None,
+            },
+        }
+    }
+
+    async fn insert_test_command(jobs: &molecule_host::jobs::SessionJobs) -> String {
+        jobs.insert_command_id(
+            jobs.allocate(),
+            molecule_host::jobs::CommandJob {
+                launch: molecule_host::bindings::molecule::agent::types::JobLaunch {
+                    disposition:
+                        molecule_host::bindings::molecule::agent::types::JobDisposition::Background,
+                    tool_call_id: "tc-live".to_owned(),
+                    label: "live".to_owned(),
+                    mode: molecule_host::bindings::molecule::agent::types::JobMode::Finite,
+                    name: String::new(),
+                    ready_log: String::new(),
+                },
+                label: "live".to_owned(),
+                command: "true".to_owned(),
+                cwd: "/work".to_owned(),
+                parent_native_id: None,
+            },
+            molecule_host::process::ChildProcess::finished(0),
+        )
+        .await
+        .expect("insert live command")
+    }
+
+    #[tokio::test]
+    async fn place_native_deliveries_skips_engine_and_stale_generation_jobs_without_aliasing() {
+        let session = daimyo_types::ids::SessionId::new("01MAVGZ0AADMCGX3KPPNZ32TVH").unwrap();
+        let old_gen = "01MAVHQ575YZT52WFJKDS4Z2AY";
+        let live_gen = "01MAVMJ0000000000000000000";
+        let task_1 = daimyo_types::ids::TaskId::new("01MAVMJSCQS8H0XW7GPG33FQNK").unwrap();
+        let task_2 = daimyo_types::ids::TaskId::new("01MAVMJD9N7NXKB3W53EHGR3V3").unwrap();
+
+        let engine_del = test_delivery(
+            &session,
+            daimyo_types::jobs::ENGINE_GENERATION,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let stale_del = test_delivery(
+            &session,
+            old_gen,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let live_del = test_delivery(
+            &session,
+            live_gen,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+
+        // Fresh/restarted pod with empty SessionJobs: reproduces the exact v291
+        // rollout error (`delivery del-job-...-engine-job-1 names unknown job job-1`
+        // and `delivery del-job-...-01MAVHQ...-job-1 names unknown job job-1`).
+        let empty_jobs = molecule_host::jobs::SessionJobs::new();
+        let placed = place_native_deliveries(
+            Some(&empty_jobs),
+            Some(&session),
+            Some(live_gen),
+            &[engine_del.clone(), stale_del.clone()],
+            &task_1,
+        )
+        .await
+        .expect("engine and prior-generation deliveries must not fail on empty SessionJobs");
+        assert!(placed.is_empty());
+
+        // Live pod that has its OWN `job-1`: neither `engine/job-1` nor
+        // `old_gen/job-1` may alias the live generation's `job-1`.
+        let live_jobs = molecule_host::jobs::SessionJobs::new();
+        assert_eq!(insert_test_command(&live_jobs).await, "job-1");
+        let placed = place_native_deliveries(
+            Some(&live_jobs),
+            Some(&session),
+            Some(live_gen),
+            &[engine_del.clone(), stale_del.clone(), live_del.clone()],
+            &task_1,
+        )
+        .await
+        .expect("places live delivery and skips non-current deliveries");
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].id, live_del.id);
+        assert_eq!(
+            live_jobs.placed_in(&live_del.id).await.as_deref(),
+            Some(task_1.as_str())
+        );
+        assert_eq!(live_jobs.placed_in(&engine_del.id).await, None);
+        assert_eq!(live_jobs.placed_in(&stale_del.id).await, None);
+
+        // A second task may still deliver the non-current items without
+        // colliding with `live_del`, while `live_del` remains fenced.
+        assert!(
+            place_native_deliveries(
+                Some(&live_jobs),
+                Some(&session),
+                Some(live_gen),
+                &[engine_del.clone(), stale_del.clone()],
+                &task_2,
+            )
+            .await
+            .is_ok()
+        );
+        let dup = place_native_deliveries(
+            Some(&live_jobs),
+            Some(&session),
+            Some(live_gen),
+            &[live_del],
+            &task_2,
+        )
+        .await
+        .unwrap_err();
+        assert!(dup.contains("already placed in task"), "{dup}");
+    }
+
+    #[tokio::test]
+    async fn place_native_deliveries_admits_missing_current_gen_job_and_enforces_fences() {
+        let session = daimyo_types::ids::SessionId::new("01MAVGZ0AADMCGX3KPPNZ32TVH").unwrap();
+        let other_session =
+            daimyo_types::ids::SessionId::new("01MAVGZ0AADMCGX3KPPNZ32TVJ").unwrap();
+        let live_gen = "01MAVMJ0000000000000000000";
+        let task_1 = daimyo_types::ids::TaskId::new("01MAVMJSCQS8H0XW7GPG33FQNK").unwrap();
+        let task_2 = daimyo_types::ids::TaskId::new("01MAVMJD9N7NXKB3W53EHGR3V3").unwrap();
+
+        let jobs = molecule_host::jobs::SessionJobs::new();
+        assert_eq!(insert_test_command(&jobs).await, "job-1");
+        let live_del = test_delivery(
+            &session,
+            live_gen,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let evicted_del = test_delivery(
+            &session,
+            live_gen,
+            "job-99",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let cross_session_del = test_delivery(
+            &other_session,
+            live_gen,
+            "job-2",
+            daimyo_types::jobs::JobKind::Command,
+        );
+
+        // Missing/evicted current-generation job is admitted directly rather
+        // than crashing the turn as agent_error.
+        let placed = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&evicted_del),
+            &task_1,
+        )
+        .await
+        .expect("evicted current-generation job must be admitted from durable snapshot");
+        assert!(placed.is_empty());
+
+        // Cross-session delivery is refused and rolls back earlier placements.
+        let err = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            &[live_del.clone(), cross_session_del],
+            &task_1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("belongs to session"), "{err}");
+        assert_eq!(
+            jobs.placed_in(&live_del.id).await,
+            None,
+            "failed batch must unplace earlier placements"
+        );
+
+        // Current-generation native delivery without SessionJobs still fails closed.
+        let no_jobs_err = place_native_deliveries(
+            None,
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&live_del),
+            &task_2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            no_jobs_err.contains("without session jobs"),
+            "{no_jobs_err}"
+        );
+
+        // Even after a terminal job is evicted past MAX_RETAINED_TERMINAL_JOBS,
+        // `placed_in` still refuses placing that delivery in a second task.
+        let placed = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&live_del),
+            &task_1,
+        )
+        .await
+        .expect("places live_del in task_1");
+        assert_eq!(placed.len(), 1);
+        for _ in 0..=molecule_host::jobs::MAX_RETAINED_TERMINAL_JOBS {
+            let _ = insert_test_command(&jobs).await;
+        }
+        for _ in 0..50 {
+            if jobs.get("job-1").await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            jobs.get("job-1").await.is_none(),
+            "job-1 should be evicted past MAX_RETAINED_TERMINAL_JOBS"
+        );
+        let evicted_dup = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&live_del),
+            &task_2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            evicted_dup.contains("already placed in task"),
+            "{evicted_dup}"
+        );
     }
 }

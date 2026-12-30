@@ -75,6 +75,11 @@ pub(crate) fn handle_json(addr: SocketAddr, boot_id: &str) -> Value {
 pub(crate) struct FakeRunner {
     /// The runner's boot id.
     boot_id: String,
+    /// Capabilities advertised in `RunInfo` (empty simulates a legacy runner).
+    capabilities: Vec<String>,
+    /// What `/healthz` reports as `gitRestrictions`; `None` is a runner
+    /// that predates the report.
+    git_restrictions: Arc<Mutex<Option<Vec<&'static str>>>>,
     /// When true, `POST /v1/runs` answers 503.
     full: bool,
     /// When set, `POST /v1/runs` answers 422 with this restore container.
@@ -111,6 +116,8 @@ impl Default for FakeRunner {
     fn default() -> Self {
         Self {
             boot_id: BOOT.to_owned(),
+            capabilities: Vec::new(),
+            git_restrictions: Arc::default(),
             full: false,
             missing: false,
             restore: None,
@@ -161,9 +168,25 @@ impl FakeRunner {
     async fn spawn_with(configure: impl FnOnce(&mut Self)) -> (Self, SocketAddr) {
         let mut fake = Self::default();
         configure(&mut fake);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        fake.serve("127.0.0.1:0".parse().unwrap()).await
+    }
+
+    /// Makes the runner report every Git write restriction and advertise the
+    /// `scoped-git-writes` capability, as a current runner does.
+    pub(crate) fn modern(&mut self) {
+        self.capabilities = vec![SCOPED_GIT_WRITES_CAPABILITY.to_owned()];
+        *self.git_restrictions.lock().unwrap() = Some(
+            daimyo_types::git_route::GitRestriction::ALL
+                .map(daimyo_types::git_route::GitRestriction::as_str)
+                .to_vec(),
+        );
+    }
+
+    async fn serve(self, bind: SocketAddr) -> (Self, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = axum::Router::new()
+            .route("/healthz", get(healthz))
             .route("/v1/runs", post(start_run))
             .route("/v1/runs/{workload}", get(get_run).delete(delete_run))
             .route(
@@ -172,11 +195,11 @@ impl FakeRunner {
             )
             .route("/v1/runs/{workload}/exec", post(exec))
             .route("/v1/runs/{workload}/inputs", post(inputs))
-            .with_state(fake.clone());
+            .with_state(self.clone());
         tokio::spawn(async move {
             axum::serve(listener, app).await.ok();
         });
-        (fake, addr)
+        (self, addr)
     }
 
     /// A backend over a pool resolving only to this fake.
@@ -231,6 +254,14 @@ impl FakeRunner {
     }
 }
 
+async fn healthz(State(fake): State<FakeRunner>) -> axum::Json<Value> {
+    let mut health = json!({"bootId": fake.boot_id, "agents": []});
+    if let Some(reported) = fake.git_restrictions.lock().unwrap().as_ref() {
+        health["gitRestrictions"] = json!(reported);
+    }
+    axum::Json(health)
+}
+
 async fn start_run(
     State(fake): State<FakeRunner>,
     headers: HeaderMap,
@@ -269,6 +300,7 @@ async fn start_run(
     let info = RunInfo {
         boot_id: fake.boot_id.clone(),
         path: format!("/a2a/{workload}/s3cr3t"),
+        capabilities: fake.capabilities.clone(),
     };
     *fake.grants.lock().unwrap() = grants;
     fake.runs.lock().unwrap().insert(workload, info.clone());
@@ -393,39 +425,36 @@ fn gone() -> Response {
 /// with its own answer. The v4 runner refuses every start with 409 and
 /// holds nothing; the v6 runner creates and holds runs.
 async fn fleet() -> (u16, SocketAddr) {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    bind_runner(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        StubMode::Missing,
-    )
-    .await;
-    assert!(
-        bind_runner(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            port,
-            StubMode::Good
-        )
-        .await,
-        "v6 runner binds"
-    );
+    let (port, v4, v6) = runner_listeners().await;
+    serve_runner(v4, stub_app(StubMode::Missing));
+    serve_runner(v6, stub_app(StubMode::Good));
     (
         port,
         SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
     )
 }
 
-/// Binds one stub runner on `host`:`port`; false when the stack refuses.
-async fn bind_runner(ip: std::net::IpAddr, port: u16, mode: StubMode) -> bool {
-    let Ok(listener) = tokio::net::TcpListener::bind((ip, port)).await else {
-        return false;
-    };
+/// The v4 and v6 `localhost` listeners of a two-runner fleet at one port. They
+/// stay open from the bind on, so no other test can take the port; a port that
+/// is already taken on v6 is given up for another.
+async fn runner_listeners() -> (u16, tokio::net::TcpListener, tokio::net::TcpListener) {
+    loop {
+        let v4 = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = v4.local_addr().unwrap().port();
+        match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            v6 => return (port, v4, v6.expect("v6 runner binds")),
+        }
+    }
+}
+
+/// Serves one stub runner on `listener`.
+fn serve_runner(listener: tokio::net::TcpListener, app: axum::Router) {
     tokio::spawn(async move {
-        axum::serve(listener, stub_app(mode)).await.ok();
+        axum::serve(listener, app).await.ok();
     });
-    true
 }
 
 /// What a stub runner does with a start.
@@ -685,24 +714,9 @@ async fn start_is_start_not_capacity_when_every_runner_misses_the_component() {
 async fn start_is_capacity_when_a_missing_refusal_mixes_with_a_full_runner() {
     // One runner is full, another lacks the component: capacity wins, it
     // is the signal the supervisors retry (§4.2).
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    bind_runner(
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        port,
-        StubMode::Missing,
-    )
-    .await;
-    assert!(
-        bind_runner(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            port,
-            StubMode::Full
-        )
-        .await,
-        "v6 runner binds"
-    );
+    let (port, v4, v6) = runner_listeners().await;
+    serve_runner(v4, stub_app(StubMode::Missing));
+    serve_runner(v6, stub_app(StubMode::Full));
     let backend = MoleculeBackend::new(MoleculeRunners::new(
         "localhost".to_owned(),
         port,
@@ -1109,31 +1123,24 @@ fn rendezvous_order_runners_stays_stable_across_ip_changes_when_named() {
 
 #[tokio::test]
 async fn discard_unrecorded_fans_out_across_runners_in_parallel() {
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
-    async fn slow_delete() -> StatusCode {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        StatusCode::NO_CONTENT
+    let (port, v4, v6) = runner_listeners().await;
+    let (arrivals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    for (runner, listener) in [("v4", v4), ("v6", v6)] {
+        let arrivals = arrivals.clone();
+        let delete = axum::routing::delete(move || {
+            let arrivals = arrivals.clone();
+            async move {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                arrivals.send((runner, release)).unwrap();
+                wait.await.unwrap();
+                StatusCode::NO_CONTENT
+            }
+        });
+        serve_runner(
+            listener,
+            axum::Router::new().route("/v1/runs/{workload}", delete),
+        );
     }
-
-    let app_v4 =
-        axum::Router::new().route("/v1/runs/{workload}", axum::routing::delete(slow_delete));
-    let app_v6 =
-        axum::Router::new().route("/v1/runs/{workload}", axum::routing::delete(slow_delete));
-    let l4 = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        axum::serve(l4, app_v4).await.ok();
-    });
-    let Ok(l6) = tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await else {
-        return;
-    };
-    tokio::spawn(async move {
-        axum::serve(l6, app_v6).await.ok();
-    });
 
     let backend = MoleculeBackend::new(MoleculeRunners::new(
         "localhost".to_owned(),
@@ -1141,14 +1148,227 @@ async fn discard_unrecorded_fans_out_across_runners_in_parallel() {
         TOKEN.to_owned(),
     ));
     let workload = Workload::Task(TaskId::new(TASK).unwrap());
-    let started = std::time::Instant::now();
-    backend
-        .discard_unrecorded("seven30-tasks", &workload)
+    // Discard tolerates transport failures. Require both requests before either
+    // responds and before the client's own timeout can permit a serial call.
+    let mut discard = std::pin::pin!(backend.discard_unrecorded("seven30-tasks", &workload));
+    let pair = async {
+        (
+            requests.recv().await.unwrap(),
+            requests.recv().await.unwrap(),
+        )
+    };
+    let ((first, a), (second, b)) = tokio::select! {
+        _ = &mut discard => panic!("discard returned before both deletes"),
+        result = tokio::time::timeout(STATUS_TIMEOUT / 2, pair) => result.expect("both deletes in flight"),
+    };
+    assert_ne!(first, second);
+    a.send(()).unwrap();
+    b.send(()).unwrap();
+    discard.await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_git_capability_is_probed_fail_closed_and_gates_replace_grants() {
+    let scoped = GrantsFile::new(
+        Workload::Task(TaskId::new(TASK).unwrap()),
+        vec![daimyo_types::grants::IssuedGrant::Git {
+            name: "git-write".to_owned(),
+            upstream: Url::parse("https://gitlab.example").unwrap(),
+            repo: "so/daimyo".to_owned(),
+            access: daimyo_types::crd::GitAccess::Write,
+            token: daimyo_types::grants::SecretString::new("tok"),
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+            allow_push_options: Some(false),
+        }],
+    );
+
+    // 1. Legacy runner (no capabilities): probe returns false and replace_grants refuses.
+    let (legacy, legacy_addr) = FakeRunner::spawn().await;
+    let legacy_backend = FakeRunner::backend(legacy_addr);
+    let (legacy_handle, _) = legacy_backend
+        .start(&spec(Runtime::Molecule))
         .await
         .unwrap();
-    let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(260),
-        "expected parallel discard across 2 runners (<260ms), took {elapsed:?}"
+        !legacy_backend
+            .sidecar_supports_scoped_git(&legacy_handle)
+            .await
+            .unwrap()
     );
+    let err = legacy_backend
+        .replace_grants(&legacy_handle, &scoped)
+        .await
+        .expect_err("legacy runner must refuse scoped git write grant");
+    assert!(
+        matches!(err, LaunchError::Handle(ref msg) if msg.contains(SCOPED_GIT_WRITES_CAPABILITY)),
+        "{err}"
+    );
+    assert!(legacy.grants_puts().is_empty());
+
+    // 2. Unrelated capability still fails closed.
+    let (other, other_addr) =
+        FakeRunner::spawn_with(|fake| fake.capabilities = vec!["other".to_owned()]).await;
+    let other_backend = FakeRunner::backend(other_addr);
+    let (other_handle, _) = other_backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    assert!(
+        !other_backend
+            .sidecar_supports_scoped_git(&other_handle)
+            .await
+            .unwrap()
+    );
+    assert!(
+        other_backend
+            .replace_grants(&other_handle, &scoped)
+            .await
+            .is_err()
+    );
+    assert!(other.grants_puts().is_empty());
+
+    // 3. Capable runner advertises scoped-git-writes: probe returns true and replace_grants succeeds.
+    let (capable, capable_addr) = FakeRunner::spawn_with(FakeRunner::modern).await;
+    let capable_backend = FakeRunner::backend(capable_addr);
+    let (capable_handle, _) = capable_backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .unwrap();
+    assert!(
+        capable_backend
+            .sidecar_supports_scoped_git(&capable_handle)
+            .await
+            .unwrap()
+    );
+    capable_backend
+        .replace_grants(&capable_handle, &scoped)
+        .await
+        .unwrap();
+    assert_eq!(capable.grants_puts().len(), 1);
+    assert_eq!(
+        capable_backend.read_grants(&capable_handle).await.unwrap(),
+        scoped
+    );
+
+    // 4. Restarted runner (boot id mismatch) fails closed without sending credentials.
+    let stale_handle = Handle(handle_json(capable_addr, RESTORED_BOOT));
+    let err = capable_backend
+        .sidecar_supports_scoped_git(&stale_handle)
+        .await
+        .expect_err("restarted runner must report run gone");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    let err = capable_backend
+        .replace_grants(&stale_handle, &scoped)
+        .await
+        .expect_err("restarted runner must refuse scoped git write grant");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    assert_eq!(capable.grants_puts().len(), 1);
+
+    // 5. Missing run (404) fails closed without sending credentials.
+    let missing_handle = Handle(json!({
+        "runtime": MOLECULE_RUNTIME,
+        "task": "01J9Z8GYB2M3N4P5Q6R7S8T9V1",
+        "runner": format!("http://{capable_addr}"),
+        "bootId": BOOT,
+        "url": format!("http://{capable_addr}/a2a/01J9Z8GYB2M3N4P5Q6R7S8T9V1/s3cr3t"),
+    }));
+    let err = capable_backend
+        .sidecar_supports_scoped_git(&missing_handle)
+        .await
+        .expect_err("missing run must report run gone");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    let err = capable_backend
+        .replace_grants(&missing_handle, &scoped)
+        .await
+        .expect_err("missing run must refuse scoped git write grant");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    assert_eq!(capable.grants_puts().len(), 1);
+}
+
+/// The launch grants of the deployed shape: write access without push
+/// options.
+fn restricted_spec(task: &str) -> LaunchSpec {
+    let mut spec = spec(Runtime::Molecule);
+    let task = TaskId::new(task).unwrap();
+    spec.target.workload = Workload::Task(task.clone());
+    spec.grants = GrantsFile::new(
+        Workload::Task(task),
+        vec![daimyo_types::grants::IssuedGrant::Git {
+            name: "repo".to_owned(),
+            upstream: Url::parse("http://forge.example/").unwrap(),
+            repo: "so/daimyo".to_owned(),
+            access: daimyo_types::crd::GitAccess::Write,
+            token: daimyo_types::grants::SecretString::new("bot-token"),
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+            allow_push_options: Some(false),
+        }],
+    );
+    spec
+}
+
+#[tokio::test]
+async fn restricted_grants_are_never_sent_to_a_runner_without_the_report() {
+    let (fake, addr) = FakeRunner::spawn_with(|fake| {
+        fake.capabilities = vec![SCOPED_GIT_WRITES_CAPABILITY.to_owned()];
+    })
+    .await;
+    let backend = FakeRunner::backend(addr);
+    // A runner from before the report, then one that enforces only refs.
+    for reported in [None, Some(vec!["refs"])] {
+        *fake.git_restrictions.lock().unwrap() = reported;
+        let error = backend.start(&restricted_spec(TASK)).await.unwrap_err();
+        assert!(
+            matches!(&error, LaunchError::GitRestrictionsUnsupported(detail)
+                if detail.ends_with("allowPushOptions")),
+            "{error}"
+        );
+        assert!(fake.starts().is_empty());
+    }
+
+    *fake.git_restrictions.lock().unwrap() = Some(vec!["allowPushOptions", "somethingNew"]);
+    let (handle, _) = backend.start(&restricted_spec(TASK)).await.unwrap();
+    assert_eq!(fake.starts().len(), 1);
+    backend
+        .replace_grants(&handle, &restricted_spec(TASK).grants)
+        .await
+        .unwrap();
+    assert_eq!(fake.grants_puts().len(), 1);
+
+    *fake.git_restrictions.lock().unwrap() = None;
+    let error = backend
+        .replace_grants(&handle, &restricted_spec(TASK).grants)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, LaunchError::GitRestrictionsUnsupported(_)),
+        "{error}"
+    );
+    assert_eq!(fake.grants_puts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_mixed_pool_launches_restricted_grants_only_on_the_reporting_runner() {
+    let (old, v4) = FakeRunner::spawn().await;
+    let mut new = FakeRunner::default();
+    new.modern();
+    *new.git_restrictions.lock().unwrap() = Some(vec!["allowPushOptions"]);
+    let (new, _) = new
+        .serve(SocketAddr::new(
+            std::net::Ipv6Addr::LOCALHOST.into(),
+            v4.port(),
+        ))
+        .await;
+    let backend = MoleculeBackend::new(MoleculeRunners::new(
+        "127.0.0.1,::1".to_owned(),
+        v4.port(),
+        TOKEN.to_owned(),
+    ));
+    // Several workloads, so rendezvous order puts each runner first.
+    for n in 0..8 {
+        let task = format!("01J9Z8GYB2M3N4P5Q6R7S8T9V{n}");
+        backend.start(&restricted_spec(&task)).await.unwrap();
+    }
+    assert!(old.starts().is_empty());
+    assert_eq!(new.starts().len(), 8);
 }

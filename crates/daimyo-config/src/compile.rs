@@ -27,6 +27,9 @@ use crate::harness::{self, HarnessImages};
 pub mod reason {
     /// The image reference is not pinned to a digest.
     pub const IMAGE_NOT_DIGEST: &str = "ImageNotDigest";
+    /// No molecule runner enforces a restriction the agent's Git write
+    /// grants set.
+    pub const GIT_RESTRICTION_UNSUPPORTED: &str = "GitRestrictionUnsupported";
     /// A JSON Schema does not compile.
     pub const SCHEMA_INVALID: &str = "SchemaInvalid";
     /// The pinned config bundle version does not exist.
@@ -1859,6 +1862,7 @@ mod tests {
             model: Some(ModelGrant {
                 models: vec!["moira/strong".to_owned()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,
@@ -3089,6 +3093,41 @@ mod tests {
             .await
             .expect("molecule agents support s3 grants");
         assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+    }
+
+    #[tokio::test]
+    async fn molecule_agent_accepts_tunnel_grant_and_refuses_kubernetes_grant() {
+        let mut spec = molecule_agent();
+        spec.grants.push(
+            serde_json::from_value(json!({
+                "name": "browser-tunnel",
+                "tunnel": {
+                    "url": "wss://desktop.example/api/tunnel",
+                    "auth": {"taskToken": {"audience": "deskplane"}}
+                }
+            }))
+            .unwrap(),
+        );
+        let compiled = compile_molecule(&spec)
+            .await
+            .expect("molecule agents support tunnel grants via swarm sandbox peer container");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+
+        let mut with_k8s = molecule_agent();
+        with_k8s.grants.push(
+            serde_json::from_value(json!({
+                "name": "kube",
+                "kubernetes": {"serviceAccount": "viewer"}
+            }))
+            .unwrap(),
+        );
+        let failure = compile_molecule(&with_k8s)
+            .await
+            .expect_err("kubernetes grants remain refused on molecule");
+        assert!(
+            has_reason(&failure, reason::HARNESS_UNSUPPORTED),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]

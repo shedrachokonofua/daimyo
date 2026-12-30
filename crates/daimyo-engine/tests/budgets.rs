@@ -290,6 +290,7 @@ impl BudgetHarness {
                 model: Some(ModelGrant {
                     models: vec!["claude-sonnet".to_owned()],
                     budget_usd: Some(1.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,

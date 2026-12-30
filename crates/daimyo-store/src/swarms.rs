@@ -10,6 +10,7 @@ use daimyo_types::ids::{OrgName, ProjectName, SwarmId, SwarmItemId};
 use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind, SwarmItemStatus, SwarmState};
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::sessions::SessionRow;
 use crate::store::{parse_enum, parse_id};
 
@@ -56,6 +57,14 @@ pub struct SwarmRow {
     pub ended_at: Option<DateTime<Utc>>,
     /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
     pub swarm_key: Option<String>,
+    /// Scheduling inputs explicitly set on this swarm.
+    pub priority: Option<i16>,
+    /// Which turns share a place in the line.
+    pub fairness_key: Option<String>,
+    /// Order within a priority.
+    pub order_key: Option<String>,
+    /// Declared sandbox class and roles, without the declaring principal.
+    pub sandbox: Option<Value>,
 }
 
 /// Sentinel stored in `swarms.ttl_s` for budget-only swarms with no time expiry.
@@ -112,6 +121,21 @@ impl SwarmRow {
     }
 }
 
+// Keep the projection next to its decoder for reads, locks and lists.
+macro_rules! select_swarm {
+    ($clause:literal) => {
+        concat!(
+            "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
+                budget_usd, member_turn_budget_usd, settled_spend_usd,
+                max_hops, max_members, max_concurrent_sessions, approvers,
+                metadata, seq, created_at, updated_at, ended_at, swarm_key,
+                priority, fairness_key, order_key, sandbox
+         FROM swarms ",
+            $clause
+        )
+    };
+}
+
 fn row_to_swarm(row: PgRow) -> Result<SwarmRow> {
     let state: String = row.get("state");
     Ok(SwarmRow {
@@ -135,6 +159,10 @@ fn row_to_swarm(row: PgRow) -> Result<SwarmRow> {
         updated_at: row.get("updated_at"),
         ended_at: row.get("ended_at"),
         swarm_key: row.get("swarm_key"),
+        priority: row.get("priority"),
+        fairness_key: row.get("fairness_key"),
+        order_key: row.get("order_key"),
+        sandbox: row.get("sandbox"),
     })
 }
 
@@ -343,8 +371,8 @@ pub async fn insert(conn: &mut PgConnection, swarm: &NewSwarm) -> Result<()> {
     .bind(swarm.max_hops)
     .bind(swarm.max_members)
     .bind(swarm.max_concurrent_sessions)
-    .bind(&swarm.approvers)
-    .bind(&swarm.metadata)
+    .bind(jsonb::texts(&swarm.approvers).as_ref())
+    .bind(jsonb::value(&swarm.metadata)?.as_ref())
     .bind(swarm.swarm_key.as_deref())
     .execute(conn)
     .await?;
@@ -353,49 +381,32 @@ pub async fn insert(conn: &mut PgConnection, swarm: &NewSwarm) -> Result<()> {
 
 /// Reads one swarm row.
 pub async fn get(conn: &mut PgConnection, id: &SwarmId) -> Result<Option<SwarmRow>> {
-    let row = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms WHERE id = $1",
-    )
-    .bind(id.as_str())
-    .fetch_optional(conn)
-    .await?;
+    let row = sqlx::query(select_swarm!("WHERE id = $1"))
+        .bind(id.as_str())
+        .fetch_optional(conn)
+        .await?;
     row.map(row_to_swarm).transpose()
 }
 
 /// Locks one swarm row (`FOR UPDATE`) and returns its current values.
 pub async fn lock(conn: &mut PgConnection, id: &SwarmId) -> Result<Option<SwarmRow>> {
-    let row = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id.as_str())
-    .fetch_optional(conn)
-    .await?;
+    let row = sqlx::query(select_swarm!("WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_str())
+        .fetch_optional(conn)
+        .await?;
     row.map(row_to_swarm).transpose()
 }
 
 /// Lists swarms newest first, filtered and paginated by keyset on `id`.
 pub async fn list(conn: &mut PgConnection, filter: &SwarmFilter<'_>) -> Result<Vec<SwarmRow>> {
-    let rows = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms
-         WHERE ($1::text IS NULL OR org_id = $1)
+    let rows = sqlx::query(select_swarm!(
+        "WHERE ($1::text IS NULL OR org_id = $1)
            AND ($2::text IS NULL OR project = $2)
            AND ($3::text IS NULL OR state = $3)
            AND ($4::text IS NULL OR id < $4)
            AND ($6::text IS NULL OR swarm_key = $6)
-         ORDER BY id DESC LIMIT $5",
-    )
+         ORDER BY id DESC LIMIT $5"
+    ))
     .bind(filter.org.map(OrgName::as_str))
     .bind(filter.project.map(ProjectName::as_str))
     .bind(filter.state.map(|s| s.as_str()))
@@ -484,17 +495,12 @@ pub async fn stays_open(conn: &mut PgConnection, id: &SwarmId) -> Result<bool> {
 /// Lists open swarms whose TTL deadline has passed. The TTL of a swarm with a
 /// turn that waits for its place is still to be moved.
 pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SwarmRow>> {
-    let rows = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms
-         WHERE state = 'open' AND ttl_s > 0 AND expires_at IS NOT NULL AND expires_at <= $1
+    let rows = sqlx::query(select_swarm!(
+        "WHERE state = 'open' AND ttl_s > 0 AND expires_at IS NOT NULL AND expires_at <= $1
            AND NOT EXISTS (SELECT FROM leases l JOIN tasks t ON t.id = l.holder_task_id
                            WHERE t.swarm_id = swarms.id AND l.begun_at IS NULL)
-         ORDER BY expires_at ASC LIMIT 64",
-    )
+         ORDER BY expires_at ASC LIMIT 64"
+    ))
     .bind(now)
     .fetch_all(conn)
     .await?;
@@ -530,16 +536,11 @@ pub async fn find_by_key_active(
     owner: &str,
     key: &str,
 ) -> Result<Option<SwarmRow>> {
-    let row = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms
-         WHERE org_id = $1 AND project = $2 AND owner = $3
+    let row = sqlx::query(select_swarm!(
+        "WHERE org_id = $1 AND project = $2 AND owner = $3
            AND swarm_key = $4 AND state <> 'closed'
-         LIMIT 1",
-    )
+         LIMIT 1"
+    ))
     .bind(org.as_str())
     .bind(project.as_str())
     .bind(owner)
@@ -557,16 +558,11 @@ pub async fn find_by_key_active_in_project(
     project: &ProjectName,
     key: &str,
 ) -> Result<Option<SwarmRow>> {
-    let row = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms
-         WHERE org_id = $1 AND project = $2
+    let row = sqlx::query(select_swarm!(
+        "WHERE org_id = $1 AND project = $2
            AND swarm_key = $3 AND state <> 'closed'
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    ))
     .bind(org.as_str())
     .bind(project.as_str())
     .bind(key)
@@ -583,16 +579,11 @@ pub async fn find_by_key_latest(
     owner: &str,
     key: &str,
 ) -> Result<Option<SwarmRow>> {
-    let row = sqlx::query(
-        "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
-                budget_usd, member_turn_budget_usd, settled_spend_usd,
-                max_hops, max_members, max_concurrent_sessions, approvers,
-                metadata, seq, created_at, updated_at, ended_at, swarm_key
-         FROM swarms
-         WHERE org_id = $1 AND project = $2 AND owner = $3
+    let row = sqlx::query(select_swarm!(
+        "WHERE org_id = $1 AND project = $2 AND owner = $3
            AND swarm_key = $4
-         ORDER BY created_at DESC, id DESC LIMIT 1",
-    )
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    ))
     .bind(org.as_str())
     .bind(project.as_str())
     .bind(owner)
@@ -734,6 +725,7 @@ pub async fn append_event(
         entity: "swarm",
         id: swarm.to_string(),
     })?;
+    let payload = jsonb::value(&payload)?;
     let row = sqlx::query!(
         "INSERT INTO swarm_events (swarm_id, seq, org_id, kind, actor, author_kind, author_principal, payload) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -745,7 +737,7 @@ pub async fn append_event(
         actor,
         author_kind.as_str(),
         author_principal,
-        payload,
+        payload.as_ref(),
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -777,7 +769,7 @@ pub async fn append_event(
                 "payload": row.payload,
             }),
         );
-        let ce_val = serde_json::to_value(&ce).expect("CloudEvent serializes");
+        let ce_val = jsonb::encode(&ce)?;
         let subject = swarm_subject(org, project, swarm);
         sqlx::query!(
             "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
@@ -963,7 +955,7 @@ pub async fn insert_item(conn: &mut PgConnection, item: &NewSwarmItem) -> Result
          created_by, blocked_by, wake_on_unblock, metadata, input, result_schema, item_key, item_group) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(&item.title).bind(&item.description).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(&item.metadata).bind(&item.input).bind(&item.result_schema).bind(&item.item_key).bind(&item.item_group)
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(jsonb::text(&item.title).as_ref()).bind(jsonb::text(&item.description).as_ref()).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(jsonb::value(&item.metadata)?.as_ref()).bind(jsonb::value_opt(item.input.as_ref())?.as_deref()).bind(jsonb::value_opt(item.result_schema.as_ref())?.as_deref()).bind(&item.item_key).bind(&item.item_group)
     .fetch_one(conn)
     .await?;
     board_row(&row)
@@ -1127,7 +1119,7 @@ pub async fn patch_item_cas(
             updated_at = now() \
          WHERE swarm_id = $1 AND id = $2 AND version = $3 \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(swarm.as_str()).bind(id.as_str()).bind(expected_version).bind(patch.title.as_deref()).bind(patch.description.as_deref()).bind(patch.status.map(|s| s.as_str())).bind(set_assignee).bind(assignee_val).bind(set_lease).bind(lease_val).bind(patch.blocked_by.as_deref()).bind(patch.wake_on_unblock).bind(set_result).bind(result_val).bind(patch.metadata.as_ref())
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(swarm.as_str()).bind(id.as_str()).bind(expected_version).bind(jsonb::text_opt(patch.title.as_deref()).as_deref()).bind(jsonb::text_opt(patch.description.as_deref()).as_deref()).bind(patch.status.map(|s| s.as_str())).bind(set_assignee).bind(assignee_val).bind(set_lease).bind(lease_val).bind(patch.blocked_by.as_deref()).bind(patch.wake_on_unblock).bind(set_result).bind(jsonb::value_opt(result_val)?.as_deref()).bind(jsonb::value_opt(patch.metadata.as_ref())?.as_deref())
     .fetch_optional(conn)
     .await?;
     row.map(|row| board_row(&row)).transpose()
@@ -1178,7 +1170,7 @@ pub async fn all_item_edges(
     swarm: &SwarmId,
 ) -> Result<Vec<(String, Vec<String>, SwarmItemStatus)>> {
     let rows = sqlx::query!(
-        "SELECT id, blocked_by, status FROM swarm_items WHERE swarm_id = $1",
+        "SELECT id, blocked_by, status FROM board_items WHERE swarm_id = $1",
         swarm.as_str()
     )
     .fetch_all(conn)

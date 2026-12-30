@@ -133,6 +133,13 @@ spec:
                           - read
                           - write
                           type: string
+                        allowPushOptions:
+                          description: |-
+                            Whether Git push options (`push-options` capability on
+                            `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+                            `true`; set to `false` to refuse pushes requesting `push-options`.
+                          nullable: true
+                          type: boolean
                         expectedOldSha:
                           description: |-
                             Optional exact old commit SHA required on compare-and-update pushes for
@@ -536,6 +543,14 @@ spec:
                           format: double
                           nullable: true
                           type: number
+                        gateway:
+                          description: |-
+                            Use the server-configured model gateway instead of LiteLLM.
+
+                            When true, the host authenticates with a Daimyo task token carrying an
+                            `allowance` claim, sends one request per logical model call without
+                            retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                          type: boolean
                         models:
                           description: Models the key may call.
                           items:
@@ -1184,6 +1199,8 @@ spec:
                                   - call
                                 - required:
                                   - requestApproval
+                                - required:
+                                  - withdrawApproval
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -1635,6 +1652,10 @@ spec:
                                         description: CEL for the turn input; the triggering event's payload when absent.
                                         nullable: true
                                         type: string
+                                      item:
+                                        description: CEL for the board item this member serves. Empty means no link.
+                                        nullable: true
+                                        type: string
                                       operation:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
@@ -1819,6 +1840,25 @@ spec:
                                     required:
                                     - group
                                     type: object
+                                  withdrawApproval:
+                                    description: Take back a question this instance no longer needs answered.
+                                    properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: The original request's correlation key (CEL after `=`).
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - key
+                                    type: object
                                 type: object
                               type: array
                             params:
@@ -1861,6 +1901,13 @@ spec:
                                       - read
                                       - write
                                       type: string
+                                    allowPushOptions:
+                                      description: |-
+                                        Whether Git push options (`push-options` capability on
+                                        `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+                                        `true`; set to `false` to refuse pushes requesting `push-options`.
+                                      nullable: true
+                                      type: boolean
                                     expectedOldSha:
                                       description: |-
                                         Optional exact old commit SHA required on compare-and-update pushes for
@@ -2264,6 +2311,14 @@ spec:
                                       format: double
                                       nullable: true
                                       type: number
+                                    gateway:
+                                      description: |-
+                                        Use the server-configured model gateway instead of LiteLLM.
+
+                                        When true, the host authenticates with a Daimyo task token carrying an
+                                        `allowance` claim, sends one request per logical model call without
+                                        retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                                      type: boolean
                                     models:
                                       description: Models the key may call.
                                       items:
@@ -2533,6 +2588,13 @@ spec:
                                             - read
                                             - write
                                             type: string
+                                          allowPushOptions:
+                                            description: |-
+                                              Whether Git push options (`push-options` capability on
+                                              `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+                                              `true`; set to `false` to refuse pushes requesting `push-options`.
+                                            nullable: true
+                                            type: boolean
                                           expectedOldSha:
                                             description: |-
                                               Optional exact old commit SHA required on compare-and-update pushes for
@@ -2936,6 +2998,14 @@ spec:
                                             format: double
                                             nullable: true
                                             type: number
+                                          gateway:
+                                            description: |-
+                                              Use the server-configured model gateway instead of LiteLLM.
+
+                                              When true, the host authenticates with a Daimyo task token carrying an
+                                              `allowance` claim, sends one request per logical model call without
+                                              retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                                            type: boolean
                                           models:
                                             description: Models the key may call.
                                             items:
@@ -3098,6 +3168,8 @@ spec:
                                   - call
                                 - required:
                                   - requestApproval
+                                - required:
+                                  - withdrawApproval
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -3549,6 +3621,10 @@ spec:
                                         description: CEL for the turn input; the triggering event's payload when absent.
                                         nullable: true
                                         type: string
+                                      item:
+                                        description: CEL for the board item this member serves. Empty means no link.
+                                        nullable: true
+                                        type: string
                                       operation:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
@@ -3733,6 +3809,25 @@ spec:
                                     required:
                                     - group
                                     type: object
+                                  withdrawApproval:
+                                    description: Take back a question this instance no longer needs answered.
+                                    properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: The original request's correlation key (CEL after `=`).
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - key
+                                    type: object
                                 type: object
                               type: array
                             messages:
@@ -3796,6 +3891,8 @@ spec:
                                         - call
                                       - required:
                                         - requestApproval
+                                      - required:
+                                        - withdrawApproval
                                       properties:
                                         acquireLease:
                                           description: Acquire a lease (#16).
@@ -4247,6 +4344,10 @@ spec:
                                               description: CEL for the turn input; the triggering event's payload when absent.
                                               nullable: true
                                               type: string
+                                            item:
+                                              description: CEL for the board item this member serves. Empty means no link.
+                                              nullable: true
+                                              type: string
                                             operation:
                                               description: Operation; the state's operation when absent.
                                               nullable: true
@@ -4431,6 +4532,25 @@ spec:
                                           required:
                                           - group
                                           type: object
+                                        withdrawApproval:
+                                          description: Take back a question this instance no longer needs answered.
+                                          properties:
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
+                                            key:
+                                              description: The original request's correlation key (CEL after `=`).
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
+                                              type: string
+                                          required:
+                                          - key
+                                          type: object
                                       type: object
                                     type: array
                                   assign:
@@ -4563,6 +4683,10 @@ spec:
                                 after:
                                   description: How long after entry.
                                   pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                awaitsItem:
+                                  description: CEL over data for the board item whose serving turns pause this deadline.
+                                  nullable: true
                                   type: string
                                 to:
                                   description: The state entered when it fires.
@@ -4763,6 +4887,14 @@ spec:
                     message:
                       description: Human-readable message.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        The `metadata.generation` this condition was computed from. Only
+                        conditions that name their generation carry it: on an `Agent`,
+                        `Compiled` does.
+                      format: int64
+                      nullable: true
+                      type: integer
                     reason:
                       description: Machine-readable reason, e.g. `ImageNotDigest`.
                       type: string

@@ -2195,3 +2195,150 @@ async fn call_token_is_es256_signed_and_refused_by_daimyo_subject_exchange() {
         Err(AuthError::PurposeBound)
     ));
 }
+
+#[tokio::test]
+async fn allowance_token_matches_gateway_verifier_contract_and_rejects_invalid_caps() {
+    let (signer, issuer, _auth) = exchange_parties();
+    let now = Utc::now();
+    let token_exp = now + TimeDelta::hours(8);
+    let allowance_exp = u64::try_from((now + TimeDelta::hours(48)).timestamp()).unwrap();
+    let session = SessionId::generate();
+    let mut claims = delegated_claims(
+        Workload::Session(session.clone()),
+        "gateway-audience",
+        token_exp,
+    );
+    claims.swarm = None;
+
+    let allowance = crate::AllowanceClaim {
+        id: format!("daimyo:seven30:session:{session}:models"),
+        cap: crate::AllowanceCap {
+            unit: crate::AllowanceUnit::Usd,
+            amount: 12.5,
+        },
+        exp: allowance_exp,
+        domain: "daimyo".to_owned(),
+    };
+
+    let token = issuer
+        .issue_with_allowance(claims.clone(), allowance.clone())
+        .await
+        .unwrap();
+
+    // Protected header contract: ES256, non-empty kid, no embedded key headers.
+    let header_b64 = token.split('.').next().unwrap();
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .unwrap();
+    let header: Value = serde_json::from_slice(&header_bytes).unwrap();
+    assert_eq!(header["alg"], "ES256");
+    assert!(header["kid"].as_str().is_some_and(|kid| !kid.is_empty()));
+    for forbidden in ["jwk", "jku", "x5c", "x5u"] {
+        assert!(
+            header.get(forbidden).is_none(),
+            "forbidden header {forbidden}"
+        );
+    }
+
+    // Verify signature and payload claims matching daimyo-task-claims.json and authenticator.ts.
+    let key = signer.public_jwk(&org()).unwrap();
+    let verified = jwt::verify_es256(
+        &token,
+        &key,
+        &["gateway-audience".to_owned()],
+        Some("https://daimyo.example/orgs/seven30"),
+    )
+    .unwrap();
+    assert_eq!(
+        verified["sub"].as_str().unwrap(),
+        format!("session:seven30/marrow/marrow/{session}")
+    );
+    assert_eq!(verified["org"], "seven30");
+    assert_eq!(verified["project"], "marrow");
+    assert_eq!(verified["agent"], "marrow");
+    assert_eq!(verified["run"], session.as_str());
+    assert!(verified["revision"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        verified["operation"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(verified["trust"], "external");
+    assert!(verified["trigger"]["kind"].is_string());
+    assert!(verified["trigger"]["by"].is_string());
+    assert_eq!(
+        verified["act"],
+        json!({
+            "sub": "task:seven30/marrow/caller/01J0",
+            "act": { "sub": "user:shdrch", "act": null },
+        })
+    );
+    assert!(verified.get("swarm_id").is_none());
+    assert!(verified.get("swarm_alias").is_none());
+    assert!(verified.get("purpose").is_none());
+    assert_eq!(
+        verified["exp"].as_u64().unwrap(),
+        u64::try_from(token_exp.timestamp()).unwrap()
+    );
+    assert_eq!(
+        verified["allowance"],
+        json!({
+            "id": allowance.id,
+            "cap": { "unit": "usd", "amount": 12.5 },
+            "exp": allowance_exp,
+            "domain": "daimyo",
+        })
+    );
+
+    // Non-gateway tokens omit the allowance claim completely.
+    let plain = issuer.issue(claims.clone()).await.unwrap();
+    let plain_claims = jwt::unverified_claims(&plain).unwrap();
+    assert!(plain_claims.get("allowance").is_none());
+
+    // Invalid allowance shapes fail closed before signing.
+    for bad in [
+        crate::AllowanceClaim {
+            id: String::new(),
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            domain: String::new(),
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: 0.0,
+            },
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: -1.0,
+            },
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: f64::NAN,
+            },
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: f64::INFINITY,
+            },
+            ..allowance.clone()
+        },
+    ] {
+        assert!(
+            issuer
+                .issue_with_allowance(claims.clone(), bad)
+                .await
+                .is_err()
+        );
+    }
+}

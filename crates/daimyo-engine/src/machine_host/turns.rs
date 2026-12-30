@@ -49,6 +49,7 @@ pub(super) async fn run_turn(
     principal: &Principal,
     row: &sessions::SessionRow,
     input: &Value,
+    item: Option<&str>,
     arrival: Arrival,
     key: &str,
     operation: Option<&OperationName>,
@@ -82,7 +83,7 @@ pub(super) async fn run_turn(
             }
             // The turn ended before the steer landed: it becomes the next turn.
         }
-        crate::session::queue_turn_inner(
+        let turn = crate::session::queue_turn_inner(
             deps,
             &mut sp,
             principal,
@@ -107,7 +108,16 @@ pub(super) async fn run_turn(
                 context,
             }),
         )
-        .await
+        .await?;
+        if let Some(item) = item
+            && !daimyo_store::machine_wait::link_serving_turn(&mut sp, turn.task.id.as_str(), item)
+                .await
+                .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("runTurn.item must be assigned to this swarm member"));
+        }
+        Ok(turn)
     }
     .await;
     match result {
@@ -126,6 +136,7 @@ pub(super) async fn settle_turn(
     conn: &mut PgConnection,
     instance: &InstanceRow,
     row: &mut sessions::SessionRow,
+    arrival: Arrival,
     key: &str,
     turn: Result<TurnView, Problem>,
     out: &mut Pumped,
@@ -150,6 +161,19 @@ pub(super) async fn settle_turn(
                 .detail
                 .clone()
                 .unwrap_or_else(|| format!("{:?}", problem.kind));
+            // A refused steer while the main turn is still running must never
+            // emit `turnEnded` — doing so tears down the active state and
+            // orphans the real turn.
+            if arrival == Arrival::Steer && instance.turn_task.is_some() {
+                warn!(
+                    instance = %instance.id,
+                    %key,
+                    turn_task = ?instance.turn_task,
+                    detail,
+                    "machine steer refused while main turn is active; keeping active turn"
+                );
+                return Ok(());
+            }
             turn_refused(conn, instance, key, &detail).await
         }
     }
@@ -259,6 +283,21 @@ pub(super) async fn turn_ended(
     {
         return Ok(());
     }
+    // Apply any unstarted queue wait before delivering turnEnded or pumping.
+    if let Some(moved) = machines::apply_unstarted_queue_wait(conn, instance_id, task)
+        .await
+        .map_err(unavailable)?
+        && let Some(new_due_at) = moved.due_at
+        && moved.waited_secs > 0
+    {
+        tracing::info!(
+            instance = %instance.id,
+            state = %moved.state,
+            waitedSecs = moved.waited_secs,
+            dueAt = %new_due_at,
+            "machine state deadline moved"
+        );
+    }
     if instance.status == "active"
         && state == "failed"
         && retry_launch(deps, conn, &instance, task).await?
@@ -268,6 +307,15 @@ pub(super) async fn turn_ended(
     let mut payload = json!({"outcome": state, "result": result, "taskId": task});
     if let Some(error) = turn_error(turn) {
         payload["error"] = json!(error);
+    }
+    if let Some(queue) = machines::task_queue_info(conn, task)
+        .await
+        .map_err(unavailable)?
+    {
+        payload["queue"] = json!({
+            "started": queue.started,
+            "waitedSecs": queue.waited_secs,
+        });
     }
     deliver(
         conn,
@@ -287,6 +335,9 @@ pub(super) async fn turn_ended(
             .await
             .map_err(unavailable)?;
     }
+    machines::record_visit_turn_started(conn, instance_id, task)
+        .await
+        .map_err(unavailable)?;
     machines::set_turn_task(conn, instance_id, None)
         .await
         .map_err(unavailable)?;
@@ -325,6 +376,7 @@ async fn retry_launch(
         return Ok(true);
     }
     let Effect::RunTurn {
+        item,
         retry: Some(policy),
         input,
         model,
@@ -384,6 +436,7 @@ async fn retry_launch(
         &principal,
         &row,
         &input,
+        item.as_deref(),
         Arrival::Queue,
         &retry_key,
         Some(&op),

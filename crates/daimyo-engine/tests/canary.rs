@@ -302,6 +302,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
                 model: Some(ModelGrant {
                     models: vec!["marrow-author".to_owned()],
                     budget_usd: Some(5.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,

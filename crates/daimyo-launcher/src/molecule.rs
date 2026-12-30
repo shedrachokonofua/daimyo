@@ -12,10 +12,13 @@
 //! liveness, `finish` tears down. Liveness is pinned to one runner instance
 //! by the handle's runner address and boot id (D-M10).
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use daimyo_types::git_route::{GitRestriction, RunnerGitSupport, restriction_names};
 use daimyo_types::grants::GrantsFile;
 use daimyo_types::workload::Workload;
 use serde::{Deserialize, Serialize};
@@ -31,6 +34,10 @@ use crate::spec::LaunchSpec;
 /// session file routes dispatch on (contract "Handle").
 pub const MOLECULE_RUNTIME: &str = "molecule";
 
+/// Capability token advertised by runners that enforce scoped Git write
+/// grants (`refs`, `expectedOldSha`, `fastForwardOnly`, `allowPushOptions`).
+pub const SCOPED_GIT_WRITES_CAPABILITY: &str = "scoped-git-writes";
+
 /// Connecting to a runner is cluster-local; longer means the pod is gone.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// `POST /v1/runs` may restore a workspace or a journal chain (download
@@ -38,6 +45,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Liveness, teardown and grants calls answer from the runner's memory.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one read of the pool's support reports serves admission.
+const SUPPORT_TTL: Duration = Duration::from_secs(5);
 /// The runner fetches the presigned inputs into the workspace before a
 /// turn; the kata backend's live-input exec gets the same bound.
 const INPUTS_TIMEOUT: Duration = Duration::from_secs(315);
@@ -62,6 +71,8 @@ pub struct MoleculeRunners {
     /// The shared client. Only the connect timeout lives here; every call
     /// sets its own timeout.
     http: reqwest::Client,
+    /// The last [`Self::git_support`] read, shared by every clone.
+    support: Arc<tokio::sync::Mutex<Option<(Instant, RunnerGitSupport)>>>,
 }
 
 impl std::fmt::Debug for MoleculeRunners {
@@ -86,6 +97,7 @@ impl MoleculeRunners {
                 .connect_timeout(CONNECT_TIMEOUT)
                 .build()
                 .expect("reqwest client builds"),
+            support: Arc::default(),
         }
     }
 
@@ -195,6 +207,29 @@ impl MoleculeRunners {
         } else {
             Err(status_error(response).await)
         }
+    }
+
+    /// What each live runner reports it enforces, at most
+    /// [`SUPPORT_TTL`] old: admission and agent readiness ask on every call.
+    /// A launch never reads this; it asks the runner it is about to use.
+    pub async fn git_support(&self) -> RunnerGitSupport {
+        let mut cached = self.support.lock().await;
+        if let Some((read, support)) = cached.as_ref()
+            && read.elapsed() < SUPPORT_TTL
+        {
+            return support.clone();
+        }
+        let runners = self.resolve_runners().await.unwrap_or_default();
+        let support = RunnerGitSupport(
+            futures_util::future::join_all(runners.iter().map(|runner| self.health(&runner.base)))
+                .await
+                .into_iter()
+                .filter_map(Result::ok)
+                .map(|health| health.reported())
+                .collect(),
+        );
+        *cached = Some((Instant::now(), support.clone()));
+        support
     }
 
     /// The base URL a resolved runner address serves.
@@ -563,7 +598,8 @@ pub enum RunnerError {
     BadBody(String),
 }
 
-/// What a runner answers for a created or found run (`{"bootId","path"}`).
+/// What a runner answers for a created or found run
+/// (`{"bootId","path","capabilities":[...]}`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunInfo {
@@ -572,6 +608,19 @@ pub struct RunInfo {
     pub boot_id: String,
     /// The run's A2A capability path, `/a2a/<workload>/<secret>`.
     pub path: String,
+    /// Capabilities advertised by this runner process (empty on legacy
+    /// runners that predate capability advertisement).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl RunInfo {
+    /// Whether this runner advertises `scoped-git-writes` enforcement.
+    pub fn supports_scoped_git(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|cap| cap == SCOPED_GIT_WRITES_CAPABILITY)
+    }
 }
 
 /// The runner process's unauthenticated health response.
@@ -580,6 +629,25 @@ pub struct RunInfo {
 pub struct RunnerHealth {
     /// A new id for each runner process.
     pub boot_id: String,
+    /// The Git write restrictions this runner enforces, as grant field
+    /// names. A runner that does not report enforces none.
+    #[serde(default)]
+    pub git_restrictions: Vec<String>,
+}
+
+impl RunnerHealth {
+    /// The restrictions this runner reports, those this release knows.
+    pub fn reported(&self) -> BTreeSet<GitRestriction> {
+        self.git_restrictions
+            .iter()
+            .filter_map(|name| GitRestriction::parse(name))
+            .collect()
+    }
+
+    /// The restrictions in `required` this runner does not report.
+    pub fn missing(&self, required: &BTreeSet<GitRestriction>) -> BTreeSet<GitRestriction> {
+        required.difference(&self.reported()).copied().collect()
+    }
 }
 
 /// What a runner's exec answers: the sidecar command's exit and output.
@@ -863,6 +931,23 @@ impl MoleculeBackend {
         Self { runners }
     }
 
+    /// The restrictions in `required` the run's own runner does not report.
+    async fn unsupported_restrictions(
+        &self,
+        handle: &MoleculeHandle,
+        required: &BTreeSet<GitRestriction>,
+    ) -> Result<BTreeSet<GitRestriction>, LaunchError> {
+        let health = self
+            .runners
+            .health(&handle.runner_url()?)
+            .await
+            .map_err(|error| LaunchError::Molecule(error.to_string()))?;
+        if health.boot_id != handle.boot_id {
+            return Err(gone(&handle.task));
+        }
+        Ok(health.missing(required))
+    }
+
     /// True when `handle` points to a raw ephemeral Pod IP that failed to
     /// connect or timed out AND the configured runner pool currently resolves
     /// to a non-empty set of live runners that no longer contains that IP.
@@ -904,9 +989,43 @@ impl Backend for MoleculeBackend {
         rendezvous_order_runners(workload, &mut runners);
         let mut refusals = Vec::new();
         let mut missing = Vec::new();
+        // Restricted grants go only to a runner that reports every
+        // restriction they set: an older runner would ignore the fields it
+        // does not know and push unrestricted.
+        let required = spec.grants.git_restrictions();
+        let mut unsupported = BTreeSet::new();
         for runner in runners {
+            let mut checked_boot = None;
+            if !required.is_empty() {
+                match self.runners.health(&runner.base).await {
+                    Ok(health) => {
+                        let lacking = health.missing(&required);
+                        if !lacking.is_empty() {
+                            unsupported.extend(lacking);
+                            continue;
+                        }
+                        checked_boot = Some(health.boot_id);
+                    }
+                    Err(error) => {
+                        refusals.push(format!("{}: {error}", runner.identity));
+                        continue;
+                    }
+                }
+            }
             match self.runners.start_run(&runner.base, spec).await {
                 Ok(info) => {
+                    // The runner process was replaced between its report and
+                    // the launch: nothing vouches for the one that answered.
+                    if checked_boot.is_some_and(|boot| boot != info.boot_id) {
+                        if let Err(error) = self.runners.delete_run(&runner.base, workload).await {
+                            tracing::warn!(workload_id = workload, runner = %runner.identity, %error,
+                                "could not delete a restricted run after a runner restart");
+                        }
+                        return Err(LaunchError::Capacity(format!(
+                            "{}: the runner restarted during a restricted launch",
+                            runner.identity
+                        )));
+                    }
                     let url = format!("{}{}", runner.runner_str, info.path);
                     if !info.path.starts_with('/') {
                         return Err(LaunchError::Start {
@@ -926,6 +1045,16 @@ impl Backend for MoleculeBackend {
                         url,
                     };
                     let url = handle.a2a_url()?;
+                    if !required.is_empty() {
+                        tracing::info!(
+                            agent = %spec.target.agent,
+                            workload_kind = spec.target.workload.kind().as_str(),
+                            workload_id = workload,
+                            runner = %runner.identity,
+                            restrictions = %restriction_names(&required),
+                            "restricted git grant admitted"
+                        );
+                    }
                     return Ok((handle.to_handle(), url));
                 }
                 Err(RunnerError::Full(detail)) => {
@@ -957,7 +1086,12 @@ impl Backend for MoleculeBackend {
         }
         // Capacity wins over a missing component when any runner was full
         // or unreachable: a place may exist once it drains (§4.2).
-        if missing.is_empty() || !refusals.is_empty() {
+        if missing.is_empty() && refusals.is_empty() && !unsupported.is_empty() {
+            Err(LaunchError::GitRestrictionsUnsupported(format!(
+                "no molecule runner enforces the git write restriction(s): {}",
+                restriction_names(&unsupported)
+            )))
+        } else if missing.is_empty() || !refusals.is_empty() {
             let refused: Vec<String> = refusals.into_iter().chain(missing).collect();
             Err(LaunchError::Capacity(format!(
                 "every molecule runner refused the launch or was unreachable: {}",
@@ -1069,13 +1203,24 @@ impl Backend for MoleculeBackend {
         handle: &Handle,
         grants: &GrantsFile,
     ) -> Result<(), LaunchError> {
-        if grants.has_scoped_git_write() {
-            return Err(LaunchError::Molecule(
-                "scoped git write grants are unsupported on molecule runtime".to_owned(),
+        if grants.has_scoped_git_write() && !self.sidecar_supports_scoped_git(handle).await? {
+            return Err(LaunchError::Handle(
+                "molecule runner does not advertise scoped-git-writes".to_owned(),
             ));
         }
         let handle = MoleculeHandle::from_json(&handle.0)?;
         let base = handle.runner_url()?;
+        let required = grants.git_restrictions();
+        if !required.is_empty() {
+            let lacking = self.unsupported_restrictions(&handle, &required).await?;
+            if !lacking.is_empty() {
+                return Err(LaunchError::GitRestrictionsUnsupported(format!(
+                    "the molecule runner of this run does not enforce the git write \
+                     restriction(s): {}",
+                    restriction_names(&lacking)
+                )));
+            }
+        }
         self.runners
             .replace_grants(&base, &handle.task, grants)
             .await
@@ -1086,8 +1231,18 @@ impl Backend for MoleculeBackend {
             })
     }
 
-    async fn sidecar_supports_scoped_git(&self, _handle: &Handle) -> Result<bool, LaunchError> {
-        Ok(false)
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        let handle = MoleculeHandle::from_json(&handle.0)?;
+        let base = handle.runner_url()?;
+        match self.runners.get_run(&base, &handle.task).await {
+            Ok(info) if info.boot_id == handle.boot_id => Ok(info.supports_scoped_git()),
+            Ok(_) | Err(RunnerError::NotFound(_)) => Err(gone(&handle.task)),
+            Err(error) => Err(LaunchError::Molecule(error.to_string())),
+        }
+    }
+
+    async fn molecule_git_support(&self) -> RunnerGitSupport {
+        self.runners.git_support().await
     }
 
     async fn fetch_inputs(&self, handle: &Handle, files: &Value) -> Result<(), LaunchError> {

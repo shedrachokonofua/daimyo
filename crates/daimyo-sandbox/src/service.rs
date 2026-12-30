@@ -34,9 +34,11 @@ use crate::manifest;
 #[cfg(test)]
 mod kata_exec_tests;
 mod swarm_launch;
+#[cfg(test)]
+mod swarm_launch_tests;
 mod swarm_sandbox;
 mod swarm_sandbox_vfs;
-pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, container_count};
+pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, SwarmTunnelRequest, container_count};
 
 /// How long an exec runs unless the caller asks for less (S3).
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -299,6 +301,14 @@ pub enum ExecEvent {
         #[serde(rename = "timedOut")]
         timed_out: bool,
     },
+}
+
+/// The `grants` a compiled revision declares.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevisionGrants {
+    #[serde(default)]
+    grants: Vec<daimyo_types::crd::GrantSpec>,
 }
 
 /// The `calls` and `sandboxes` a compiled revision permits (§7.4 rule 2).
@@ -882,6 +892,7 @@ impl SandboxService {
         let image = resolve_image(&class, req.image.as_deref())?;
         let ttl = self.clamp_ttl(principal, req.ttl, &class, &mut tx).await?;
         self.enforce_quota(&mut tx, org).await?;
+        let launch_remote_browser = self.workload_has_remote_browser(&mut tx, principal).await?;
 
         let expires_at = Utc::now() + ttl;
         let (owner_kind, owner) = owner_of(principal);
@@ -933,6 +944,7 @@ impl SandboxService {
                 env: &launch_env,
                 nix: launch_nix,
                 runtime_class: launch_runtime_class.as_deref(),
+                remote_browser: launch_remote_browser,
                 swarm_pod: None,
             };
             let result = match service.backend.launch(&req).await {
@@ -1029,6 +1041,9 @@ impl SandboxService {
                 .await?;
         }
         let pods = self.pods(principal.org());
+        // Wrap in `timeout -k 5` so expiration kills the process group instead
+        // of only detaching the exec stream.
+        req.command = crate::exec::bounded_argv(req.command, timeout);
         let result =
             crate::exec::exec(target(&pods, &row), &req, &hidden_env, stdin, timeout).await;
         self.on_pod(&row, result).await
@@ -1135,6 +1150,47 @@ impl SandboxService {
         }
     }
 
+    /// Reports whether the compiled revision `revision` declares a remote
+    /// browser grant.
+    pub(super) async fn revision_has_remote_browser(
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        agent: &str,
+        revision: &str,
+    ) -> Result<bool> {
+        let Some(row) = daimyo_store::revisions::get(conn, org.as_str(), agent, revision).await?
+        else {
+            return Ok(false);
+        };
+        let declared: RevisionGrants = serde_json::from_value(row.compiled).unwrap_or_default();
+        Ok(manifest::has_remote_browser_grant(&declared.grants))
+    }
+
+    /// Reports whether `principal` holds a remote browser grant, honoring any
+    /// narrowed `effective_grants` stored for the workload.
+    async fn workload_has_remote_browser(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        principal: &Principal,
+    ) -> Result<bool> {
+        let Principal::Workload {
+            org,
+            agent,
+            revision,
+            workload,
+            ..
+        } = principal
+        else {
+            return Ok(false);
+        };
+        if let Some(state) = daimyo_store::grant_state::get_workload(conn, workload).await?
+            && let Some(grants) = state.effective_grants
+        {
+            return Ok(manifest::has_remote_browser_grant(&grants));
+        }
+        Self::revision_has_remote_browser(conn, org, agent.as_str(), revision.as_str()).await
+    }
+
     /// The `calls` and `sandboxes` a workload principal's revision permits (§7.4).
     async fn task_context(&self, principal: &Principal) -> Result<AuthzContext> {
         let Principal::Workload {
@@ -1187,7 +1243,18 @@ impl SandboxService {
 
     /// Refuses once the org's non-deleted sandboxes reach its quota (S6).
     async fn enforce_quota(&self, conn: &mut sqlx::PgConnection, org: &OrgName) -> Result<()> {
-        let count = sandboxes::count_active_by_org(conn, org).await?;
+        self.enforce_quota_excluding(conn, org, None).await
+    }
+
+    /// Like [`Self::enforce_quota`], excluding `exclude_sandbox_id` so a queued
+    /// swarm pod launch never counts against itself.
+    async fn enforce_quota_excluding(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        exclude_sandbox_id: Option<&str>,
+    ) -> Result<()> {
+        let count = sandboxes::count_active_by_org_excluding(conn, org, exclude_sandbox_id).await?;
         let quotas: Quotas = daimyo_store::orgs::get(conn, org.as_str())
             .await?
             .and_then(|row| {
@@ -1581,16 +1648,22 @@ impl SandboxService {
     ///
     /// Checked for every `ready` sandbox, and for each `creating` one older than
     /// twice a launch's start timeout (its replica died mid-create; a live launch
-    /// is never that old). Each org's pods are listed once.
+    /// is never that old). Each org's pods are listed once. A `creating` sandbox
+    /// with a recorded swarm pod start is skipped however old it is: it may wait
+    /// with no pod, and only its launch task knows whether one was created.
     /// [`SandboxService::task_reaper`] runs this on every pass.
     pub async fn reconcile_lost(&self) -> Result<usize> {
         let creating_before =
             Utc::now() - TimeDelta::seconds(2 * self.launch_timeout.as_secs() as i64);
         let mut tx = self.store.engine_tx().await?;
         let candidates = sandboxes::list_unreconciled(&mut tx, creating_before).await?;
+        let launching = daimyo_store::workspace_queue::launching(&mut tx).await?;
         drop(tx);
         let mut by_org: BTreeMap<String, Vec<SandboxRow>> = BTreeMap::new();
         for row in candidates {
+            if row.state == SandboxState::Creating && launching.contains(&row.id) {
+                continue;
+            }
             by_org.entry(row.org_id.clone()).or_default().push(row);
         }
         let mut lost = 0;

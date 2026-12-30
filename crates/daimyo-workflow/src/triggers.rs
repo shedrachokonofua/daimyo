@@ -24,7 +24,7 @@ use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
 use chrono::Utc;
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::workflow_trigger_batches::{self, EnqueueTriggerBatch};
-use daimyo_store::{agents, idempotency, orgs, trigger_failures, workflows};
+use daimyo_store::{idempotency, orgs, trigger_failures};
 use daimyo_types::crd::{
     AgentSpec, MAX_BATCH_MAX_EVENTS, TriggerOverlap, WorkflowSpec, WorkflowTrigger,
 };
@@ -51,7 +51,7 @@ use crate::view::StartWorkflow;
 const POLL: Duration = Duration::from_millis(500);
 /// Most messages one consumer fetch returns.
 const BATCH: usize = 32;
-/// How long a fetch waits for a full batch.
+/// How long a pull on an empty stream waits for a message.
 const FETCH_WAIT: Duration = Duration::from_secs(1);
 /// No cap: JetStream drops a message past it without a word.
 const MAX_DELIVER: i64 = -1;
@@ -116,6 +116,7 @@ pub struct TriggerConsumer {
     authz: Arc<dyn AuthzSource>,
     nats: daimyo_events::NatsRouter,
     backstop: Duration,
+    fetch_wait: Duration,
     ack_wait: Duration,
 }
 
@@ -131,6 +132,7 @@ impl TriggerConsumer {
             authz,
             nats,
             backstop: Duration::from_secs(5),
+            fetch_wait: FETCH_WAIT,
             ack_wait: ACK_WAIT,
         }
     }
@@ -138,6 +140,13 @@ impl TriggerConsumer {
     /// Sets the interval for refreshing the org inventory, not NATS pulls.
     pub fn with_backstop(mut self, backstop: Duration) -> Self {
         self.backstop = backstop;
+        self
+    }
+
+    /// Bounds the wait for messages on each empty pull, independently of
+    /// the deadline to acknowledge a message already delivered.
+    pub fn with_fetch_wait(mut self, fetch_wait: Duration) -> Self {
+        self.fetch_wait = fetch_wait;
         self
     }
 
@@ -416,7 +425,7 @@ impl TriggerConsumer {
         let Ok(mut batch) = consumer
             .fetch()
             .max_messages(BATCH)
-            .expires(FETCH_WAIT)
+            .expires(self.fetch_wait)
             .messages()
             .await
         else {
@@ -532,37 +541,36 @@ impl TriggerConsumer {
     /// A failure is never an empty set: an event no trigger matches is
     /// acknowledged and gone.
     async fn load_triggers(&self, org: &OrgName) -> daimyo_store::Result<LoadedTriggers> {
-        let mut tx = self.deps.store.engine_tx().await?;
-        let agent_rows = agents::list(&mut tx, org.as_str()).await?;
-        let workflow_rows = workflows::list_by_org(&mut tx, org.as_str()).await?;
-        let machine_rows = daimyo_store::machine_triggers::active(&mut tx, org.as_str()).await?;
-        drop(tx);
+        // Most definitions have no event triggers. Read only those that do,
+        // preserving each kind's name order and full typed spec validation.
+        let mut conn = self.deps.store.engine_conn().await?;
+        let sources = sqlx::query_as::<_, (bool, String, Value)>(
+            "SELECT true, name, spec FROM agents
+             WHERE org_id = $1 AND spec->'triggers'->0 IS NOT NULL
+             UNION ALL
+             SELECT false, name, spec FROM workflows
+             WHERE org_id = $1 AND spec->'triggers'->0 IS NOT NULL
+             ORDER BY name",
+        )
+        .bind(org.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+        let machines = daimyo_store::machine_triggers::active(&mut conn, org.as_str()).await?;
+        drop(conn);
         let mut loaded = LoadedTriggers {
-            machines: machine_rows,
+            machines,
             ..LoadedTriggers::default()
         };
-        for row in agent_rows {
-            let Ok(spec) = serde_json::from_value::<AgentSpec>(row.spec) else {
-                continue;
-            };
-            if spec.triggers.is_empty() {
-                continue;
+        for (is_agent, name, spec) in sources {
+            if is_agent {
+                if let (Ok(agent), Ok(spec)) =
+                    (name.parse(), serde_json::from_value::<AgentSpec>(spec))
+                {
+                    loaded.agents.push((agent, spec.project, spec.triggers));
+                }
+            } else if let Ok(spec) = serde_json::from_value::<WorkflowSpec>(spec) {
+                loaded.workflows.push((name, spec.project, spec.triggers));
             }
-            let Ok(agent) = row.name.parse::<AgentName>() else {
-                continue;
-            };
-            loaded.agents.push((agent, spec.project, spec.triggers));
-        }
-        for row in workflow_rows {
-            let Ok(spec) = serde_json::from_value::<WorkflowSpec>(row.spec) else {
-                continue;
-            };
-            if spec.triggers.is_empty() {
-                continue;
-            }
-            loaded
-                .workflows
-                .push((row.name, spec.project, spec.triggers));
         }
         Ok(loaded)
     }

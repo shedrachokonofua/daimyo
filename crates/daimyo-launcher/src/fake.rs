@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use daimyo_a2a::testing::EchoAgent;
 use daimyo_types::command_task::{COMMAND_RESULT_MAX_BYTES, CommandTaskOutcome, CommandTaskSpec};
+use daimyo_types::git_route::RunnerGitSupport;
 use daimyo_types::grants::{GrantsFile, SecretBinding};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -54,6 +55,8 @@ pub struct FakeBackend {
     /// When `true`, simulates a legacy sidecar that does NOT advertise
     /// `scoped-git-writes` enforcement (§8.6, 1.5).
     legacy_sidecar: bool,
+    /// What the simulated molecule runners report they enforce.
+    molecule_git: RunnerGitSupport,
 }
 
 impl FakeBackend {
@@ -76,6 +79,7 @@ impl FakeBackend {
             snapshots: Mutex::new(BTreeMap::new()),
             snapshot_owners: Mutex::new(BTreeMap::new()),
             legacy_sidecar: false,
+            molecule_git: RunnerGitSupport::default(),
         }
     }
 
@@ -83,6 +87,12 @@ impl FakeBackend {
     /// `scoped-git-writes` enforcement (§8.6, 1.5).
     pub fn with_legacy_sidecar(mut self) -> Self {
         self.legacy_sidecar = true;
+        self
+    }
+
+    /// Simulates molecule runners that report `support`.
+    pub fn with_molecule_git_support(mut self, support: RunnerGitSupport) -> Self {
+        self.molecule_git = support;
         self
     }
 
@@ -201,6 +211,10 @@ impl Backend for FakeBackend {
             .expect("fake backend lock")
             .remove(&workload.to_string());
         Ok(())
+    }
+
+    async fn molecule_git_support(&self) -> RunnerGitSupport {
+        self.molecule_git.clone()
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {

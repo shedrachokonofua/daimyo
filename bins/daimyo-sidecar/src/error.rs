@@ -86,6 +86,9 @@ pub enum Error {
     /// The workspace archive would exceed the 5 GiB cap (§17).
     #[error("workspace archive exceeds the 5 GiB cap")]
     TooLarge,
+    /// Multiple model grants share the loopback model port and at least one uses gateway mode.
+    #[error("ambiguous model grants on model proxy port: {0}")]
+    AmbiguousModelGrants(String),
     /// A tar entry or link target would leave the restore directory.
     #[error("tar entry {entry} escapes the destination: {source}")]
     PathEscape {
@@ -103,6 +106,9 @@ pub enum Error {
     /// A `read-result` or `hold` command-task helper invocation failed.
     #[error("read-result: {0}")]
     ResultCapture(String),
+    /// A `tunnel` subcommand invocation failed.
+    #[error("tunnel: {0}")]
+    Tunnel(String),
     /// The conformance kit's canned call results were not a JSON object.
     #[error("the conformance call results are not a JSON object: {source}")]
     CallResults {

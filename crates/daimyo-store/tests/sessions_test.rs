@@ -309,6 +309,42 @@ async fn session_crud_round_trips() {
 }
 
 #[tokio::test]
+async fn hot_claim_takes_the_oldest_eligible_session_without_waiting() {
+    let (url, mut conn) = fresh_conn().await;
+    // IDs need not follow creation order. Hold the oldest row on another connection.
+    let locked = "01JA0EXK2CHVARG90P8QW3S7D1";
+    let excluded = "01JA0EXK2CHVARG90P8QW3S7D2";
+    let next = "01JA0EXK2CHVARG90P8QW3S7D4";
+    let last = "01JA0EXK2CHVARG90P8QW3S7D3";
+    for id in [locked, excluded, next, last] {
+        sessions::insert(&mut conn, &new_session(id, "seven30"))
+            .await
+            .unwrap();
+    }
+    let mut peer = PgConnection::connect(&url).await.unwrap();
+    let mut hold = peer.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(locked)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let until = Utc::now() + ChronoDuration::minutes(2);
+    let claimed = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sessions::claim_hot(&mut conn, "engine", until, 1, &[excluded]),
+    )
+    .await
+    .expect("skip the locked row")
+    .unwrap();
+    assert_eq!(claimed[0], next);
+    hold.rollback().await.unwrap();
+    let reclaimed = sessions::claim_hot(&mut conn, "peer", until, 1, &[])
+        .await
+        .unwrap();
+    assert_eq!(reclaimed[0], locked);
+}
+
+#[tokio::test]
 async fn hot_lease_claim_renew_release_and_idle() {
     let (_url, mut conn) = fresh_conn().await;
     let first = "01JA0EXK2CHVARG90P8QW3S7D5";
@@ -336,9 +372,12 @@ async fn hot_lease_claim_renew_release_and_idle() {
     )
     .await
     .expect("claim");
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].id, first);
-    assert_eq!(claimed[0].lease_owner.as_deref(), Some("engine-1"));
+    assert_eq!(claimed, [first]);
+    let row = sessions::get(&mut conn, &first.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.lease_owner.as_deref(), Some("engine-1"));
 
     // A live lease blocks a second claim.
     let again = sessions::claim_hot(

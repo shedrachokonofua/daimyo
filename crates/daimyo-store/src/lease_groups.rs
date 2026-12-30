@@ -23,13 +23,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use daimyo_kernel::lease::{DEFAULT_PRIORITY, Waiter, places};
 use daimyo_types::crd::{LeaseGroup, LeaseLifetime};
-use daimyo_types::events::{CloudEvent, PLACE_V1};
-use daimyo_types::ids::TaskId;
+use daimyo_types::events::{
+    CloudEvent, PLACE_V1, TASK_STATE_V1, TaskSubjectKind, source, task_subject,
+};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
+use daimyo_types::task::{FailureReason, TaskState};
 use sqlx::postgres::PgConnection;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::leases::LeaseRow;
 use crate::log_wake::{notify_task, notify_work};
+use crate::tasks::{self, TaskPatch};
 
 /// The work topic that tells the filler a place may be free or wanted.
 pub const WAKE_TOPIC: &str = "lease-groups";
@@ -81,6 +85,7 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
         Option<String>,
         Option<String>,
         Option<bool>,
+        Option<bool>,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT t.org_id, t.task_mode = 'command',
@@ -88,14 +93,19 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                  WHERE o.org_id = t.org_id AND g.value->>'lifetime' = 'turn'
                    AND g.value->'projects' ? t.project
                  ORDER BY g.key LIMIT 1),
-                l.scope_id, l.status, l.begun_at IS NOT NULL
+                l.scope_id, l.status, l.begun_at IS NOT NULL,
+                (l.priority, l.fairness_key, l.order_key) = (
+                    coalesce(t.priority, s.priority),
+                    coalesce(nullif(t.fairness_key, ''), nullif(s.fairness_key, '')),
+                    coalesce(t.order_key, s.order_key))
          FROM tasks t LEFT JOIN leases l ON l.holder_task_id = t.id
+         LEFT JOIN swarms s ON s.id = t.swarm_id
          WHERE t.id = $1 AND t.ended_at IS NULL",
     )
     .bind(task.as_str())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((org, command, group, stands_in, status, begun)) = row else {
+    let Some((org, command, group, stands_in, status, begun, current)) = row else {
         return Ok(Standing::Go);
     };
     if command || begun == Some(true) {
@@ -108,7 +118,19 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
             join(conn, &org, &group, task).await?;
             Ok(Standing::Wait)
         }
+        // Only a complete task/swarm rank can compare equal. SQL NULL keeps
+        // inherited fields on the locked path, including late workflow links.
+        (Some(group), Some(prior), Some("waiting")) if group == prior && current == Some(true) => {
+            Ok(Standing::Wait)
+        }
         (Some(group), Some(_), _) => {
+            // Lock the task row before reading its rank so a concurrent
+            // `set_rank(Task)` cannot commit between `ranks()` and the update
+            // and be overwritten with a stale priority.
+            sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
+                .bind(task.as_str())
+                .fetch_optional(&mut *conn)
+                .await?;
             // Its group, and what ranks it, may have changed since it joined:
             // a workflow names the task of a step after it was admitted.
             let rank = ranks(conn, &[task.to_string()])
@@ -116,14 +138,15 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                 .remove(task.as_str())
                 .unwrap_or_else(|| Rank::unset(task.as_str()));
             let moved = sqlx::query(
-                "UPDATE leases SET scope_id = $2, resource = $2, priority = $3, fairness_key = $4
+                "UPDATE leases SET scope_id = $2, resource = $2, priority = $3, fairness_key = $4, order_key = $5
                  WHERE holder_task_id = $1 AND status = 'waiting'
-                   AND (scope_id, priority, fairness_key) IS DISTINCT FROM ($2, $3, $4)",
+                   AND (scope_id, priority, fairness_key, order_key) IS DISTINCT FROM ($2, $3, $4, $5)",
             )
             .bind(task.as_str())
             .bind(&group)
             .bind(rank.priority)
             .bind(rank.key)
+            .bind(rank.order_key)
             .execute(&mut *conn)
             .await?;
             if moved.rows_affected() > 0 {
@@ -137,15 +160,19 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
 /// Puts a turn in line. The lock on the task makes its end wait or be seen: a
 /// place added beside the end would outlive the turn, and nothing removes it.
 async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE")
+        .bind(task.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
     let rank = ranks(conn, &[task.to_string()])
         .await?
         .remove(task.as_str())
         .unwrap_or_else(|| Rank::unset(task.as_str()));
     sqlx::query(
         "INSERT INTO leases (id, org_id, scope_kind, scope_id, resource, mode, holder_instance,
-             holder_task_id, holder_name, release_on, status, priority, fairness_key, since)
+             holder_task_id, holder_name, release_on, status, priority, fairness_key, since, order_key)
          SELECT 'turn:' || t.id, $2, 'group', $3, $3, 'capacity', 'task:' || t.id, t.id, 'turn',
-             'turn', 'waiting', $4, $5, COALESCE($6, now())
+             'turn', 'waiting', $4, $5, COALESCE($6, now()), $7
          FROM tasks t WHERE t.id = $1 AND t.ended_at IS NULL FOR UPDATE
          ON CONFLICT DO NOTHING",
     )
@@ -155,29 +182,253 @@ async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) ->
     .bind(rank.priority)
     .bind(rank.key)
     .bind(rank.since)
+    .bind(rank.order_key)
     .execute(&mut *conn)
     .await?;
     notify_work(conn, WAKE_TOPIC).await
 }
 
-/// Starts the clocks of a turn that has its place: what it waited is added
-/// to its own deadline, to its session's lifetime, to the timeout of the
-/// workflow step it runs for, and to its swarm's lifetime as far as nothing
-/// else of the swarm ran meanwhile.
-async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
-    let Some((from, session, swarm)) =
-        sqlx::query_as::<_, (DateTime<Utc>, Option<String>, Option<String>)>(
-            "SELECT l.created_at, t.session_id, t.swarm_id
-             FROM leases l JOIN tasks t ON t.id = l.holder_task_id
-             WHERE l.holder_task_id = $1 AND l.begun_at IS NULL",
-        )
+/// Upper bound on persisted `tasks.execution_budget_secs` so Postgres interval
+/// conversion stays exact and never overflows (100 years).
+pub const MAX_EXECUTION_BUDGET_SECS: i64 = 100 * 365 * 86_400;
+
+/// Records a session turn's immutable operation execution budget in seconds,
+/// separate from its submission-time `tasks.deadline`.
+pub async fn set_task_execution_budget(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    budget_secs: i64,
+) -> Result<()> {
+    sqlx::query("UPDATE tasks SET execution_budget_secs = $2 WHERE id = $1")
         .bind(task.as_str())
-        .fetch_optional(&mut *conn)
-        .await?
+        .bind(budget_secs.clamp(0, MAX_EXECUTION_BUDGET_SECS))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Returns `Some(parent_deadline)` when `task` is a non-background child whose
+/// caller's deadline has already passed (`parent.deadline <= now()`).
+pub async fn parent_deadline_passed(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.deadline
+         FROM tasks t
+         JOIN tasks p ON p.id = t.parent_task_id
+         WHERE t.id = $1 AND NOT t.background_call AND p.deadline <= now()",
+    )
+    .bind(task.as_str())
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Checks whether a pending session turn is already expired by a hard bound
+/// (`sessions.expires_at`, bounded `swarms.expires_at`, or non-background
+/// `parent.deadline`), by a zero execution budget, or (once its clock has
+/// started) by its committed `tasks.deadline`.
+///
+/// Returns `Some(effective_deadline)` when expired.
+pub async fn session_turn_expired_before_start(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<DateTime<Utc>>> {
+    let row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
+        "WITH bounds AS (
+             SELECT t.deadline AS current_deadline,
+                    t.queue_started,
+                    t.execution_budget_secs,
+                    now() AS ts,
+                    LEAST(
+                        s.expires_at,
+                        CASE WHEN sw.ttl_s > 0 THEN sw.expires_at END,
+                        CASE WHEN NOT t.background_call THEN p.deadline END
+                    ) AS hard_bound
+             FROM tasks t
+             JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN swarms sw ON sw.id = t.swarm_id
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = $1
+         )
+         SELECT CASE
+                    WHEN queue_started IS NOT NULL
+                         AND LEAST(current_deadline, hard_bound) <= ts
+                        THEN LEAST(current_deadline, hard_bound)
+                    WHEN queue_started IS NULL AND hard_bound <= ts
+                        THEN hard_bound
+                    WHEN queue_started IS NULL AND execution_budget_secs = 0
+                        THEN ts
+                END,
+                ts
+         FROM bounds",
+    )
+    .bind(task.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(|(expired, _)| expired))
+}
+
+/// Starts a session turn's execution budget clock once when it can actually
+/// run (or preserves an already-started post-grant deadline while tightening
+/// to any earlier hard bound). Never double-credits wait time.
+///
+/// Returns `(effective_deadline, db_now)` for the task row.
+pub async fn start_session_turn_clock(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "WITH bounds AS (
+             SELECT t.id,
+                    t.deadline AS current_deadline,
+                    t.queue_started,
+                    now() AS ts,
+                    CASE
+                        WHEN t.execution_budget_secs IS NOT NULL
+                            THEN LEAST(GREATEST(t.execution_budget_secs, 0), $2::bigint)::double precision * interval '1 second'
+                        ELSE GREATEST(t.deadline - t.created_at, interval '0')
+                    END AS budget,
+                    GREATEST(
+                        0,
+                        LEAST(
+                            COALESCE(
+                                t.execution_budget_secs,
+                                GREATEST(0, floor(extract(epoch FROM t.deadline - t.created_at))::bigint)
+                            ),
+                            $2::bigint
+                        )
+                    ) AS resolved_budget_secs,
+                    LEAST(
+                        s.expires_at,
+                        CASE WHEN sw.ttl_s > 0 THEN sw.expires_at END,
+                        CASE WHEN NOT t.background_call THEN p.deadline END
+                    ) AS hard_bound
+             FROM tasks t
+             JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN swarms sw ON sw.id = t.swarm_id
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = $1
+         ),
+         computed AS (
+             SELECT id, current_deadline, queue_started, ts, hard_bound, resolved_budget_secs,
+                    LEAST(ts + budget, hard_bound) AS fresh_deadline
+             FROM bounds
+         ),
+         updated AS (
+             UPDATE tasks t
+             SET deadline = CASE
+                     WHEN c.queue_started IS NULL THEN c.fresh_deadline
+                     ELSE LEAST(c.current_deadline, c.hard_bound)
+                 END,
+                 execution_budget_secs = COALESCE(t.execution_budget_secs, c.resolved_budget_secs),
+                 queue_started = CASE
+                     WHEN c.queue_started IS NULL THEN (c.fresh_deadline > c.ts)
+                     ELSE t.queue_started
+                 END,
+                 updated_at = c.ts
+             FROM computed c
+             WHERE t.id = c.id
+               AND (c.queue_started IS NULL OR c.hard_bound < c.current_deadline)
+             RETURNING t.deadline
+         )
+         SELECT COALESCE(u.deadline, LEAST(c.current_deadline, c.hard_bound)), c.ts
+         FROM computed c
+         LEFT JOIN updated u ON true",
+    )
+    .bind(task.as_str())
+    .bind(MAX_EXECUTION_BUDGET_SECS)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Releases held `lifetime: turn` lease-group places belonging to still-`pending`
+/// turns of `session` back to `'waiting'` so another runnable session can use
+/// them during Molecule capacity backoff.
+///
+/// Preserves `created_at`, `since`, `priority`, `fairness_key`, and `order_key`
+/// so rank and anti-starvation seniority are untouched; clears `granted_at`,
+/// `fencing_token`, and `begun_at` so re-granting issues a strictly higher
+/// fencing token; and keeps `tasks.queue_credited_at` so [`begin`] credits
+/// only the additional wait since the previous grant.
+pub async fn release_unusable_turn_places(conn: &mut PgConnection, session: &str) -> Result<u64> {
+    let released: Vec<String> = sqlx::query_scalar(
+        "WITH target AS (
+             SELECT t.id AS task_id, l.id AS lease_id, l.begun_at
+             FROM tasks t
+             JOIN leases l ON l.holder_task_id = t.id
+             WHERE t.session_id = $1 AND t.state = 'pending' AND t.ended_at IS NULL
+               AND l.scope_kind = 'group' AND l.status = 'held'
+             ORDER BY t.id
+             FOR UPDATE OF t, l
+         ),
+         reset_tasks AS (
+             UPDATE tasks t
+             SET execution_budget_secs = COALESCE(
+                     t.execution_budget_secs,
+                     CASE WHEN tg.begun_at IS NOT NULL THEN
+                         GREATEST(0, LEAST(floor(extract(epoch FROM t.deadline - tg.begun_at))::bigint, $2::bigint))
+                     END
+                 ),
+                 queue_started = NULL,
+                 queue_wait_applied = false
+             FROM target tg
+             WHERE t.id = tg.task_id AND tg.begun_at IS NOT NULL
+         ),
+         reset_leases AS (
+             UPDATE leases l
+             SET status = 'waiting',
+                 granted_at = NULL,
+                 fencing_token = NULL,
+                 begun_at = NULL
+             FROM target tg
+             WHERE l.id = tg.lease_id
+             RETURNING l.id
+         )
+         SELECT id FROM reset_leases",
+    )
+    .bind(session)
+    .bind(MAX_EXECUTION_BUDGET_SECS)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !released.is_empty() {
+        notify_work(conn, WAKE_TOPIC).await?;
+    }
+    Ok(released.len() as u64)
+}
+
+/// Starts the clocks of a turn that has its place: what it waited is added
+/// to its own deadline (for session turns, starting its execution budget from
+/// `now()`, capped by hard session/swarm/parent bounds so pre-lease session
+/// serialization wait is credited once without double-counting), to its
+/// session's lifetime, to the timeout of the workflow step it runs for, and to
+/// its swarm's lifetime as far as nothing else of the swarm ran meanwhile.
+async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
+    let Some((created_at, credit_from, session, swarm, ts)) = sqlx::query_as::<
+        _,
+        (
+            DateTime<Utc>,
+            DateTime<Utc>,
+            Option<String>,
+            Option<String>,
+            DateTime<Utc>,
+        ),
+    >(
+        "SELECT l.created_at,
+                GREATEST(l.created_at, COALESCE(t.queue_credited_at, l.created_at)),
+                t.session_id,
+                t.swarm_id,
+                now()
+         FROM leases l JOIN tasks t ON t.id = l.holder_task_id
+         WHERE l.holder_task_id = $1 AND l.begun_at IS NULL",
+    )
+    .bind(task.as_str())
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(Standing::Go);
     };
-    // Runs lock before swarms, sessions and tasks, as everywhere else.
+    // Runs lock before machine instances, swarms, sessions and tasks.
     let runs: Vec<String> = sqlx::query_scalar(
         "SELECT workflow_run_id FROM workflow_steps WHERE task_id = $1 AND state = 'running'",
     )
@@ -186,60 +437,155 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     .await?;
     if !runs.is_empty() {
         sqlx::query(
-            "UPDATE workflow_runs SET needs_advance = true, updated_at = now() WHERE id = ANY($1)",
+            "UPDATE workflow_runs SET needs_advance = true, updated_at = $2 WHERE id = ANY($1)",
         )
         .bind(&runs)
+        .bind(ts)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "UPDATE workflow_steps SET started_at = started_at + (now() - $2)
+            "UPDATE workflow_steps SET started_at = started_at + ($3 - $2)
              WHERE task_id = $1 AND state = 'running'",
         )
         .bind(task.as_str())
-        .bind(from)
+        .bind(credit_from)
+        .bind(ts)
         .execute(&mut *conn)
         .await?;
         notify_work(conn, "workflows").await?;
     }
+    // Shift any active/faulted machine state deadline waiting on this task
+    // by the portion of its uncredited queue wait that overlaps the current state visit.
+    let instances: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM machine_instances
+        WHERE turn_task=$1 AND status IN ('active','faulted') ORDER BY id FOR UPDATE",
+    )
+    .bind(task.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    for instance_id in instances {
+        let crate::machines::MovedDeadline {
+            state,
+            waited_secs,
+            due_at,
+        } = crate::machine_wait::own(conn, &instance_id, credit_from, ts, true).await?;
+        if let Some(new_due_at) = due_at
+            && waited_secs > 0
+        {
+            tracing::info!(
+                instance = %instance_id,
+                state = %state,
+                waitedSecs = waited_secs,
+                dueAt = %new_due_at,
+                "machine state deadline moved"
+            );
+        }
+    }
     if let Some(swarm) = swarm {
         sqlx::query(
-            "UPDATE swarms s SET expires_at = s.expires_at + (now() - GREATEST($2,
+            "UPDATE swarms s SET expires_at = s.expires_at + ($4 - GREATEST($2,
                  (SELECT max(o.ended_at) FROM tasks o WHERE o.swarm_id = s.id AND o.id <> $3)))
              WHERE s.id = $1 AND s.ttl_s > 0 AND s.state = 'open'
                AND NOT EXISTS (SELECT FROM tasks o WHERE o.swarm_id = s.id AND o.id <> $3
                    AND o.state IN ('admitted', 'starting', 'running', 'canceling'))",
         )
         .bind(swarm)
-        .bind(from)
+        .bind(credit_from)
         .bind(task.as_str())
+        .bind(ts)
         .execute(&mut *conn)
         .await?;
     }
-    if let Some(session) = session {
-        sqlx::query("UPDATE sessions SET expires_at = expires_at + (now() - $2) WHERE id = $1")
+    if let Some(session) = &session {
+        sqlx::query("UPDATE sessions SET expires_at = expires_at + ($3 - $2) WHERE id = $1")
             .bind(session)
-            .bind(from)
+            .bind(credit_from)
+            .bind(ts)
             .execute(&mut *conn)
             .await?;
     }
-    sqlx::query(
-        "UPDATE tasks SET deadline = deadline + (now() - $2), updated_at = now() WHERE id = $1",
-    )
-    .bind(task.as_str())
-    .bind(from)
-    .execute(&mut *conn)
-    .await?;
+    if session.is_some() {
+        sqlx::query(
+            "WITH bounds AS (
+                 SELECT t.id,
+                        CASE
+                            WHEN t.execution_budget_secs IS NOT NULL
+                                THEN LEAST(GREATEST(t.execution_budget_secs, 0), $4::bigint)::double precision * interval '1 second'
+                            ELSE GREATEST(t.deadline - t.created_at, interval '0')
+                        END AS budget,
+                        GREATEST(
+                            0,
+                            LEAST(
+                                COALESCE(
+                                    t.execution_budget_secs,
+                                    GREATEST(0, floor(extract(epoch FROM t.deadline - t.created_at))::bigint)
+                                ),
+                                $4::bigint
+                            )
+                        ) AS resolved_budget_secs,
+                        LEAST(
+                            s.expires_at,
+                            CASE WHEN sw.ttl_s > 0 THEN sw.expires_at END,
+                            CASE WHEN NOT t.background_call THEN p.deadline END
+                        ) AS hard_bound
+                 FROM tasks t
+                 JOIN sessions s ON s.id = t.session_id
+                 LEFT JOIN swarms sw ON sw.id = t.swarm_id
+                 LEFT JOIN tasks p ON p.id = t.parent_task_id
+                 WHERE t.id = $1
+             )
+             UPDATE tasks t
+             SET deadline = LEAST($3 + b.budget, b.hard_bound),
+                 execution_budget_secs = COALESCE(t.execution_budget_secs, b.resolved_budget_secs),
+                 queue_started = (LEAST($3 + b.budget, b.hard_bound) > $3),
+                 queue_waited_secs = GREATEST(0, floor(extract(epoch FROM $3 - $2))::bigint),
+                 queue_entered_at = $2,
+                 queue_credited_at = $3,
+                 queue_left_at = NULL,
+                 queue_wait_applied = true,
+                 updated_at = $3
+             FROM bounds b
+             WHERE t.id = b.id",
+        )
+        .bind(task.as_str())
+        .bind(created_at)
+        .bind(ts)
+        .bind(MAX_EXECUTION_BUDGET_SECS)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE tasks
+             SET deadline = deadline + ($4 - $3),
+                 queue_started = true,
+                 queue_waited_secs = GREATEST(0, floor(extract(epoch FROM $4 - $2))::bigint),
+                 queue_entered_at = $2,
+                 queue_credited_at = $4,
+                 queue_left_at = NULL,
+                 queue_wait_applied = true,
+                 updated_at = $4
+             WHERE id = $1",
+        )
+        .bind(task.as_str())
+        .bind(created_at)
+        .bind(credit_from)
+        .bind(ts)
+        .execute(&mut *conn)
+        .await?;
+    }
     // A turn whose project left the group goes on without a place.
     let begun: Option<(String, f64)> = sqlx::query_as(
         "WITH gone AS (DELETE FROM leases WHERE holder_task_id = $1 AND status = 'waiting'
                        RETURNING scope_id, created_at),
-              held AS (UPDATE leases SET begun_at = now()
+              held AS (UPDATE leases SET begun_at = $2
                        WHERE holder_task_id = $1 AND status = 'held' AND begun_at IS NULL
                        RETURNING scope_id, created_at)
-         SELECT scope_id, extract(epoch FROM now() - created_at)::float8
+         SELECT scope_id, GREATEST(0.0, extract(epoch FROM $2 - $3)::float8)
          FROM (SELECT * FROM gone UNION ALL SELECT * FROM held) l",
     )
     .bind(task.as_str())
+    .bind(ts)
+    .bind(credit_from)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(
@@ -301,6 +647,10 @@ macro_rules! blocked {
     };
 }
 
+/// Floor before a queued machine-awaited turn fails with `no_place`, so short
+/// fairness-aging `overdueAfter` values (e.g. `30m`) never kill queued work.
+pub const MIN_NO_PLACE_SECS: i64 = 2 * 24 * 60 * 60;
+
 /// Ends the places of a group that are over, and gives the free ones to the
 /// waiters whose turn it is ([`places`]). Turns are woken; apps have an event
 /// and, when they named a run, it is told by the loop over [`untold`].
@@ -310,6 +660,18 @@ macro_rules! blocked {
 ///
 /// Returns the seconds that each app waited for the place it got.
 pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec<f64>> {
+    let (waited, _) = fill_reporting(conn, org, group).await?;
+    Ok(waited)
+}
+
+/// Like [`fill`], and also returns the machine-awaited turns ended with
+/// `no_place` so the engine can settle them after commit (ledger, archive,
+/// metrics and immediate `turnEnded` delivery).
+pub async fn fill_reporting(
+    conn: &mut PgConnection,
+    org: &str,
+    group: &str,
+) -> Result<(Vec<f64>, Vec<TaskId>)> {
     crate::leases::lock_scope(conn, org, SCOPE, group).await?;
     end_due(conn, org, group).await?;
     let mut waited = Vec::new();
@@ -324,11 +686,14 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
         .await?;
         for task in turns {
             notify_task(conn, &task).await?;
-            notify_work(conn, "sessions").await?;
         }
-        return Ok(waited);
+        return Ok((waited, Vec::new()));
     };
     let rules = spec.rules();
+    // Expire machine-awaited turns only after at least 2 days (or twice
+    // overdueAfter when longer), even when the group is full or paused (capacity: 0).
+    let no_place_after = rules.overdue.saturating_mul(2).max(MIN_NO_PLACE_SECS);
+    let expired = expire_no_place(conn, org, group, no_place_after).await?;
     // Only this function grants, under the lock it holds, so the places in
     // use can only become fewer after this read, except when an untracked open
     // swarm registers ([`put`]), which may exceed the rules so it counts.
@@ -343,36 +708,70 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     .fetch_all(&mut *conn)
     .await?;
     if running.len() >= rules.capacity.saturating_add(rules.extra) {
-        return Ok(waited);
+        return Ok((waited, expired));
     }
     // A row that is being changed is skipped, never waited for: whoever
-    // changes it tells the filler.
+    // changes it tells the filler. Skip canceled turns so they never steal a slot.
     let waiting: Vec<Candidate> = sqlx::query_as(
-        "SELECT id, priority, fairness_key,
-                extract(epoch FROM now() - created_at)::bigint AS waited,
-                extract(epoch FROM now() - since)::bigint AS age
-         FROM leases WHERE org_id = $1 AND scope_kind = 'group' AND scope_id = $2
-           AND status = 'waiting'
-         ORDER BY since, created_at, id FOR UPDATE SKIP LOCKED",
+        "SELECT l.id, l.priority, l.fairness_key, l.order_key,
+                (SELECT operation FROM tasks WHERE id = l.holder_task_id) AS operation,
+                extract(epoch FROM now() - l.created_at)::bigint AS waited,
+                extract(epoch FROM now() - l.since)::bigint AS age
+         FROM leases l
+         WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+           AND l.status = 'waiting'
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id
+               WHERE t.id = l.holder_task_id AND s.capacity_wait_until > now()
+           )
+         ORDER BY l.since, l.created_at, l.id FOR UPDATE OF l SKIP LOCKED",
     )
     .bind(org)
     .bind(group)
     .fetch_all(&mut *conn)
     .await?;
     if waiting.is_empty() {
-        return Ok(waited);
+        return Ok((waited, expired));
+    }
+    // Keep `SKIP LOCKED` so `fill` never deadlocks with `put`, but do not
+    // grant a lower-priority waiter past a locked waiting row; retry instead.
+    let locked_ids: Vec<String> = waiting.iter().map(|c| c.id.clone()).collect();
+    let skipped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM leases l
+             WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+               AND l.status = 'waiting'
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id
+                   WHERE t.id = l.holder_task_id AND s.capacity_wait_until > now()
+               )
+               AND NOT (l.id = ANY($3))
+         )",
+    )
+    .bind(org)
+    .bind(group)
+    .bind(&locked_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    if skipped {
+        notify_work(conn, WAKE_TOPIC).await?;
+        return Ok((waited, expired));
     }
     let last = last_grants(conn, org, group, Some(rules.overdue)).await?;
     let running: Vec<&str> = running.iter().map(String::as_str).collect();
     let last: BTreeMap<&str, i64> = last.iter().map(|(k, n)| (k.as_str(), *n)).collect();
-    let line: Vec<Waiter<'_>> = waiting.iter().map(Candidate::waiter).collect();
+    let line: Vec<Waiter<'_>> = waiting.iter().map(|c| c.waiter(&spec)).collect();
     for i in places(&rules, &running, &last, &line) {
         let row = crate::leases::grant(conn, &waiting[i].id).await?;
         note_grant(conn, &row, &waiting[i].fairness_key).await?;
         if let Some(task) = row.holder_instance.strip_prefix("task:") {
-            // Its supervisor listens to the task, or to all sessions.
             notify_task(conn, task).await?;
-            notify_work(conn, "sessions").await?;
         } else {
             event(conn, &waiting[i].id, "granted", None).await?;
             notify_work(conn, GRANTS_TOPIC).await?;
@@ -383,23 +782,141 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
             );
         }
     }
-    Ok(waited)
+    Ok((waited, expired))
+}
+
+#[derive(sqlx::FromRow)]
+struct ExpiredCandidate {
+    id: String,
+    org_id: String,
+    project: String,
+    agent: String,
+    state: String,
+    is_session: bool,
+    waited_secs: i64,
+    instance_id: String,
+}
+
+/// Ends machine-awaited turns that waited at least `limit_secs` (at least 2
+/// days, or twice the group's `overdueAfter` when longer) with failure reason
+/// `no_place` through `tasks::transition` so the terminal event commits atomically.
+/// Runs under the group lock with `SKIP LOCKED` so it never blocks active rows.
+async fn expire_no_place(
+    conn: &mut PgConnection,
+    org: &str,
+    group: &str,
+    limit_secs: i64,
+) -> Result<Vec<TaskId>> {
+    // Guard against absurdly large configured durations overflowing Postgres interval.
+    const MAX_LIMIT_SECS: i64 = 1000 * 365 * 86_400;
+    if limit_secs > MAX_LIMIT_SECS {
+        return Ok(Vec::new());
+    }
+    let limit_secs = limit_secs.max(0);
+    let expired: Vec<ExpiredCandidate> = sqlx::query_as(
+        "SELECT t.id, t.org_id, t.project, t.agent, t.state,
+                t.session_id IS NOT NULL AS is_session,
+                GREATEST(0, floor(extract(epoch FROM now() - l.created_at))::bigint) AS waited_secs,
+                mi.id AS instance_id
+         FROM leases l
+         JOIN tasks t ON t.id = l.holder_task_id
+         JOIN machine_instances mi ON mi.turn_task = t.id AND mi.status IN ('active', 'faulted')
+         WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+           AND l.status = 'waiting' AND l.begun_at IS NULL
+           AND t.ended_at IS NULL AND t.state IN ('pending', 'admitted')
+           AND l.created_at <= now() - ($3::bigint * interval '1 second')
+         ORDER BY l.created_at, l.id
+         FOR UPDATE OF l, t SKIP LOCKED",
+    )
+    .bind(org)
+    .bind(group)
+    .bind(limit_secs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut ended = Vec::with_capacity(expired.len());
+    for row in expired {
+        let task = crate::store::parse_id::<TaskId>("task", row.id)?;
+        let org_name = crate::store::parse_id::<OrgName>("org", row.org_id)?;
+        let project_name = crate::store::parse_id::<ProjectName>("project", row.project)?;
+        let agent_name = crate::store::parse_id::<AgentName>("agent", row.agent)?;
+        let from = crate::store::parse_enum::<TaskState>("task state", &row.state)?;
+        let message = format!(
+            "waiting for an agent place: waited {}s in group {group}",
+            row.waited_secs
+        );
+        let subject = task_subject(
+            &org_name,
+            &project_name,
+            &agent_name,
+            &task,
+            TaskSubjectKind::State,
+        );
+        let event = CloudEvent::new(
+            source(&org_name, &project_name),
+            subject.clone(),
+            TASK_STATE_V1,
+            0,
+            serde_json::json!({ "state": "failed", "reason": "no_place" }),
+        );
+        let patch = TaskPatch {
+            ended: true,
+            failure_reason: Some(FailureReason::NoPlace),
+            failure_message: Some(message),
+            ..TaskPatch::default()
+        };
+        match tasks::transition(
+            conn,
+            &task,
+            from,
+            TaskState::Failed,
+            Some(FailureReason::NoPlace),
+            patch,
+            event,
+            &subject,
+        )
+        .await
+        {
+            Ok(_) => {
+                tracing::warn!(
+                    instance = %row.instance_id,
+                    task = %task,
+                    group = %group,
+                    waitedSecs = row.waited_secs,
+                    "machine turn ended with no_place"
+                );
+                if row.is_session {
+                    notify_work(conn, "sessions").await?;
+                }
+                ended.push(task);
+            }
+            Err(StoreError::StaleState) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(ended)
 }
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
+    operation: Option<String>,
     id: String,
     priority: i16,
     fairness_key: String,
+    order_key: Option<String>,
     waited: i64,
     age: i64,
 }
 
 impl Candidate {
-    fn waiter(&self) -> Waiter<'_> {
+    fn waiter(&self, spec: &LeaseGroup) -> Waiter<'_> {
         Waiter {
+            preferred: self
+                .operation
+                .as_ref()
+                .is_some_and(|op| spec.preferred_operations.contains(op)),
             priority: self.priority,
             key: &self.fairness_key,
+            order_key: self.order_key.as_deref(),
             waited: self.waited,
             age: self.age,
         }
@@ -744,7 +1261,7 @@ pub async fn put(
     .bind(ask.priority)
     .bind(ask.fairness_key)
     .bind(ask.since)
-    .bind(&ask.wake)
+    .bind(crate::jsonb::value_opt(ask.wake.as_ref())?.as_deref())
     .execute(&mut *conn)
     .await?;
     // Asked again without a number, a place keeps what it follows: the run that
@@ -915,6 +1432,8 @@ pub struct Rank {
     /// `swarm:<id>`, `run:<id>`, `session:<id>`, or `task:<root>` when nobody
     /// set an explicit key.
     pub key: String,
+    /// Stable order within the priority, independent of this turn's age.
+    pub order_key: Option<String>,
     /// A called agent's work is as old as its caller's, which waits for it.
     pub since: Option<DateTime<Utc>>,
 }
@@ -924,6 +1443,7 @@ impl Rank {
         Self {
             priority: DEFAULT_PRIORITY,
             key: format!("task:{task}"),
+            order_key: None,
             since: None,
         }
     }
@@ -937,6 +1457,7 @@ struct RankStep {
     awaited: bool,
     priority: Option<i16>,
     fairness_key: Option<String>,
+    order_key: Option<String>,
     swarm_id: Option<String>,
     workflow_run_id: Option<String>,
     session_id: Option<String>,
@@ -983,6 +1504,7 @@ fn resolve_rank(chain: &[RankStep]) -> Rank {
             .find_map(|s| s.priority)
             .unwrap_or(DEFAULT_PRIORITY),
         key,
+        order_key: chain.iter().find_map(|s| s.order_key.clone()),
         since: chain
             .iter()
             .find(|s| s.n == 1 && own.awaited)
@@ -995,11 +1517,11 @@ pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap
     let steps: Vec<RankStep> = sqlx::query_as(
         "WITH RECURSIVE up AS (
              SELECT id AS root, 0 AS n, id, parent_task_id, session_id, swarm_id, priority,
-                    fairness_key, session_id IS NULL AND NOT background_call AS awaited
+                    fairness_key, order_key, session_id IS NULL AND NOT background_call AS awaited
              FROM tasks WHERE id = ANY($1)
              UNION ALL
              SELECT up.root, up.n + 1, p.id, p.parent_task_id, p.session_id, p.swarm_id,
-                    p.priority, p.fairness_key, false
+                    p.priority, p.fairness_key, p.order_key, false
              FROM up JOIN tasks p ON p.id = up.parent_task_id WHERE up.n < 32)
          SELECT up.root, up.n, up.id, up.awaited,
                 COALESCE(up.priority, s.priority, p.priority, r.priority) AS priority,
@@ -1009,6 +1531,7 @@ pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap
                     NULLIF(p.key, ''),
                     NULLIF(r.fairness_key, '')
                 ) AS fairness_key,
+                COALESCE(up.order_key, s.order_key, r.order_key) AS order_key,
                 NULLIF(up.swarm_id, '') AS swarm_id,
                 NULLIF(w.workflow_run_id, '') AS workflow_run_id,
                 NULLIF(up.session_id, '') AS session_id,
@@ -1050,18 +1573,19 @@ pub async fn set_rank(
     what: Ranked<'_>,
     priority: Option<i16>,
     key: Option<&str>,
+    order_key: Option<&str>,
 ) -> Result<()> {
     let (sql, id) = match what {
         Ranked::Swarm(id) => (
-            "UPDATE swarms SET priority = $2, fairness_key = $3 WHERE id = $1",
+            "UPDATE swarms SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1",
             id,
         ),
         Ranked::Task(id) => (
-            "UPDATE tasks SET priority = $2, fairness_key = $3 WHERE id = $1",
+            "UPDATE tasks SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1",
             id,
         ),
         Ranked::Run(id) => (
-            "UPDATE workflow_runs SET priority = $2, fairness_key = $3 WHERE id = $1",
+            "UPDATE workflow_runs SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1",
             id,
         ),
     };
@@ -1070,6 +1594,7 @@ pub async fn set_rank(
         .bind(id)
         .bind(priority)
         .bind(key)
+        .bind(order_key)
         .execute(&mut *conn)
         .await?;
     rerank(conn, org).await
@@ -1088,20 +1613,23 @@ async fn rerank(conn: &mut PgConnection, org: &str) -> Result<()> {
         return Ok(());
     }
     let (mut ids, mut priorities, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    let mut order_keys = Vec::with_capacity(turns.len());
     for (task, rank) in ranks(conn, &turns).await? {
         ids.push(task);
         priorities.push(rank.priority);
         keys.push(rank.key);
+        order_keys.push(rank.order_key);
     }
     sqlx::query(
-        "UPDATE leases l SET priority = r.priority, fairness_key = r.key
-         FROM unnest($1::text[], $2::smallint[], $3::text[]) AS r(task, priority, key)
+        "UPDATE leases l SET priority = r.priority, fairness_key = r.key, order_key = r.order_key
+         FROM unnest($1::text[], $2::smallint[], $3::text[], $4::text[]) AS r(task, priority, key, order_key)
          WHERE l.holder_task_id = r.task
-           AND (l.priority, l.fairness_key) IS DISTINCT FROM (r.priority, r.key)",
+           AND (l.priority, l.fairness_key, l.order_key) IS DISTINCT FROM (r.priority, r.key, r.order_key)",
     )
     .bind(ids)
     .bind(priorities)
     .bind(keys)
+    .bind(order_keys)
     .execute(&mut *conn)
     .await?;
     notify_work(conn, WAKE_TOPIC).await
@@ -1111,24 +1639,24 @@ async fn rerank(conn: &mut PgConnection, org: &str) -> Result<()> {
 pub async fn rank_set_by(
     conn: &mut PgConnection,
     from: Ranked<'_>,
-) -> Result<(Option<i16>, Option<String>)> {
+) -> Result<(Option<i16>, Option<String>, Option<String>)> {
     let (sql, id) = match from {
         Ranked::Swarm(id) => (
             "SELECT COALESCE(s.priority, p.priority),
-                    COALESCE(NULLIF(s.fairness_key, ''), NULLIF(p.key, ''))
+                    COALESCE(NULLIF(s.fairness_key, ''), NULLIF(p.key, '')), s.order_key
              FROM swarms s LEFT JOIN swarm_place_ranks p ON p.swarm_id = s.id WHERE s.id = $1",
             id,
         ),
         Ranked::Run(id) => (
-            "SELECT priority, NULLIF(fairness_key, '') FROM workflow_runs WHERE id = $1",
+            "SELECT priority, NULLIF(fairness_key, ''), order_key FROM workflow_runs WHERE id = $1",
             id,
         ),
         Ranked::Task(id) => (
             "WITH RECURSIVE up AS (
-                 SELECT id, parent_task_id, swarm_id, priority, fairness_key, 0 AS n
+                 SELECT id, parent_task_id, swarm_id, priority, fairness_key, order_key, 0 AS n
                  FROM tasks WHERE id = $1
                  UNION ALL
-                 SELECT p.id, p.parent_task_id, p.swarm_id, p.priority, p.fairness_key, up.n + 1
+                 SELECT p.id, p.parent_task_id, p.swarm_id, p.priority, p.fairness_key, p.order_key, up.n + 1
                  FROM up JOIN tasks p ON p.id = up.parent_task_id WHERE up.n < 32),
              sets AS (
                  SELECT up.n, COALESCE(up.priority, s.priority, p.priority, r.priority) AS priority,
@@ -1137,13 +1665,14 @@ pub async fn rank_set_by(
                             NULLIF(s.fairness_key, ''),
                             NULLIF(p.key, ''),
                             NULLIF(r.fairness_key, '')
-                        ) AS key
+                        ) AS key, COALESCE(up.order_key, s.order_key, r.order_key) AS order_key
                  FROM up LEFT JOIN swarms s ON s.id = up.swarm_id
                  LEFT JOIN swarm_place_ranks p ON p.swarm_id = up.swarm_id
                  LEFT JOIN workflow_steps w ON w.task_id = up.id AND w.state = 'running'
                  LEFT JOIN workflow_runs r ON r.id = w.workflow_run_id)
              SELECT (SELECT priority FROM sets WHERE priority IS NOT NULL ORDER BY n LIMIT 1),
-                    (SELECT key FROM sets WHERE key IS NOT NULL ORDER BY n LIMIT 1)",
+                    (SELECT key FROM sets WHERE key IS NOT NULL ORDER BY n LIMIT 1),
+                    (SELECT order_key FROM sets WHERE order_key IS NOT NULL ORDER BY n LIMIT 1)",
             id,
         ),
     };
@@ -1156,12 +1685,13 @@ pub async fn rank_set_by(
 
 /// Gives a new run the rank of the run or turn that starts it.
 pub async fn inherit_run_rank(conn: &mut PgConnection, from: Ranked<'_>, to: &str) -> Result<()> {
-    let (priority, key) = rank_set_by(conn, from).await?;
-    if priority.is_some() || key.is_some() {
-        sqlx::query("UPDATE workflow_runs SET priority = $2, fairness_key = $3 WHERE id = $1")
+    let (priority, key, order_key) = rank_set_by(conn, from).await?;
+    if priority.is_some() || key.is_some() || order_key.is_some() {
+        sqlx::query("UPDATE workflow_runs SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1")
             .bind(to)
             .bind(priority)
             .bind(key)
+            .bind(order_key)
             .execute(conn)
             .await?;
     }
@@ -1216,6 +1746,9 @@ pub struct Place {
     /// Fairness key; absent for the shared one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fairness_key: Option<String>,
+    /// Explicit ordering within this priority, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_key: Option<String>,
     /// When the work began.
     pub since: DateTime<Utc>,
     /// When it asked for a place in this group.
@@ -1261,6 +1794,7 @@ impl GroupView {
 
 #[derive(sqlx::FromRow)]
 struct Seen {
+    operation: Option<String>,
     scope_id: String,
     status: String,
     holder_task_id: Option<String>,
@@ -1274,6 +1808,7 @@ struct Seen {
     session_id: Option<String>,
     priority: i16,
     fairness_key: String,
+    order_key: Option<String>,
     waited: i64,
     age: i64,
     since: DateTime<Utc>,
@@ -1284,10 +1819,15 @@ struct Seen {
 }
 
 impl Seen {
-    fn waiter(&self) -> Waiter<'_> {
+    fn waiter(&self, spec: &LeaseGroup) -> Waiter<'_> {
         Waiter {
+            preferred: self
+                .operation
+                .as_ref()
+                .is_some_and(|op| spec.preferred_operations.contains(op)),
             priority: self.priority,
             key: &self.fairness_key,
+            order_key: self.order_key.as_deref(),
             waited: self.waited,
             age: self.age,
         }
@@ -1312,6 +1852,7 @@ impl Seen {
             session: self.session_id.clone(),
             priority: self.priority,
             fairness_key: Some(self.fairness_key.clone()).filter(|k| !k.is_empty()),
+            order_key: self.order_key.clone(),
             since: self.since,
             asked_at: self.created_at,
             granted_at: self.granted_at,
@@ -1333,8 +1874,8 @@ pub async fn view(
     let rows: Vec<Seen> = sqlx::query_as(concat!(
         "SELECT l.scope_id, l.status, l.holder_task_id, l.holder_key,
                 l.number, l.follows_run, l.follows_swarm,
-                COALESCE(l.project, t.project) AS project, t.agent, t.swarm_id, t.session_id,
-                l.priority, l.fairness_key,
+                COALESCE(l.project, t.project) AS project, t.agent, t.operation, t.swarm_id, t.session_id,
+                l.priority, l.fairness_key, l.order_key,
                 extract(epoch FROM now() - l.created_at)::bigint AS waited,
                 extract(epoch FROM now() - l.since)::bigint AS age,
                 l.since, l.created_at, l.granted_at, l.expires_at,
@@ -1363,6 +1904,7 @@ pub async fn view(
         let spec = spec.unwrap_or(LeaseGroup {
             capacity: 0,
             projects: Vec::new(),
+            preferred_operations: Vec::new(),
             lifetime: LeaseLifetime::Explicit,
             overflow: None,
             overdue_after: None,
@@ -1385,7 +1927,7 @@ pub async fn view(
             extra_for: &[],
             overdue: spec.rules().overdue,
         };
-        let line: Vec<Waiter<'_>> = waiting.iter().map(|r| r.waiter()).collect();
+        let line: Vec<Waiter<'_>> = waiting.iter().map(|r| r.waiter(&spec)).collect();
         let capacity = spec.capacity;
         let in_use = counted.len();
         let line = places(&everyone, &counted, &last, &line);
@@ -1452,6 +1994,7 @@ mod tests {
             awaited: false,
             priority: None,
             fairness_key: None,
+            order_key: None,
             swarm_id: None,
             workflow_run_id: None,
             session_id: None,

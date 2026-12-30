@@ -490,3 +490,99 @@ async fn starts_ask_the_quota_in_order_and_an_abandoned_one_is_continued_once() 
     state(&mut conn, &starts[1], "deleting").await;
     assert!(!queue::beat(&mut conn, &starts[1]).await.unwrap());
 }
+
+#[tokio::test]
+async fn live_remote_job_blocks_only_its_own_session_slot_not_other_sessions() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    let sandbox = pod(&mut conn, &swarm, 3).await;
+    state(&mut conn, &sandbox, "ready").await;
+
+    let busy = member(&mut conn, &swarm, "builder-1").await;
+    let idle = member(&mut conn, &swarm, "builder-2").await;
+    let closed = member(&mut conn, &swarm, "builder-3").await;
+    let busy_slot = bound(
+        slots::bind(&mut conn, &swarm, &sandbox, &busy, "builder-1")
+            .await
+            .unwrap(),
+    );
+    let idle_slot = bound(
+        slots::bind(&mut conn, &swarm, &sandbox, &idle, "builder-2")
+            .await
+            .unwrap(),
+    );
+    let closed_slot = bound(
+        slots::bind(&mut conn, &swarm, &sandbox, &closed, "builder-3")
+            .await
+            .unwrap(),
+    );
+
+    let busy_id: daimyo_types::ids::SessionId = busy.parse().unwrap();
+    daimyo_store::session_jobs::register_remote_command(
+        &mut conn,
+        &busy_id,
+        ORG,
+        "bg-busy-1",
+        "sleep 60",
+        "",
+        "tc-1",
+        "sleeper",
+    )
+    .await
+    .unwrap();
+
+    // `busy` is protected from both park and release.
+    assert!(!slots::park(&mut conn, &busy_slot).await.unwrap());
+    assert!(
+        slots::begin_release(&mut conn, &busy_slot)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // An unrelated session in the same org/swarm can still park while `busy` runs.
+    assert!(slots::park(&mut conn, &idle_slot).await.unwrap());
+    let parked_idle = slots::held_by(&mut conn, &swarm, &idle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(parked_idle.parked_at.is_some());
+    assert!(
+        slots::begin_release(&mut conn, &parked_idle)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A closed session with a parked slot (like #280) is both listed by
+    // `to_release` and transitioned to `releasing` by `begin_release` even
+    // while another session holds a live remote command job.
+    sql(
+        &mut conn,
+        "UPDATE sessions SET state = 'cold' WHERE id = $1",
+        &closed,
+    )
+    .await;
+    assert_eq!(slots::park_cold(&mut conn).await.unwrap(), 1);
+    sql(
+        &mut conn,
+        "UPDATE sessions SET state = 'closed' WHERE id = $1",
+        &closed,
+    )
+    .await;
+    let closed_parked = slots::held_by(&mut conn, &swarm, &closed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(closed_parked.parked_at.is_some());
+    assert_eq!(closed_parked.generation, closed_slot.generation);
+    let due = releasable(&mut conn).await;
+    assert!(due.contains(&closed), "due={due:?}");
+    assert!(!due.contains(&busy), "due={due:?}");
+    let releasing = slots::begin_release(&mut conn, &closed_parked)
+        .await
+        .unwrap()
+        .expect("closed session slot must release while another session has a live remote job");
+    assert_eq!(releasing.state, SlotState::Releasing);
+}

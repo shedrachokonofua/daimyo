@@ -139,6 +139,7 @@ fn git_grant(access: GitAccess) -> GrantSpec {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }),
         http: None,
         mcp: None,
@@ -432,6 +433,7 @@ fn model_grant() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["marrow-author".into()],
             budget_usd: Some(5.0),
+            gateway: false,
         }),
         git: None,
         http: None,
@@ -1075,6 +1077,7 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
         refs: None,
         expected_old_sha: None,
         fast_forward_only: false,
+        allow_push_options: None,
     });
 
     let err = broker

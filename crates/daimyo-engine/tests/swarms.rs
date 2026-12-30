@@ -101,6 +101,25 @@ struct SwarmHarness {
 }
 
 impl SwarmHarness {
+    fn engine(store: Store, broker: Arc<Broker>) -> Arc<EngineDeps> {
+        let cfg = EngineConfig::default();
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
+        Arc::new(EngineDeps {
+            store,
+            live: None,
+            backend: Arc::new(FakeBackend::new()),
+            broker,
+            authz: Arc::new(BaselineAuthz),
+            archive: None,
+            sandbox: None,
+            workflow: None,
+            a2a_http: reqwest::Client::new(),
+            metrics: Metrics::new(),
+            cfg,
+            search,
+        })
+    }
+
     async fn new() -> Self {
         let db = daimyo_store::TestDatabase::create(&base_url())
             .await
@@ -220,23 +239,7 @@ impl SwarmHarness {
             ),
             Arc::new(StaticSecrets::new()),
         ));
-        let cfg = EngineConfig::default();
-        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
-        let deps = Arc::new(EngineDeps {
-            store,
-            live: None,
-            backend: Arc::new(FakeBackend::new()),
-            broker,
-            authz: Arc::new(BaselineAuthz),
-            archive: None,
-            sandbox: None,
-            workflow: None,
-            a2a_http: reqwest::Client::new(),
-            metrics: Metrics::new(),
-            cfg,
-            search,
-        });
-
+        let deps = Self::engine(store, broker);
         Self {
             _db: db,
             owner_url,
@@ -342,6 +345,7 @@ async fn seed_agent(
             model: Some(ModelGrant {
                 models: vec!["claude-sonnet".into()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,
@@ -2440,6 +2444,39 @@ async fn board_swarm(h: &SwarmHarness, warm: bool) -> daimyo_engine::swarm::Swar
 }
 
 #[tokio::test]
+async fn the_view_reports_the_current_rank_and_sandbox_without_the_declarer() {
+    let h = SwarmHarness::new().await;
+    let id = board_swarm(&h, false).await.id;
+    let service = h.swarms();
+    let before = service.flat_view(&h.owner(), &id).await.unwrap();
+    assert_eq!(before.swarm.get("sandbox"), Some(&json!(null)));
+    let rank = daimyo_engine::places::Rank {
+        priority: Some(1),
+        fairness_key: Some("one".into()),
+        order_key: Some("before".into()),
+    };
+    service.rank(&h.owner(), &id, &rank).await.unwrap();
+    let sandbox = json!({"class":"work","roles":["recon"]});
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    daimyo_store::swarm_sandbox_slots::declare(
+        &mut conn,
+        id.as_str(),
+        Some(&sandbox),
+        Some(&json!({"for_test":"private"})),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let view = service.flat_view(&h.owner(), &id).await.unwrap();
+    assert_eq!(
+        view.swarm["rank"],
+        json!({"priority":1,"fairnessKey":"one","orderKey":"before"})
+    );
+    assert_eq!(view.swarm["sandbox"], sandbox);
+    assert!(!view.swarm.to_string().contains("for_test"));
+}
+
+#[tokio::test]
 async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
     let h = SwarmHarness::new().await;
     let created = board_swarm(&h, false).await;
@@ -3172,34 +3209,19 @@ async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
 #[tokio::test]
 async fn a_member_machine_state_reaches_the_swarm_machine_as_a_projection() {
     let h = SwarmHarness::new().await;
-    // `auth` members run a session machine.
-    {
-        let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
-        let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
-            .await
-            .unwrap()
-            .unwrap();
-        let mut spec = row.spec;
-        spec["sessions"]["machine"] = json!({
+    // `auth` members run a session machine compiled into revision r-1.
+    give_auth_a_machine(
+        &h,
+        json!({
             "initial": "idle",
             "states": {
                 "idle": {"messages": "defer",
                          "on": [{"event": {"kind": "signal", "name": "work"}, "to": "working"}]},
                 "working": {"messages": "defer"}
             }
-        });
-        daimyo_store::agents::upsert(
-            &mut conn,
-            ORG,
-            PROJECT,
-            "auth",
-            &spec,
-            row.generation + 1,
-            daimyo_store::mirror::Origin::Crd,
-        )
-        .await
-        .unwrap();
-    }
+        }),
+    )
+    .await;
     let swarm = board_swarm(&h, false).await;
     let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
         "machine": {
@@ -3636,7 +3658,7 @@ async fn give_auth_a_machine(h: &SwarmHarness, def: serde_json::Value) {
         .unwrap()
         .unwrap();
     let mut spec = row.spec;
-    spec["sessions"]["machine"] = def;
+    spec["sessions"]["machine"] = def.clone();
     daimyo_store::agents::upsert(
         &mut conn,
         ORG,
@@ -3646,6 +3668,23 @@ async fn give_auth_a_machine(h: &SwarmHarness, def: serde_json::Value) {
         row.generation + 1,
         daimyo_store::mirror::Origin::Crd,
     )
+    .await
+    .unwrap();
+    let rev = daimyo_store::revisions::get(&mut conn, ORG, "auth", "r-1")
+        .await
+        .unwrap()
+        .expect("auth revision r-1");
+    let mut compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(rev.compiled).expect("compiled revision");
+    compiled.session_machine = Some(serde_json::from_value(def).expect("machine def"));
+    let compiled_json = serde_json::to_value(&compiled).expect("compiled json");
+    sqlx::query(
+        "UPDATE revisions SET compiled = $1 WHERE org_id = $2 AND agent = $3 AND id = 'r-1'",
+    )
+    .bind(compiled_json)
+    .bind(ORG)
+    .bind("auth")
+    .execute(&mut conn)
     .await
     .unwrap();
 }
@@ -6553,7 +6592,7 @@ async fn calls_due_now(h: &SwarmHarness) {
 // `callEnded`; a machine that stopped meanwhile discards it unmade.
 #[tokio::test]
 async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
-    let h = SwarmHarness::new().await;
+    let mut h = SwarmHarness::new().await;
     give_call_grants(&h, "recon").await;
     let machine = |grants_from: Option<&str>| -> daimyo_engine::swarm::machine::SwarmMachineSpec {
         let mut spec = json!({"machine": {"initial": "calling",
@@ -6612,6 +6651,29 @@ async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
         .expect("attached");
     daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
 
+    // Leave one of the ten engine connections free. Dispatch must return it
+    // before both the host check and the per-operation grant checks.
+    struct CheckPool(Store);
+    #[async_trait::async_trait]
+    impl AuthzSource for CheckPool {
+        async fn authorizer(
+            &self,
+            org: &OrgName,
+        ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+            let _other =
+                tokio::time::timeout(std::time::Duration::from_secs(2), self.0.engine_conn())
+                    .await
+                    .expect("an unrelated turn can still use the engine pool during authorization")
+                    .unwrap();
+            BaselineAuthz.authorizer(org).await
+        }
+    }
+    let mut busy = Vec::new();
+    for _ in 0..9 {
+        busy.push(h.deps.store.engine_conn().await.unwrap());
+    }
+    let probe = Arc::new(CheckPool(h.deps.store.share()));
+    Arc::get_mut(&mut h.deps).unwrap().authz = probe;
     let fake = FakeCalls {
         fail: 1.into(),
         seen: Default::default(),
@@ -6621,6 +6683,8 @@ async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
             .await
             .unwrap()
     );
+    Arc::get_mut(&mut h.deps).unwrap().authz = Arc::new(BaselineAuthz);
+    drop(busy);
     // The failed attempt backs off: nothing is due yet.
     assert!(
         !daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
@@ -6973,6 +7037,8 @@ async fn approval_swarm(
             "asking": {
                 "enter": [{"requestApproval": request}],
                 "on": [
+                    {"event": {"kind": "signal", "name": "withdraw"},
+                     "actions": [{"withdrawApproval":{"key":"='de' + 'ploy'"}}]},
                     {"event": {"kind": "approvalResolved", "name": "deploy",
                                "filter": "event.payload.state == 'resolved'"},
                      "assign": {"decision": "event.payload.decision",
@@ -6984,7 +7050,8 @@ async fn approval_swarm(
                      "assign": {"ended": "event.payload.state"}, "to": "lapsed"}
                 ]},
             "decided": {"on": []},
-            "lapsed": {"on": []}}}}))
+            "lapsed": {"on": [
+                {"event": {"kind": "signal", "name": "askAgain"}, "to": "asking"}]}}}}))
     .unwrap();
     h.swarms()
         .attach_machine(&h.owner(), &swarm.id, &spec)
@@ -7226,6 +7293,188 @@ async fn a_machine_approval_is_opened_once_resolved_by_its_assignee_and_heard_on
             .iter()
             .any(|a| a == "approval::resolve:allow"),
         "one audit trail"
+    );
+}
+
+async fn withdrawal_result(h: &SwarmHarness, instance: &str) -> serde_json::Value {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query_scalar(
+        "SELECT result FROM machine_effects WHERE instance_id=$1
+        AND effect->>'effect'='withdrawApproval' AND status='applied'",
+    )
+    .bind(instance)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap()
+}
+
+// A withdrawal ends a single open question. A late click cannot grant
+// authority and a replay cannot end a later reuse of the same key.
+#[tokio::test]
+async fn machine_approval_withdrawal_is_scoped_and_replay_safe() {
+    let h = SwarmHarness::new().await;
+    let ask = json!({"key":"deploy","title":"Deploy?","assignees":["user:alice"]});
+    let (swarm, instance) = approval_swarm(&h, "withdraw", vec![], ask.clone()).await;
+    let id = until_opened(&h, &instance).await;
+    let (_, other) = approval_swarm(&h, "other", vec![], ask).await;
+    until_opened(&h, &other).await;
+    signal_swarm(&h, &swarm, "withdraw").await;
+    let v = until_swarm(&h, &swarm, "the withdrawal is heard", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "lapsed")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["ended"], "canceled");
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "canceled");
+    assert_eq!(machine_approvals(&h, &other).await[0].1, "open");
+    let err = approvals_service(&h)
+        .resolve(
+            &person("alice"),
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "approve".into(),
+                values: json!({}),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::Conflict);
+
+    signal_swarm(&h, &swarm, "askAgain").await;
+    for _ in 0..20 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        if machine_approvals(&h, &instance).await.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(machine_approvals(&h, &instance).await.len(), 2);
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    let replay = sqlx::query("UPDATE machine_effects SET status='pending' WHERE instance_id=$1 AND effect->>'effect'='withdrawApproval'")
+        .bind(&instance).execute(&mut *conn).await.unwrap();
+    assert_eq!(replay.rows_affected(), 1);
+    drop(conn);
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let rows = machine_approvals(&h, &instance).await;
+    assert!(rows.iter().any(|r| r.0 != id && r.1 == "open"));
+    assert_eq!(
+        withdrawal_result(&h, &instance).await["reason"],
+        "newer_request"
+    );
+    let heard = inbox_items(&h, &instance, "deploy").await;
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0].1["approvalId"], json!(id));
+    assert_eq!(heard[0].1["state"], "canceled");
+    assert!(heard[0].1["decision"].is_null());
+    assert_eq!(
+        audit_actions(&h, &id)
+            .await
+            .iter()
+            .filter(|a| a.starts_with("approval::cancel:"))
+            .count(),
+        1
+    );
+}
+
+// Another worker picked up the request first but has not opened it yet.
+// The withdrawal must survive this ordering instead of reporting success.
+#[tokio::test]
+async fn machine_approval_withdrawal_waits_for_the_request_to_open() {
+    let h = SwarmHarness::new().await;
+    let (swarm, instance) = approval_swarm(
+        &h,
+        "ordering",
+        vec![],
+        json!({
+            "key":"deploy","title":"Deploy?","assignees":["user:alice"]
+        }),
+    )
+    .await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let _: i64 = sqlx::query_scalar(
+        "SELECT id FROM machine_effects WHERE instance_id=$1
+        AND effect->>'effect'='requestApproval' AND status='pending' FOR UPDATE",
+    )
+    .bind(&instance)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    signal_swarm(&h, &swarm, "withdraw").await;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let attempt: i32 = sqlx::query_scalar(
+        "SELECT attempts FROM machine_effects WHERE instance_id=$1
+        AND effect->>'effect'='withdrawApproval' AND status='pending'",
+    )
+    .bind(&instance)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(attempt, 1);
+    assert!(machine_approvals(&h, &instance).await.is_empty());
+    tx.rollback().await.unwrap();
+    until_swarm(&h, &swarm, "the request opens and is withdrawn", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "lapsed")
+    })
+    .await;
+    assert_eq!(withdrawal_result(&h, &instance).await["withdrawn"], true);
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "canceled");
+    assert_eq!(inbox_items(&h, &instance, "deploy").await.len(), 1);
+}
+
+#[tokio::test]
+async fn machine_approval_withdrawal_does_not_override_an_owner() {
+    let h = SwarmHarness::new().await;
+    let (swarm, instance) = approval_swarm(
+        &h,
+        "contended",
+        vec![],
+        json!({
+            "key":"deploy","title":"Deploy?","assignees":["user:alice"]
+        }),
+    )
+    .await;
+    let id = until_opened(&h, &instance).await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    assert!(
+        daimyo_store::machine_approvals::claim(&mut tx, &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    signal_swarm(&h, &swarm, "withdraw").await;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let attempts: Option<i32> = sqlx::query_scalar(
+        "SELECT attempts FROM machine_effects WHERE instance_id=$1 AND effect->>'effect'='withdrawApproval' AND status='pending'"
+    ).bind(&instance).fetch_optional(&mut *tx).await.unwrap();
+    assert!(
+        attempts.is_some_and(|n| n > 0),
+        "a locked request must retry: {attempts:?}"
+    );
+    tx.rollback().await.unwrap();
+    approvals_service(&h)
+        .resolve(
+            &person("alice"),
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "deny".into(),
+                values: json!({"reason":"hold"}),
+            },
+        )
+        .await
+        .unwrap();
+    let v = until_swarm(&h, &swarm, "the owner wins", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "decided")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["decision"], "deny");
+    assert_eq!(withdrawal_result(&h, &instance).await["reason"], "not_open");
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "resolved");
+    let heard = inbox_items(&h, &instance, "deploy").await;
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0].1["state"], "resolved");
+    assert!(
+        !audit_actions(&h, &id)
+            .await
+            .iter()
+            .any(|a| a.starts_with("approval::cancel:"))
     );
 }
 
@@ -10138,4 +10387,1163 @@ async fn workflow_member_completion_waits_for_the_swarm_before_locking_the_item(
     .await
     .unwrap();
     assert_eq!(events, 0, "rolled back settlements must not publish");
+}
+
+#[tokio::test]
+async fn removed_workflow_member_is_skipped_unless_named_on_upgrade() {
+    use daimyo_engine::machine_host::history::Request;
+
+    struct WorkflowStartAuthz;
+
+    #[async_trait::async_trait]
+    impl daimyo_workflow::AuthzSource for WorkflowStartAuthz {
+        async fn authorizer(
+            &self,
+            _org: &OrgName,
+        ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+            Ok(Arc::new(
+                Authorizer::new(&[(
+                    "org-workflow-start".to_owned(),
+                    r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#
+                        .to_owned(),
+                )])
+                .expect("policies validate"),
+            ))
+        }
+    }
+
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    for (alias, workflow) in [("measure", "cicada-measure"), ("rollout", "cicada-rollout")] {
+        daimyo_store::workflows::upsert(
+            &mut conn,
+            h.org.as_str(),
+            h.project.as_str(),
+            workflow,
+            &json!({
+                "project": h.project.as_str(),
+                "input": {"schema": {"type": "object"}},
+                "steps": [{"id": alias, "timer": {"until": "'2999-01-01T00:00:00Z'"}}]
+            }),
+            1,
+        )
+        .await
+        .unwrap();
+        add_workflow_member(&h, swarm.id.as_str(), alias, workflow).await;
+    }
+
+    let fanout = json!({
+        "version": 2,
+        "maxLifetime": "1h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowOutputs": {
+            "measure": {"type": "boolean"},
+            "rollout": {"type": "string"}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"},
+                "enter": [{
+                    "requestBoardMany": {
+                        "items": "[{'title':'Measure','key':'m','assignee':'measure'}]",
+                        "bind": "items"
+                    }
+                }]
+            },
+            "done": {"terminal": true}
+        }
+    });
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec =
+        serde_json::from_value(json!({"machine": fanout})).unwrap();
+    api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    until_swarm(&h, &swarm.id, "workflow fanout", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("items").is_some())
+    })
+    .await;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+
+    sqlx::query("DELETE FROM workflows WHERE org_id = $1 AND name = $2")
+        .bind(h.org.as_str())
+        .bind("cicada-rollout")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+    let upgrade = |machine, token| Request::Upgrade {
+        machine: serde_json::from_value(machine).unwrap(),
+        token,
+    };
+
+    // Unaddressed missing workflow member: preview and commit both succeed.
+    let mut next = fanout.clone();
+    next["maxLifetime"] = json!("2h");
+    let preview = api
+        .execution(&owner, &swarm.id, upgrade(next.clone(), None))
+        .await
+        .expect("preview skips removed workflow member");
+    let token = preview["token"].as_str().unwrap().to_owned();
+    api.execution(&owner, &swarm.id, upgrade(next, Some(token)))
+        .await
+        .expect("commit skips removed workflow member");
+
+    // A dynamic `=` assignee does not name the removed member either.
+    let dynamic_assignee = json!({
+        "version": 2,
+        "maxLifetime": "2h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowOutputs": {
+            "measure": {"type": "boolean"},
+            "rollout": {"type": "string"}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"},
+                "enter": [{
+                    "requestBoard": {
+                        "title": "Dynamic",
+                        "assignee": "='measure'"
+                    }
+                }]
+            },
+            "done": {"terminal": true}
+        }
+    });
+    api.execution(&owner, &swarm.id, upgrade(dynamic_assignee, None))
+        .await
+        .expect("dynamic assignee skips removed workflow member");
+
+    let assert_named_refusal = |err: daimyo_types::problem::Problem| {
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        let detail = err.detail.expect("refusal detail");
+        assert!(
+            detail.contains("workflow member definition missing"),
+            "unexpected detail: {detail}"
+        );
+        assert!(detail.contains("rollout"), "missing alias: {detail}");
+        assert!(
+            detail.contains("cicada-rollout"),
+            "missing workflow: {detail}"
+        );
+        assert!(
+            detail.contains(h.org.as_str()),
+            "missing organization: {detail}"
+        );
+    };
+
+    // Literal `assignee: rollout` refuses and names alias, workflow and org.
+    let literal = json!({
+        "version": 2,
+        "maxLifetime": "2h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowOutputs": {
+            "measure": {"type": "boolean"},
+            "rollout": {"type": "string"}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"},
+                "enter": [{
+                    "requestBoard": {
+                        "title": "Rollout",
+                        "assignee": "rollout"
+                    }
+                }]
+            },
+            "done": {"terminal": true}
+        }
+    });
+    let err = api
+        .execution(&owner, &swarm.id, upgrade(literal, None))
+        .await
+        .expect_err("literal assignee must refuse missing workflow member");
+    assert_named_refusal(err);
+
+    // Declared `workflowMemberOutputs.rollout` refuses even with no
+    // requestBoardMany, no `=` assignee, and no literal `rollout` assignee.
+    let declared_only = json!({
+        "version": 2,
+        "maxLifetime": "2h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowMemberOutputs": {
+            "rollout": {"rollout": {"type": "string"}}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"}
+            },
+            "done": {"terminal": true}
+        }
+    });
+    let err = api
+        .execution(&owner, &swarm.id, upgrade(declared_only, None))
+        .await
+        .expect_err("declared workflowMemberOutputs must refuse missing workflow member");
+    assert_named_refusal(err);
+
+    // Dispatching an item assigned to the skipped member fails as member_refused.
+    let item = api
+        .create_item(
+            &owner,
+            &swarm.id,
+            &CreateSwarmItem {
+                title: "deploy".into(),
+                description: String::new(),
+                assignee: Some("rollout".into()),
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+                input: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let admission = daimyo_workflow::WorkflowAdmission::new(
+        Arc::new(daimyo_workflow::WorkflowDeps {
+            store: h.deps.store.share(),
+            tasks: Arc::new(NoTasks(h.deps.clone())),
+            replica_id: "test".to_owned(),
+            secrets: Arc::new(StaticSecrets::new()),
+            http: daimyo_workflow::default_call_http_client(),
+            task_issuer: None,
+        }),
+        Arc::new(WorkflowStartAuthz),
+    );
+    let moved = daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    assert!(moved >= 1);
+    let (status, failure): (String, Option<Value>) =
+        sqlx::query_as("SELECT status, failure FROM board_items WHERE id = $1")
+            .bind(item.id.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    let failure = failure.expect("failure payload");
+    assert_eq!(failure["reason"], "member_refused");
+    assert_eq!(failure["detail"], "workflow cicada-rollout does not exist");
+}
+
+#[tokio::test]
+async fn one_pump_consumes_its_wake_but_keeps_a_delivery_from_an_earlier_decision() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec = serde_json::from_value(json!({"machine":{"initial":"ready","states":{
+        "ready":{"on":[{"event":{"kind":"signal","name":"go"},"to":"next",
+            "actions":[{"acquireLease":{"name":"deploy","resource":"env/staging","scope":"swarm","releaseOn":"run"}}]}]},
+        "next":{"on":[{"event":{"kind":"signal","name":"again"},"to":"waiting"}]},
+        "waiting":{"on":[{"event":{"kind":"lease","name":"granted"},"to":"ready"}]}
+    }}})).unwrap();
+    let id = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap()
+        .instance_id;
+    // Settle both signals in one pump. The grant is delivered by applying
+    // the first decision, after the pump has read its inbox.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    for name in ["go", "again"] {
+        daimyo_store::machines::deliver(
+            &mut tx,
+            &id,
+            ORG,
+            &daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: "signal".into(),
+                name: Some(name.into()),
+                payload: json!({}),
+                author_kind: "engine".into(),
+                trust: "private".into(),
+                sender: None,
+                hop: 0,
+                dedupe_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    for (state, awake) in [("waiting", true), ("ready", false)] {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        let machine = daimyo_store::machines::get(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(machine.state, state);
+        assert_eq!(machine.needs_pump, awake, "{state}");
+    }
+}
+
+#[tokio::test]
+async fn parked_events_past_pending_limit_never_starve_or_livelock() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "waiting",
+            "states": {
+                "waiting": {
+                    "messages": "defer",
+                    "on": [
+                        {"event": {"kind": "board", "name": "done"}, "to": "done"},
+                        {"event": {"kind": "signal", "name": "listen"}, "to": "listening"}
+                    ]
+                },
+                "listening": {
+                    "on": [
+                        {"event": {"kind": "external", "name": "pushes"}, "to": "heard"}
+                    ]
+                },
+                "heard": {"terminal": true},
+                "done": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let instance_id = attached.instance_id;
+
+    // Seed more than PENDING_LIMIT (256) parked external items ahead of any
+    // runnable event.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    for i in 0..270 {
+        daimyo_store::machines::deliver(
+            &mut tx,
+            &instance_id,
+            ORG,
+            &daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: "external".into(),
+                name: Some("gitlab".into()),
+                payload: json!({"i": i}),
+                author_kind: "service".into(),
+                trust: "external".into(),
+                sender: Some("trigger:gitlab".into()),
+                hop: 0,
+                dedupe_key: Some(format!("gitlab:{i}")),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // When nothing runnable follows the parked prefix, pump clears needs_pump
+    // instead of spinning forever.
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let inst = daimyo_store::machines::get(&mut conn, &instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !inst.needs_pump,
+        "parked prefix must not livelock needs_pump"
+    );
+
+    // A runnable board/done arriving behind all 270 parked rows is still seen
+    // and processed immediately.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::machines::deliver(
+        &mut tx,
+        &instance_id,
+        ORG,
+        &daimyo_store::machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "board".into(),
+            name: Some("done".into()),
+            payload: json!({"item": {"status": "done"}}),
+            author_kind: "engine".into(),
+            trust: "private".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: Some("board-done:after-270".into()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let inst = daimyo_store::machines::get(&mut conn, &instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inst.state, "done");
+
+    // An external event handled in a later state stays deferred while in
+    // `waiting`, then is consumed once the machine transitions to `listening`.
+    let swarm2 = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "k-deferred-ext".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let attached2 = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm2.id, &spec)
+        .await
+        .unwrap();
+    let inst2 = attached2.instance_id;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::machines::deliver(
+        &mut tx,
+        &inst2,
+        ORG,
+        &daimyo_store::machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "external".into(),
+            name: Some("pushes".into()),
+            payload: json!({"ok": true}),
+            author_kind: "service".into(),
+            trust: "external".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: Some("push:1".into()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(
+        daimyo_store::machines::pending_count(&mut conn, &inst2)
+            .await
+            .unwrap(),
+        1,
+        "external event handled in another state stays pending"
+    );
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::machines::deliver(
+        &mut tx,
+        &inst2,
+        ORG,
+        &daimyo_store::machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "signal".into(),
+            name: Some("listen".into()),
+            payload: json!({}),
+            author_kind: "user".into(),
+            trust: "private".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: Some("sig:listen".into()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let inst2_row = daimyo_store::machines::get(&mut conn, &inst2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inst2_row.state, "heard");
+}
+
+#[tokio::test]
+async fn closing_a_swarm_without_closing_handler_leaves_no_pending_inbox() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "waiting",
+            "states": {"waiting": {"on": []}}
+        }
+    }))
+    .unwrap();
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    h.swarms().close(&h.owner(), &swarm.id).await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    assert_eq!(
+        daimyo_store::machines::pending_count(&mut conn, &attached.instance_id)
+            .await
+            .unwrap(),
+        0
+    );
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, reason FROM machine_inbox WHERE instance_id = $1 AND kind = 'external' AND name = 'closing'",
+    )
+    .bind(&attached.instance_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("rejected".to_owned(), Some("host closing".to_owned()))
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Service {
+    Linked,
+    Unclaimed,
+    NoLink,
+    OtherItem,
+    Reassigned,
+    Late,
+    Legacy,
+}
+
+async fn delegated_wait(hours: i64, service: Service, cancel: bool) {
+    use daimyo_store::lease_groups::{self, Standing};
+    use daimyo_types::ids::TaskId;
+    use tracing_subscriber::prelude::*;
+    let capture = support::log::LogCapture::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let mut h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE orgs SET spec=spec || $1")
+        .bind(
+            json!({"leaseGroups":{"agents":{"capacity":1,"projects":[PROJECT],"lifetime":"turn"}}}),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let linked = !matches!(service, Service::Legacy | Service::NoLink);
+    let mut turn = json!({"input":"{'work':true}"});
+    if linked {
+        turn["item"] = json!("event.payload.item.id");
+    }
+    give_auth_a_machine(
+        &h,
+        json!({"initial":"idle","states":{"idle":{"messages":"defer","on":[
+            {"event":{"kind":"board","name":"created"},"actions":[{"runTurn":turn}]}
+        ]}}}),
+    )
+    .await;
+    let swarm = board_swarm(&h, false).await;
+    let mut request = json!({"title":"review","bind":"request"});
+    if service != Service::Unclaimed {
+        request["assignee"] = json!("auth");
+    }
+    let mut timeout = json!({"after":format!("{hours}h"),"to":"expired"});
+    if service != Service::Legacy {
+        timeout["awaitsItem"] = json!(if service == Service::OtherItem {
+            "'other'"
+        } else {
+            "has(data.request) ? data.request : ''"
+        });
+    }
+    let spec = serde_json::from_value(json!({"machine":{"initial":"waiting","states":{
+        "waiting":{"enter":[{"requestBoard":request}],"timeout":timeout},"expired":{}
+    }}}))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let auth = &swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "auth")
+        .unwrap()
+        .session_id;
+    for _ in 0..10 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let parent = h.swarms().machine(&h.owner(), &swarm.id).await.unwrap();
+    let item = parent.data["request"].as_str().unwrap();
+    let id = &parent.instance_id;
+    let mut task = None;
+    if service != Service::Unclaimed {
+        let worker = h.sessions().machine(&h.owner(), auth).await.unwrap();
+        assert_eq!(worker.served_item_id.as_deref(), linked.then_some(item));
+        let t: TaskId = worker.turn_task.unwrap().parse().unwrap();
+        assert_eq!(
+            lease_groups::stand(&mut conn, &t).await.unwrap(),
+            Standing::Wait
+        );
+        if service == Service::Reassigned {
+            sqlx::query("UPDATE board_items SET assignee='recon' WHERE id=$1")
+                .bind(item)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        task = Some(t);
+    }
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query("UPDATE machine_instances SET waiting_since=now()-interval '9 hours 30 minutes' WHERE id=$1").bind(id).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE machine_timers SET due_at=due_at-interval '9 hours 30 minutes' WHERE instance_id=$1").bind(id).execute(&mut *tx).await.unwrap();
+    if let Some(t) = &task {
+        sqlx::query("UPDATE leases SET created_at=now()-interval '9 hours 30 minutes' WHERE holder_task_id=$1").bind(t.as_str()).execute(&mut *tx).await.unwrap();
+        if service == Service::Late {
+            sqlx::query(
+                "UPDATE leases SET created_at=now()-interval '10 minutes' WHERE holder_task_id=$1",
+            )
+            .bind(t.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        if cancel {
+            sqlx::query("UPDATE tasks SET state='canceled',ended_at=now() WHERE id=$1")
+                .bind(t.as_str())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+    // A new engine and new pools recover only the durable machine and lease facts.
+    let store = Store::connect(
+        &url_for(
+            &h.owner_url,
+            "daimyo_api",
+            h.owner_url.rsplit('/').next().unwrap(),
+        ),
+        &h.owner_url,
+    )
+    .await
+    .unwrap();
+    h.deps = SwarmHarness::engine(store, h.deps.broker.clone());
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let view = h.swarms().machine(&h.owner(), &swarm.id).await.unwrap();
+    if service != Service::Linked {
+        assert_eq!(view.state, "expired");
+        return;
+    }
+    assert_eq!(view.state, "waiting");
+    let t = task.unwrap();
+    if !cancel {
+        let mut tx = conn.begin().await.unwrap();
+        lease_groups::fill(&mut tx, ORG, "agents").await.unwrap();
+        assert!(matches!(
+            lease_groups::stand(&mut tx, &t).await.unwrap(),
+            Standing::Begun { .. }
+        ));
+        tx.commit().await.unwrap();
+    }
+    let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM due_at-now())::float8 FROM machine_timers WHERE instance_id=$1 AND kind='timeout'").bind(id).fetch_one(&mut conn).await.unwrap();
+    assert!(
+        (remaining - (hours * 3600) as f64).abs() < 10.0,
+        "remaining: {remaining}"
+    );
+    sqlx::query("UPDATE machine_timers SET due_at=now()-interval '1 minute' WHERE instance_id=$1")
+        .bind(id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(
+        h.swarms()
+            .machine(&h.owner(), &swarm.id)
+            .await
+            .unwrap()
+            .state,
+        "expired"
+    );
+    let snapshot = daimyo_store::machines::get(&mut conn, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .snapshot;
+    assert!((34200..34210).contains(&snapshot["timedOut"]["queueWaitSecs"].as_i64().unwrap()));
+    let events = capture.events("machine state deadline held for awaited item");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["task"], t.as_str());
+    assert_eq!(events[0]["instance"], *id);
+    assert_eq!(events[0]["state"], "waiting");
+    assert_eq!(events[0]["item"], item);
+}
+
+#[tokio::test]
+async fn delegated_wait_restart_preserves_eight_hours() {
+    delegated_wait(8, Service::Linked, false).await;
+}
+#[tokio::test]
+async fn delegated_wait_preserves_six_hours() {
+    delegated_wait(6, Service::Linked, false).await;
+}
+#[tokio::test]
+async fn delegated_wait_unstarted_exit_precedes_timeout() {
+    delegated_wait(8, Service::Linked, true).await;
+}
+#[tokio::test]
+async fn delegated_wait_requires_both_links_and_ownership() {
+    for service in [
+        Service::Unclaimed,
+        Service::NoLink,
+        Service::OtherItem,
+        Service::Reassigned,
+        Service::Late,
+        Service::Legacy,
+    ] {
+        delegated_wait(8, service, false).await;
+    }
+}
+#[tokio::test]
+async fn swarm_members_keep_compiled_machine_and_ceiling_when_newer_settings_are_rejected() {
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+        .await
+        .unwrap()
+        .expect("auth agent");
+    let mut spec_a: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).unwrap();
+    spec_a.image = Some(format!("registry.example/agent@sha256:{}", "4".repeat(64)));
+    spec_a.operations = vec![
+        serde_json::from_value(json!({
+            "name": "say",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.grants = vec![
+        serde_json::from_value(json!({
+            "name": "read",
+            "mcp": {"url": "https://read.example/mcp"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "idle",
+            "data": {"initial": {"ran": "'none'"}},
+            "states": {
+                "idle": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read"]},
+                    "on": [{"event": {"kind": "signal", "name": "check"}, "to": "work_a", "assign": {"ran": "'a'"}}]
+                },
+                "work_a": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read"]}
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let compiled_a = daimyo_config::compile_revision(
+        &spec_a,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect("revision A compiles");
+    let compiled_a_json = serde_json::to_value(&compiled_a).unwrap();
+    assert_eq!(compiled_a_json["sessionMachine"]["initial"], json!("idle"));
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &serde_json::to_value(&spec_a).unwrap(),
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE revisions SET content_hash = $1, compiled = $2, ready = true WHERE org_id = $3 AND agent = $4 AND id = 'r-1'",
+    )
+    .bind(&compiled_a.content_hash)
+    .bind(&compiled_a_json)
+    .bind(ORG)
+    .bind("auth")
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Newer settings B add an extra grant and a machine referencing it, plus an
+    // invalid target so compilation is rejected.
+    let mut spec_b = spec_a.clone();
+    spec_b.grants.push(
+        serde_json::from_value(json!({
+            "name": "write",
+            "mcp": {"url": "https://write.example/mcp"}
+        }))
+        .unwrap(),
+    );
+    spec_b.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "idle",
+            "states": {
+                "idle": {
+                    "messages": "defer",
+                    "on": [
+                        {"event": {"kind": "signal", "name": "check"}, "to": "work_b"},
+                        {"event": {"kind": "signal", "name": "bad"}, "to": "ghost"}
+                    ]
+                },
+                "work_b": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read", "write"]}
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let err = daimyo_config::compile_revision(
+        &spec_b,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect_err("settings B must fail compilation");
+    assert!(
+        err.iter().any(|c| c.message.contains("ghost")),
+        "expected invalid target condition: {err:?}"
+    );
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &serde_json::to_value(&spec_b).unwrap(),
+        row.generation + 2,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        "auth",
+        "r-2",
+        "rejected-b",
+        &json!({"reasons": ["InvalidSpec"]}),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, "auth", "r-2", false, &json!([]))
+        .await
+        .unwrap();
+
+    let swarms = h.swarms();
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                members: vec![h.member("auth", Some("initial-auth"), false)],
+                idempotency_key: "k-compiled-a".into(),
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swarm creation uses compiled revision A");
+    let later = swarms
+        .add_member(
+            &h.owner(),
+            &created.id,
+            &h.member("auth", Some("later-auth"), false),
+        )
+        .await
+        .expect("later member uses compiled revision A");
+
+    let initial = created
+        .members
+        .iter()
+        .find(|m| m.alias == "initial-auth")
+        .expect("initial member");
+    for member in [initial, &later] {
+        assert_eq!(member.revision.as_str(), "r-1");
+        let (instance_id, status, def, ceiling): (String, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+            "SELECT id, status, def, ceiling FROM machine_instances WHERE host_kind = 'session' AND host_id = $1",
+        )
+        .bind(member.session_id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("machine instance attached");
+        assert_eq!(status, "active");
+        assert!(def["states"].get("work_a").is_some(), "def={def}");
+        assert!(def["states"].get("work_b").is_none(), "def={def}");
+        assert_eq!(ceiling["grants"], json!(["read"]));
+
+        h.sessions()
+            .deliver(
+                &h.owner(),
+                &member.session_id,
+                &daimyo_engine::machine_host::DeliverItem {
+                    kind: "signal".into(),
+                    name: Some("check".into()),
+                    input: json!({}),
+                    idempotency_key: format!("check-{}", member.alias),
+                },
+            )
+            .await
+            .expect("first valid decision succeeds");
+        let view = h
+            .sessions()
+            .machine(&h.owner(), &member.session_id)
+            .await
+            .unwrap();
+        assert_eq!(view.state, "work_a");
+        assert_eq!(view.status, "active");
+        assert_eq!(view.data["ran"], json!("a"));
+        let transitions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT from_state, to_state FROM machine_journal WHERE instance_id = $1 ORDER BY seq",
+        )
+        .bind(&instance_id)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert!(
+            transitions.contains(&("idle".to_owned(), "work_a".to_owned())),
+            "transitions={transitions:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn swarm_members_do_not_attach_uncompiled_machine_from_mutable_settings() {
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+        .await
+        .unwrap()
+        .expect("auth agent");
+    let mut spec_a: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).unwrap();
+    spec_a.image = Some(format!("registry.example/agent@sha256:{}", "4".repeat(64)));
+    spec_a.operations = vec![
+        serde_json::from_value(json!({
+            "name": "say",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.sessions.as_mut().unwrap().machine = None;
+    let compiled_a = daimyo_config::compile_revision(
+        &spec_a,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect("revision A compiles without a machine");
+    let compiled_a_json = serde_json::to_value(&compiled_a).unwrap();
+    assert!(
+        compiled_a_json.get("sessionMachine").is_none(),
+        "compiler omits sessionMachine when absent: {compiled_a_json}"
+    );
+    sqlx::query(
+        "UPDATE revisions SET content_hash = $1, compiled = $2, ready = true WHERE org_id = $3 AND agent = $4 AND id = 'r-1'",
+    )
+    .bind(&compiled_a.content_hash)
+    .bind(&compiled_a_json)
+    .bind(ORG)
+    .bind("auth")
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Newer settings B declare a machine, but fail compilation.
+    let mut spec_b = spec_a.clone();
+    spec_b.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "from_b",
+            "states": {
+                "from_b": {
+                    "messages": "defer",
+                    "on": [{"event": {"kind": "signal", "name": "bad"}, "to": "ghost"}]
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    assert!(
+        daimyo_config::compile_revision(
+            &spec_b,
+            Some(&json!({})),
+            &daimyo_config::InMemorySchemas::new(),
+            &Default::default(),
+            &[],
+        )
+        .await
+        .is_err()
+    );
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &serde_json::to_value(&spec_b).unwrap(),
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        "auth",
+        "r-2",
+        "rejected-b",
+        &json!({"reasons": ["InvalidSpec"]}),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, "auth", "r-2", false, &json!([]))
+        .await
+        .unwrap();
+
+    let swarms = h.swarms();
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                members: vec![h.member("auth", Some("initial-auth"), false)],
+                idempotency_key: "k-absent-a".into(),
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swarm creation succeeds without a machine");
+    let later = swarms
+        .add_member(
+            &h.owner(),
+            &created.id,
+            &h.member("auth", Some("later-auth"), false),
+        )
+        .await
+        .expect("later member succeeds without a machine");
+
+    let initial = created
+        .members
+        .iter()
+        .find(|m| m.alias == "initial-auth")
+        .expect("initial member");
+    for member in [initial, &later] {
+        assert_eq!(member.revision.as_str(), "r-1");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM machine_instances WHERE host_kind = 'session' AND host_id = $1",
+        )
+        .bind(member.session_id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "must not attach uncompiled machine B");
+        assert!(
+            h.sessions()
+                .machine(&h.owner(), &member.session_id)
+                .await
+                .is_err(),
+            "member without a compiled machine has no machine view"
+        );
+    }
+}
+
+// A request the board refuses whatever its state fails on the first attempt
+// and names the item and its size, never its content.
+#[tokio::test]
+async fn a_refused_board_item_fails_once_and_names_the_item_and_its_size() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let big = format!("'{}'", "secret".repeat(11_000));
+    let long = format!("'{}'", "t".repeat(257));
+    let spec = serde_json::from_value(json!({"machine":{"initial":"watch",
+        "data":{"initial":{"big":big}},
+        "states":{"watch":{
+        "enter":[
+            {"requestBoard":{"title":"one","input":"data.big","name":"single","correlation":"'s'"}},
+            {"requestBoardMany":{"name":"batch","items":"[{'key':'ok','title':'fine'},{'key':'first','title':'a','input':data.big},{'key':'second','title':'b','input':data.big}]"}},
+            {"requestBoard":{"title":format!("={long}"),"name":"titled"}},
+            {"requestBoard":{"title":"two","name":"blocked","blockedBy":"['not an id']"}},
+            {"requestBoardMany":{"name":"waiting","items":"[{'key':'third','title':'c','blockedBy':['not an id']}]"}}
+        ],
+        "on":[]
+    }}}}))
+    .unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let id = &machine.instance_id;
+    for _ in 0..11 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let too_large = |key: serde_json::Value| json!({"category":"item_too_large","itemKey":key,"actualBytes":66_000,"limitBytes":65_536});
+    let invalid =
+        json!({"category":"invalid_item","itemKey":null,"actualBytes":null,"limitBytes":null});
+    let expected = [
+        ("single", too_large(serde_json::Value::Null)),
+        ("batch", too_large(json!("first"))),
+        ("titled", invalid.clone()),
+        ("blocked", invalid),
+        (
+            "waiting",
+            json!({"category":"invalid_item","itemKey":"third","actualBytes":null,"limitBytes":null}),
+        ),
+    ];
+    for (name, refusal) in &expected {
+        let ended = inbox_items(&h, id, name).await;
+        assert_eq!(ended.len(), 1, "{name}");
+        assert_eq!(ended[0].1["ok"], false);
+        assert_eq!(
+            ended[0].1["error"],
+            json!({"code":"refused","attempts":1,"refusal":refusal}),
+            "{name}"
+        );
+    }
+    let failed = inbox_items(&h, id, "effectFailed").await;
+    assert_eq!(failed.len(), expected.len());
+    for (_, payload) in &failed {
+        assert_eq!(payload["reason"], "refused");
+        assert_eq!(payload["attempts"], 1);
+        assert!(
+            expected.iter().any(|(_, r)| *r == payload["refusal"]),
+            "{payload}"
+        );
+        assert!(payload["effectKey"].is_string());
+    }
+    assert!(!format!("{failed:?}").contains("secretsecret"));
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    let effects: Vec<(String, i32)> =
+        sqlx::query_as("SELECT status, attempts FROM machine_effects WHERE instance_id=$1")
+            .bind(id)
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+    assert_eq!(effects, vec![("failed".to_owned(), 1); 5]);
+    assert!(
+        h.swarms()
+            .list_items(&h.owner(), &swarm.id, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

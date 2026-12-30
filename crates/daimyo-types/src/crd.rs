@@ -127,6 +127,11 @@ pub struct Condition {
     pub message: String,
     /// When the condition last changed.
     pub last_transition_time: DateTime<Utc>,
+    /// The `metadata.generation` this condition was computed from. Only
+    /// conditions that name their generation carry it: on an `Agent`,
+    /// `Compiled` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
 }
 
 impl Condition {
@@ -143,6 +148,7 @@ impl Condition {
             reason: reason.into(),
             message: message.into(),
             last_transition_time: Utc::now(),
+            observed_generation: None,
         }
     }
 }
@@ -170,6 +176,7 @@ impl Status {
             existing.status = condition.status;
             existing.reason = condition.reason;
             existing.message = condition.message;
+            existing.observed_generation = condition.observed_generation;
         } else {
             self.conditions.push(condition);
         }
@@ -447,6 +454,9 @@ pub struct LeaseGroup {
     pub capacity: u32,
     /// The projects that may use it.
     pub projects: Vec<String>,
+    /// Turn operations served first within the shared capacity, after overdue work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_operations: Vec<String>,
     /// What takes and ends a place.
     #[serde(default, skip_serializing_if = "LeaseLifetime::is_explicit")]
     pub lifetime: LeaseLifetime,
@@ -522,6 +532,17 @@ pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<Strin
         {
             problems.push(format!(
                 "leaseGroups.{name}: overflow.priorities go from 1 to 5"
+            ));
+        }
+        if !group.preferred_operations.is_empty()
+            && (group.lifetime != LeaseLifetime::Turn
+                || group
+                    .preferred_operations
+                    .iter()
+                    .any(|op| op.trim().is_empty()))
+        {
+            problems.push(format!(
+                "leaseGroups.{name}: preferredOperations require turn lifetime and nonempty names"
             ));
         }
         for project in group
@@ -888,6 +909,13 @@ pub struct ModelGrant {
     /// Maximum spend in US dollars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// Use the server-configured model gateway instead of LiteLLM.
+    ///
+    /// When true, the host authenticates with a Daimyo task token carrying an
+    /// `allowance` claim, sends one request per logical model call without
+    /// retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gateway: bool,
 }
 
 /// Git repository access (§9.1).
@@ -920,6 +948,11 @@ pub struct GitGrant {
     /// Require fast-forward updates on the scoped ref.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast_forward_only: bool,
+    /// Whether Git push options (`push-options` capability on
+    /// `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+    /// `true`; set to `false` to refuse pushes requesting `push-options`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_push_options: Option<bool>,
 }
 
 impl GitGrant {
@@ -971,6 +1004,9 @@ impl GitGrant {
                     "git grant expectedOldSha requires exactly one literal ref in refs".to_owned(),
                 );
             }
+        }
+        if self.allow_push_options.is_some() && self.access != GitAccess::Write {
+            return Err("git grant allowPushOptions requires write access".to_owned());
         }
         if self.fast_forward_only {
             return Err(

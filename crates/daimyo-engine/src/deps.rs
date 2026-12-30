@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use daimyo_authz::Authorizer;
 use daimyo_broker::Broker;
-use daimyo_launcher::Backend;
+use daimyo_launcher::{Backend, Handle, LaunchError};
 use daimyo_store::Store;
 use daimyo_types::ids::OrgName;
 use daimyo_types::problem::Problem;
@@ -96,6 +96,21 @@ pub struct EngineDeps {
 }
 
 impl EngineDeps {
+    /// A missing capability is a refusal. An unavailable probe must keep
+    /// its error so the launcher can retry without admitting a write.
+    pub(crate) async fn install_scoped_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        if !self.backend.sidecar_supports_scoped_git(handle).await? {
+            return Err(LaunchError::Handle(
+                "sidecar does not advertise scoped-git-writes capability".to_owned(),
+            ));
+        }
+        self.backend.replace_grants(handle, grants).await
+    }
+
     /// Refreshes policies without rotating credentials or the journal/memory sinks.
     ///
     /// Never holds a DB connection or lock across backend I/O (R3 G2). Enforces

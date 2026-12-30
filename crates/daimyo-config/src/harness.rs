@@ -542,8 +542,9 @@ fn validate_molecule_limit(
 ///
 /// A molecule run has no network of its own: models, MCP tools, HTTP egress,
 /// S3 access and git remotes are host imports and built-in tools the runner
-/// serves from the grants, and nothing else is reachable, so the remaining
-/// grant kinds would be dead weight that looks like access.
+/// serves from the grants, and tunnel grants are dialed by the swarm sandbox
+/// pod's `tunnel` peer container via `daimyo-sidecar tunnel`. Only grant kinds
+/// with no molecule path (such as `kubernetes`) remain refused.
 fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String> {
     let mut refused = Vec::new();
     if harness.image.is_some() {
@@ -556,16 +557,9 @@ fn molecule_unsupported(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<String>
         refused.push("has no web tools; grant an MCP server instead of tools.web".to_owned());
     }
     for grant in &agent.grants {
-        let kind = if grant.kubernetes.is_some() {
-            Some("kubernetes")
-        } else if grant.tunnel.is_some() {
-            Some("tunnel")
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
+        if grant.kubernetes.is_some() {
             refused.push(format!(
-                "cannot use {kind} grant {:?}: only model, git, http, mcp and s3 grants reach a wasm run",
+                "cannot use kubernetes grant {:?}: only model, git, http, mcp, s3 and tunnel grants reach a molecule run",
                 grant.name
             ));
         }

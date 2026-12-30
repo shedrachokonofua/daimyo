@@ -70,6 +70,9 @@ spec:
           readOnly: true
         - mountPath: /workspace
           name: workspace
+        - mountPath: /tmp
+          name: tmp
+          readOnly: false
   initContainers:
     - command:
         - /daimyo-sidecar
@@ -201,5 +204,8 @@ spec:
     - emptyDir:
         sizeLimit: 4Gi
       name: workspace
+    - emptyDir:
+        sizeLimit: 4Gi
+      name: tmp
     - emptyDir: {}
       name: sidecar-spool

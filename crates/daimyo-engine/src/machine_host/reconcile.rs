@@ -16,6 +16,8 @@ use tracing::warn;
 
 use crate::EngineDeps;
 use crate::session::unavailable;
+use crate::swarm::BoardRefusal;
+use crate::swarm::machine::EffectError;
 
 use super::*;
 
@@ -110,7 +112,64 @@ async fn tick_at(
                 .await
                 .map_err(unavailable)?;
             }
+            let mut payload = timer.payload.clone();
             let (kind, name) = if timer.kind == "timeout" {
+                let state_name = payload["state"]
+                    .as_str()
+                    .unwrap_or(instance.state.as_str())
+                    .to_owned();
+                let matches_visit =
+                    state_name == instance.state && payload["visit"] == instance.snapshot["visit"];
+                if matches_visit {
+                    if let Some(expr) =
+                        instance.def["states"][&state_name]["timeout"]["awaitsItem"].as_str()
+                        && let Some(item) =
+                            daimyo_machine::eval::awaited_item(expr, &instance.snapshot["data"])
+                        && daimyo_store::machine_wait::hold_for_item(
+                            &mut tx, &instance, timer, &item,
+                        )
+                        .await
+                        .map_err(unavailable)?
+                    {
+                        continue;
+                    }
+                    let meta = machines::timeout_meta(&mut tx, &instance)
+                        .await
+                        .map_err(unavailable)?;
+                    let after_secs = serde_json::from_value::<daimyo_types::machine::MachineDef>(
+                        instance.def.clone(),
+                    )
+                    .ok()
+                    .and_then(|def| {
+                        def.states
+                            .get(&state_name)
+                            .and_then(|s| s.timeout.as_ref())
+                            .map(|t| t.after.as_secs())
+                    })
+                    .unwrap_or(0);
+                    payload["queueWaitSecs"] = json!(meta.queue_wait_secs);
+                    if let Some(turn_started) = meta.turn_started {
+                        payload["turnStarted"] = json!(turn_started);
+                        tracing::info!(
+                            instance = %instance.id,
+                            state = %state_name,
+                            afterSecs = after_secs,
+                            queueWaitSecs = meta.queue_wait_secs,
+                            turnStarted = turn_started,
+                            queued = meta.queued,
+                            "machine state timeout fired"
+                        );
+                    } else {
+                        tracing::info!(
+                            instance = %instance.id,
+                            state = %state_name,
+                            afterSecs = after_secs,
+                            queueWaitSecs = meta.queue_wait_secs,
+                            queued = meta.queued,
+                            "machine state timeout fired"
+                        );
+                    }
+                }
                 (EventKind::Timeout, None)
             } else {
                 (EventKind::Alarm, Some(timer.name.clone()))
@@ -120,7 +179,7 @@ async fn tick_at(
                 &instance,
                 kind,
                 name,
-                timer.payload.clone(),
+                payload,
                 AuthorKind::Engine,
                 AgentTrust::Private,
                 None,
@@ -187,10 +246,19 @@ async fn tick_at(
         }
         // Receipt, binding, local mutations and final status commit together.
         // A transient refusal has rolled back only the work savepoint.
-        if outcome.is_ok() || effect.attempts + 1 >= EFFECT_ATTEMPTS {
+        // A refused request fails at once; anything else has its retries.
+        let attempt_cap = match outcome {
+            Err(EffectError::Refused(_)) => effect.attempts + 1,
+            _ => EFFECT_ATTEMPTS,
+        };
+        if outcome.is_ok() || effect.attempts + 1 >= attempt_cap {
             notify_completion(&mut tx, &effect, &outcome).await?;
         }
-        machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
+        let outcome = outcome.map_err(|error| match error {
+            EffectError::Failed(error) => error,
+            EffectError::Refused(refusal) => format!("refused: {}", refusal.category.as_str()),
+        });
+        machines::finish_effect(&mut tx, effect.id, outcome, attempt_cap)
             .await
             .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
@@ -210,6 +278,7 @@ fn public_result(kind: &str, value: &Value) -> Value {
         "settleBoard" => &["item", "status", "already", "acceptedBy"],
         "cancelBoard" => &["item", "mode", "already"],
         "requestApproval" => &["approval", "created"],
+        "withdrawApproval" => &["approval", "withdrawn", "reason"],
         "recruit" => &["recruited"],
         "retire" => &["retired", "already"],
         _ => return Value::Null,
@@ -231,7 +300,7 @@ fn public_result(kind: &str, value: &Value) -> Value {
 async fn notify_completion(
     conn: &mut PgConnection,
     effect: &machines::EffectRow,
-    outcome: &Result<Value, String>,
+    outcome: &Result<Value, EffectError>,
 ) -> Result<(), Problem> {
     let kind = effect.effect["effect"].as_str().unwrap_or_default();
     let failed_board = outcome.is_err()
@@ -288,16 +357,24 @@ async fn notify_completion(
     };
     if failed_board {
         let local = instance.def["version"] != 2 || completion.is_none() || board_only;
-        board_failure(conn, &instance, effect, local).await?;
+        let refusal = match outcome {
+            Err(EffectError::Refused(refusal)) => Some(refusal),
+            _ => None,
+        };
+        board_failure(conn, &instance, effect, local, refusal).await?;
     }
     if matches!(instance.status.as_str(), "active" | "faulted")
         && let Some(completion) = completion
     {
         let (result, error) = match outcome {
             Ok(value) => (public_result(kind, value), Value::Null),
-            Err(_) => (
+            Err(EffectError::Failed(_)) => (
                 Value::Null,
                 json!({"code":"retries_exhausted","attempts":effect.attempts+1}),
+            ),
+            Err(EffectError::Refused(refusal)) => (
+                Value::Null,
+                json!({"code":"refused","attempts":effect.attempts+1,"refusal":refusal}),
             ),
         };
         let mut payload = json!({
@@ -336,6 +413,7 @@ async fn board_failure(
     instance: &machines::InstanceRow,
     effect: &machines::EffectRow,
     local: bool,
+    refusal: Option<&BoardRefusal>,
 ) -> Result<(), Problem> {
     let parent = if instance.host_kind == "session"
         && effect.effect["effect"] == "settleBoard"
@@ -359,6 +437,10 @@ async fn board_failure(
         let mut payload = json!({"effectId":effect.id,"effectKey":effect.effect_key(),
             "effect":effect.effect["effect"],"itemId":item,"item":item,
             "attempts":effect.attempts+1,"reason":"retries_exhausted"});
+        if let Some(refusal) = refusal {
+            payload["reason"] = json!("refused");
+            payload["refusal"] = json!(refusal);
+        }
         if recipient.id == instance.id {
             payload["item"] = effect.effect["item"].clone();
             if instance.def["version"] == 2
@@ -388,7 +470,7 @@ pub(super) async fn apply_outboxed(
     deps: &Arc<EngineDeps>,
     conn: &mut PgConnection,
     effect: &machines::EffectRow,
-) -> Result<Value, String> {
+) -> Result<Value, EffectError> {
     let instance = machines::get(conn, &effect.instance_id)
         .await
         .map_err(|e| e.to_string())?
@@ -429,9 +511,10 @@ pub(super) async fn apply_outboxed(
             Ok(json!({"item": receipt.id, "duplicate": receipt.duplicate}))
         }
         // INV-APPROVAL-1: opened under the instance lock, once per effect.
-        "requestApproval" => apply_request(conn, effect).await,
+        "requestApproval" => Ok(apply_request(conn, effect).await?),
+        "withdrawApproval" => Ok(apply_withdrawal(conn, effect).await?),
         "runTurn" | "steer" | "interrupt" => {
-            Err(format!("{kind}: a {} has no turns", instance.host_kind))
+            Err(format!("{kind}: a {} has no turns", instance.host_kind).into())
         }
         _ => crate::swarm::machine::apply_effect(deps, conn, &instance, effect).await,
     }

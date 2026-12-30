@@ -165,6 +165,8 @@ fn waiters() -> impl Strategy<Value = Vec<Waiter<'static>>> {
     let one =
         (1i16..=5, 0usize..3, 0i64..20, 0i64..20).prop_map(|(priority, key, waited, more)| {
             Waiter {
+                preferred: false,
+                order_key: None,
                 priority,
                 key: KEYS[key],
                 waited,
@@ -378,4 +380,146 @@ fn promotion_is_fifo_and_consistent_exhaustively() {
             }
         }
     }
+}
+
+#[test]
+fn explicit_order_cannot_fake_or_suppress_wait_time() {
+    let rules = Rules {
+        capacity: 5,
+        extra: 0,
+        extra_for: &[],
+        overdue: 10,
+    };
+    let ordered = |priority, key, order_key, waited| Waiter {
+        preferred: false,
+        priority,
+        key,
+        order_key: Some(order_key),
+        waited,
+        age: waited,
+    };
+    let waiting = [
+        ordered(3, "new", "2026-12-25", 10),
+        ordered(4, "low", "2026-12-20", 99),
+        ordered(3, "old", "2026-12-21", 1),
+        ordered(2, "urgent", "2026-12-26", 0),
+    ];
+    let last = BTreeMap::from([("old", 42)]);
+    assert_eq!(places(&rules, &["old"], &last, &waiting), [1, 0, 3, 2]);
+    let full = Rules {
+        capacity: 1,
+        extra: 1,
+        ..rules
+    };
+    assert_eq!(places(&full, &["old"], &last, &waiting), [1]);
+    assert!(places(&full, &["old"], &last, &waiting[2..]).is_empty());
+    // Existing unkeyed work retains overdue protection in a mixed group.
+    let mut mixed = waiting;
+    mixed[1].order_key = None;
+    assert_eq!(places(&full, &["old"], &last, &mixed), [1]);
+}
+
+proptest! {
+    #[test]
+    fn explicit_order_is_lexicographic_in_priority_and_key(
+        mut waiting in waiters(),
+        last in last(),
+    ) {
+        for w in &mut waiting {
+            w.order_key = Some(w.key);
+            w.waited %= 10;
+        }
+        let rules = Rules { capacity: 10, extra: 0, extra_for: &[], overdue: 10 };
+        let key = |i: usize| (waiting[i].priority, waiting[i].order_key);
+        let mut expected: Vec<_> = (0..waiting.len()).map(key).collect();
+        expected.sort_unstable();
+        let got: Vec<_> = places(&rules, &["a","a"], &last, &waiting).into_iter().map(key).collect();
+        prop_assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn preference_orders_but_never_reserves_places() {
+    let rules = Rules {
+        capacity: 10,
+        extra: 0,
+        extra_for: &[],
+        overdue: 10,
+    };
+    let start = Waiter {
+        preferred: false,
+        priority: 1,
+        key: "plan",
+        order_key: Some("a"),
+        waited: 0,
+        age: 0,
+    };
+    let finish = Waiter {
+        preferred: true,
+        priority: 4,
+        key: "release",
+        order_key: Some("z"),
+        ..start
+    };
+    for n in 0..=10 {
+        let mut queue = vec![start; 10];
+        queue.extend(vec![finish; n]);
+        let granted = places(&rules, &[], &BTreeMap::new(), &queue);
+        assert_eq!(granted.len(), 10);
+        assert_eq!(granted.iter().filter(|&&i| queue[i].preferred).count(), n);
+        assert!(places(&rules, &["active"; 10], &BTreeMap::new(), &queue).is_empty());
+    }
+    let queue = [
+        start,
+        finish,
+        Waiter {
+            priority: 2,
+            ..finish
+        },
+        Waiter {
+            order_key: Some("b"),
+            ..finish
+        },
+        Waiter {
+            waited: 10,
+            ..start
+        },
+    ];
+    assert_eq!(
+        places(&rules, &[], &BTreeMap::new(), &queue),
+        [4, 2, 3, 1, 0]
+    );
+}
+
+#[test]
+fn explicit_order_key_sorts_ahead_of_missing_order_key() {
+    let rules = Rules {
+        capacity: 10,
+        extra: 0,
+        extra_for: &[],
+        overdue: 24 * 60 * 60,
+    };
+    let waiter = |preferred, priority, key, order_key, waited| Waiter {
+        preferred,
+        priority,
+        key,
+        order_key,
+        waited,
+        age: waited,
+    };
+    let waiting = [
+        waiter(false, 3, "unranked", None, 100),
+        waiter(false, 3, "later", Some("2026-12-22"), 10),
+        waiter(false, 3, "earlier", Some("2026-12-21"), 0),
+        waiter(true, 1, "pref-none", None, 50),
+        waiter(true, 1, "pref-ordered", Some("b"), 0),
+        waiter(false, 5, "starved", None, 24 * 60 * 60),
+    ];
+    // Overdue unkeyed work still beats everything (24h anti-starvation floor),
+    // and within equal (preferred, priority) tiers explicit order keys sort
+    // ascending ahead of missing order keys.
+    assert_eq!(
+        places(&rules, &[], &BTreeMap::new(), &waiting),
+        [5, 4, 3, 2, 1, 0]
+    );
 }

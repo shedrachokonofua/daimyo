@@ -89,6 +89,9 @@ pub struct CreateSwarmRequest {
     /// The fairness key of the swarm's turns.
     #[serde(default)]
     pub fairness_key: Option<String>,
+    /// Ascending byte order within a priority. Actual wait time still counts toward promotion.
+    #[serde(default)]
+    pub order_key: Option<String>,
     /// Swarm lifetime, e.g. `4h` (default `4h`, max `30d`).
     #[serde(default)]
     pub ttl: Option<String>,
@@ -530,6 +533,13 @@ pub struct SwarmDoc {
     /// Current lifecycle state (`open`, `closing`, `closed`).
     #[schema(value_type = String)]
     pub state: SwarmState,
+    /// Scheduling inputs set on this swarm, before inheritance.
+    #[serde(default)]
+    #[schema(value_type = crate::routes::places::RankDoc)]
+    pub rank: daimyo_engine::places::Rank,
+    /// Sandbox declaration, or null if this swarm has none.
+    #[serde(default)]
+    pub sandbox: Option<Value>,
     /// Configured lifetime in seconds; absent when bounded only by budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<i64>,
@@ -810,6 +820,7 @@ pub async fn create_swarm(
             place: body.place,
             priority: body.priority,
             fairness_key: body.fairness_key,
+            order_key: body.order_key,
             persistent: body.persistent,
             close_on_machine_complete: body.close_on_machine_complete,
             governance: body.governance,
@@ -1624,6 +1635,8 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         project: view.project.clone(),
         owner: view.owner.clone(),
         state: view.state,
+        rank: view.rank.clone(),
+        sandbox: view.sandbox.clone(),
         ttl: view.ttl,
         expires_at: view.expires_at,
         budget_usd: view.budget_usd,
@@ -2529,6 +2542,67 @@ fn own_swarm(principal: &daimyo_types::principal::Principal, id: &str) -> Result
     }
 }
 
+/// Validates the runner's sandbox protocol version header (`x-daimyo-sandbox-protocol`).
+/// Logs when absent (for backwards compatibility during rolling upgrades) and
+/// refuses explicit incompatible versions with `426 Upgrade Required`.
+fn check_sandbox_protocol(headers: &axum::http::HeaderMap) -> Result<(), Response> {
+    let Some(raw) = headers.get(daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_HEADER) else {
+        tracing::warn!(
+            expected = daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION,
+            "sandbox request arrived without protocol version header; possible runner image skew"
+        );
+        return Ok(());
+    };
+    let parsed = raw.to_str().ok().and_then(|s| s.trim().parse::<u32>().ok());
+    if parsed != Some(daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION) {
+        tracing::warn!(
+            received = ?raw,
+            expected = daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION,
+            "refusing incompatible sandbox protocol version"
+        );
+        let problem =
+            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::Conflict)
+                .with_detail(format!(
+                    "sandbox protocol version mismatch: runner sent {:?}, server expects {}",
+                    raw.to_str().unwrap_or("<non-utf8>"),
+                    daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION
+                ));
+        let mut resp = crate::problem_response(problem);
+        *resp.status_mut() = axum::http::StatusCode::UPGRADE_REQUIRED;
+        return Err(resp);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod sandbox_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_incompatible_protocol_version_and_accepts_current() {
+        let mut bad = axum::http::HeaderMap::new();
+        bad.insert(
+            daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_HEADER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        let resp = check_sandbox_protocol(&bad).unwrap_err();
+        assert_eq!(resp.status(), axum::http::StatusCode::UPGRADE_REQUIRED);
+
+        let mut ok = axum::http::HeaderMap::new();
+        ok.insert(
+            daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_HEADER,
+            axum::http::HeaderValue::from_str(
+                &daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION.to_string(),
+            )
+            .unwrap(),
+        );
+        assert!(check_sandbox_protocol(&ok).is_ok());
+
+        // Absent header logs a warning during rolling rollout without crashing.
+        assert!(check_sandbox_protocol(&axum::http::HeaderMap::new()).is_ok());
+    }
+}
+
 /// `GET /v1/swarms/{id}/sandbox/me`: what the calling member's shell and file
 /// tools run against, `enabled: false` when its role has no member container.
 #[utoipa::path(
@@ -2537,18 +2611,23 @@ fn own_swarm(principal: &daimyo_types::principal::Principal, id: &str) -> Result
     tag = "swarms",
     params(("id" = String, Path, description = "Swarm id")),
     responses(
-        (status = 200, description = "`{enabled, description, commands}`.", body = Object),
+        (status = 200, description = "`{enabled, protocolVersion, description, commands}`.", body = Object),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Not a member session of this swarm.", body = crate::dto::ProblemDoc),
+        (status = 426, description = "Incompatible sandbox protocol version.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
 pub async fn get_swarm_sandbox_me(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    if let Err(response) = check_sandbox_protocol(&headers) {
         return response;
     }
     match state.sandbox().swarm_sandbox_describe(&principal).await {
@@ -2560,8 +2639,8 @@ pub async fn get_swarm_sandbox_me(
 /// `POST /v1/swarms/{id}/sandbox/calls`: one shell command or file operation
 /// of the calling member, in its own container (bound on first use).
 ///
-/// The body is `{op: exec|read|write|glob|grep, ..}`; the reply is
-/// `{result: exec|content|written|paths|matches|notFound|tooLarge|conflict|failed, ..}`,
+/// The body is `{op: exec|read|write|glob|grep|start|readJob|stopJob, ..}`; the reply is
+/// `{result: exec|content|written|paths|matches|jobStarted|jobChunk|jobStopped|notFound|tooLarge|conflict|failed, ..}`,
 /// byte fields base64.
 #[utoipa::path(
     post,
@@ -2574,6 +2653,7 @@ pub async fn get_swarm_sandbox_me(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Not a member session of this swarm with a member container.", body = crate::dto::ProblemDoc),
         (status = 409, description = "Every container is held, or this member's is being reset; `retry_after` says when to retry.", body = crate::dto::ProblemDoc),
+        (status = 426, description = "Incompatible sandbox protocol version.", body = crate::dto::ProblemDoc),
         (status = 503, description = "The pod is starting or unreachable.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
@@ -2581,10 +2661,14 @@ pub async fn get_swarm_sandbox_me(
 pub async fn post_swarm_sandbox_call(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<daimyo_sandbox::SwarmSandboxRequest>,
 ) -> Response {
     if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    if let Err(response) = check_sandbox_protocol(&headers) {
         return response;
     }
     match state.sandbox().swarm_sandbox_call(&principal, body).await {
@@ -2637,6 +2721,47 @@ pub async fn post_swarm_sandbox_sync(
         .await
     {
         Ok(committed) => Json(serde_json::json!({ "committed": committed })).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/sandbox/tunnel`: streams a `daimyo-sidecar tunnel`
+/// exec inside the swarm pod's `tunnel` container for the lifetime of the
+/// HTTP response. Closing the connection closes the tunnel cleanly.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/sandbox/tunnel",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body(content = Object, description = "Tunnel grant start payload"),
+    responses(
+        (status = 200, description = "Heartbeat stream keeping the tunnel alive."),
+        (status = 400, description = "Invalid tunnel request.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not a member session of this swarm with a member container.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm pod is not ready yet.", body = crate::dto::ProblemDoc),
+        (status = 503, description = "The pod predates the tunnel container or is unreachable.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_swarm_sandbox_tunnel(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<daimyo_sandbox::SwarmTunnelRequest>,
+) -> Response {
+    if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    match state.sandbox().swarm_sandbox_tunnel(&principal, body).await {
+        Ok(stream) => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

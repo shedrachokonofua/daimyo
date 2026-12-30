@@ -16,16 +16,39 @@ use crate::crd::{
     S3Grant, TunnelGrant,
 };
 use crate::git_pattern::RefPattern;
+use crate::git_route::GitRestriction;
 
-/// Whether any grant in `grants` is a ref-scoped Git write grant that requires
-/// a sidecar advertising `scoped-git-writes` enforcement (§8.6, 1.5).
+/// The restrictions the write grants in `grants` set: what a runtime must
+/// enforce before it may hold them.
+pub fn git_restrictions_spec(grants: &[GrantSpec]) -> BTreeSet<GitRestriction> {
+    let mut found = BTreeSet::new();
+    for git in grants.iter().filter_map(|grant| grant.git.as_ref()) {
+        if git.access != GitAccess::Write {
+            continue;
+        }
+        found.extend(
+            [
+                (git.refs.is_some(), GitRestriction::Refs),
+                (
+                    git.expected_old_sha.is_some(),
+                    GitRestriction::ExpectedOldSha,
+                ),
+                (git.fast_forward_only, GitRestriction::FastForwardOnly),
+                (
+                    git.allow_push_options == Some(false),
+                    GitRestriction::PushOptions,
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(set, restriction)| set.then_some(restriction)),
+        );
+    }
+    found
+}
+
+/// Whether any write grant in `grants` is restricted.
 pub fn has_scoped_git_write_spec(grants: &[GrantSpec]) -> bool {
-    grants.iter().any(|grant| {
-        grant.git.as_ref().is_some_and(|git| {
-            git.access == GitAccess::Write
-                && (git.refs.is_some() || git.expected_old_sha.is_some() || git.fast_forward_only)
-        })
-    })
+    !git_restrictions_spec(grants).is_empty()
 }
 
 /// Validates `requested` as a narrow-only projection of `ceiling`.
@@ -65,6 +88,28 @@ pub fn narrow_grants(
 
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// Holds a turn's grant set, cut from `from`, to the newer ceiling `onto`.
+///
+/// A grant still within `onto` stays as the turn has it. One the turn took
+/// whole from `from` follows `onto`. Every other grant is dropped, so the
+/// result never exceeds `onto`.
+pub fn rebase_grants(
+    from: &[GrantSpec],
+    onto: &[GrantSpec],
+    turn: Vec<GrantSpec>,
+) -> Vec<GrantSpec> {
+    turn.into_iter()
+        .filter_map(|grant| {
+            let ceiling = onto.iter().find(|live| live.name == grant.name)?;
+            if narrow_grants(std::slice::from_ref(ceiling), std::slice::from_ref(&grant)).is_ok() {
+                Some(grant)
+            } else {
+                from.contains(&grant).then(|| ceiling.clone())
+            }
+        })
+        .collect()
 }
 
 /// Canonical SHA-256 hex digest of an effective grant set (independent of order).
@@ -210,6 +255,11 @@ fn narrow_one(parent: &GrantSpec, child: &GrantSpec) -> Result<(), String> {
 }
 
 fn narrow_model(name: &str, parent: &ModelGrant, child: &ModelGrant) -> Result<(), String> {
+    if child.gateway != parent.gateway {
+        return Err(format!(
+            "model grant {name:?} gateway mode must match the ceiling"
+        ));
+    }
     if child.models.is_empty() {
         return Err(format!("model grant {name:?} models must not be empty"));
     }
@@ -219,6 +269,21 @@ fn narrow_model(name: &str, parent: &ModelGrant, child: &ModelGrant) -> Result<(
                 "model grant {name:?} model {model:?} widens the ceiling"
             ));
         }
+    }
+    if parent.gateway {
+        // Gateway allowance IDs derive from the owning session and grant name,
+        // and Moira keeps the smallest cap seen via LEAST. Changing budgetUsd
+        // on a narrowed turn would permanently shrink the session allowance.
+        return match (parent.budget_usd, child.budget_usd) {
+            (Some(max), Some(val))
+                if max.is_finite() && max > 0.0 && val.is_finite() && val > 0.0 && val == max =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "gateway model grant {name:?} budgetUsd must match the ceiling cap"
+            )),
+        };
     }
     match (parent.budget_usd, child.budget_usd) {
         (Some(max), Some(val)) if val.is_finite() && val >= 0.0 && val <= max => Ok(()),
@@ -284,6 +349,11 @@ fn narrow_git(name: &str, parent: &GitGrant, child: &GitGrant) -> Result<(), Str
         if parent.fast_forward_only && !child.fast_forward_only {
             return Err(format!(
                 "git grant {name:?} cannot disable ceiling fastForwardOnly"
+            ));
+        }
+        if parent.allow_push_options == Some(false) && child.allow_push_options != Some(false) {
+            return Err(format!(
+                "git grant {name:?} cannot enable ceiling allowPushOptions"
             ));
         }
     }
@@ -443,6 +513,7 @@ mod tests {
                 refs: refs.map(|v| v.into_iter().map(str::to_owned).collect()),
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }),
             http: None,
             mcp: None,
@@ -458,6 +529,7 @@ mod tests {
             model: Some(ModelGrant {
                 models: models.iter().map(|s| (*s).to_owned()).collect(),
                 budget_usd,
+                gateway: false,
             }),
             git: None,
             http: None,
@@ -605,6 +677,7 @@ mod tests {
             ]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         };
         assert!(
             overlap_literal.validate().is_err(),
@@ -621,6 +694,7 @@ mod tests {
             ]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         };
         assert!(
             overlap_prefix.validate().is_err(),
@@ -637,6 +711,7 @@ mod tests {
             ]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         };
         assert!(disjoint.validate().is_ok());
 
@@ -647,10 +722,111 @@ mod tests {
             refs: Some(vec!["refs/heads/cicada/a".to_owned()]),
             expected_old_sha: Some("1111111111111111111111111111111111111111".to_owned()),
             fast_forward_only: true,
+            allow_push_options: None,
         };
         assert!(
             ff.validate().is_err(),
             "fastForwardOnly=true must be declined without ancestry verification"
         );
+    }
+
+    #[test]
+    fn a_turn_grant_set_never_exceeds_the_newer_ceiling() {
+        let mut gateway = model_spec("models", &["tier/strong", "tier/fast"], Some(2.0));
+        gateway.model.as_mut().unwrap().gateway = true;
+        let mut narrowed = gateway.clone();
+        narrowed.model.as_mut().unwrap().models = vec!["tier/fast".to_owned()];
+        let plain = model_spec("models", &["tier/strong"], Some(1.0));
+        let rebase = |onto: &[GrantSpec], turn: &GrantSpec| {
+            rebase_grants(std::slice::from_ref(&gateway), onto, vec![turn.clone()])
+        };
+
+        // Taken whole: follows the newer spec, gateway mode and budget too.
+        assert_eq!(
+            rebase(std::slice::from_ref(&plain), &gateway),
+            vec![plain.clone()]
+        );
+        // Narrowed by the turn and no longer within the ceiling: dropped.
+        assert_eq!(rebase(std::slice::from_ref(&plain), &narrowed), Vec::new());
+        // Removed by the newer revision: dropped.
+        assert_eq!(rebase(&[], &gateway), Vec::new());
+        // Still within the ceiling: kept as the turn has it.
+        assert_eq!(
+            rebase(std::slice::from_ref(&gateway), &narrowed),
+            vec![narrowed.clone()]
+        );
+    }
+
+    #[test]
+    fn model_gateway_mode_cannot_change_under_narrowing() {
+        let mut parent = model_spec("models", &["tier/strong"], Some(5.0));
+        parent.model.as_mut().unwrap().gateway = true;
+        let litellm_child = model_spec("models", &["tier/strong"], Some(2.0));
+        assert!(
+            narrow_grants(std::slice::from_ref(&parent), &[litellm_child])
+                .unwrap_err()
+                .contains("gateway mode")
+        );
+
+        let mut gateway_child = model_spec("models", &["tier/strong"], Some(2.0));
+        gateway_child.model.as_mut().unwrap().gateway = true;
+        assert!(
+            narrow_grants(std::slice::from_ref(&parent), &[gateway_child])
+                .unwrap_err()
+                .contains("budgetUsd")
+        );
+
+        let mut same_cap_child = model_spec("models", &["tier/strong"], Some(5.0));
+        same_cap_child.model.as_mut().unwrap().gateway = true;
+        assert!(narrow_grants(&[parent], &[same_cap_child]).is_ok());
+
+        let litellm_parent = model_spec("models", &["tier/strong"], Some(5.0));
+        let mut flipped_child = model_spec("models", &["tier/strong"], Some(2.0));
+        flipped_child.model.as_mut().unwrap().gateway = true;
+        assert!(
+            narrow_grants(&[litellm_parent], &[flipped_child])
+                .unwrap_err()
+                .contains("gateway mode")
+        );
+    }
+
+    #[test]
+    fn allow_push_options_narrows_and_rejects_widening_or_read_access() {
+        let parent = git_spec("repo", "seven30/routefit", GitAccess::Write, None);
+        assert!(!has_scoped_git_write_spec(std::slice::from_ref(&parent)));
+
+        let mut no_opts = parent.clone();
+        no_opts.git.as_mut().unwrap().allow_push_options = Some(false);
+        assert!(has_scoped_git_write_spec(std::slice::from_ref(&no_opts)));
+
+        // Narrowing from unset (allowed) to false succeeds.
+        assert!(
+            narrow_grants(
+                std::slice::from_ref(&parent),
+                std::slice::from_ref(&no_opts)
+            )
+            .is_ok()
+        );
+
+        // Widening from false back to unset or true is rejected.
+        assert!(narrow_grants(std::slice::from_ref(&no_opts), &[parent]).is_err());
+        let mut explicit_true = no_opts.clone();
+        explicit_true.git.as_mut().unwrap().allow_push_options = Some(true);
+        assert!(narrow_grants(std::slice::from_ref(&no_opts), &[explicit_true]).is_err());
+
+        // Narrowing write(allowPushOptions=false) to read(None) succeeds.
+        let read_only = git_spec("repo", "seven30/routefit", GitAccess::Read, None);
+        assert!(narrow_grants(&[no_opts], &[read_only]).is_ok());
+
+        // allowPushOptions on a read grant is rejected by validate().
+        let read_with_flag = GitGrant {
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Read,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+            allow_push_options: Some(false),
+        };
+        assert!(read_with_flag.validate().is_err());
     }
 }

@@ -110,6 +110,19 @@ impl MachineDef {
     pub fn hop_limit(&self) -> u32 {
         self.hop_limit.unwrap_or(DEFAULT_HOP_LIMIT)
     }
+
+    /// Whether any state in this definition declares a handler matching
+    /// `(kind, name)` (ignoring guards, senders and filters).
+    pub fn handles_event(&self, kind: EventKind, name: Option<&str>) -> bool {
+        self.states.values().any(|state| {
+            state.on.iter().any(|h| {
+                h.event.kind == kind
+                    && h.event.name.as_deref().is_none_or(|pattern| {
+                        name.is_some_and(|n| daimyo_kernel::caps::covers(pattern, n))
+                    })
+            })
+        })
+    }
 }
 
 /// Typed machine `data` (#4): a JSON Schema every committed value must
@@ -334,6 +347,9 @@ pub struct Capabilities {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StateTimeout {
+    /// CEL over data for the board item whose serving turns pause this deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits_item: Option<String>,
     /// How long after entry.
     pub after: Duration,
     /// The state entered when it fires.
@@ -538,12 +554,17 @@ pub enum Action {
     /// resolve path). Its end comes back once as an `approvalResolved`
     /// event named by its key (INV-APPROVAL-1).
     RequestApproval(RequestApprovalAction),
+    /// Take back a question this instance no longer needs answered.
+    WithdrawApproval(WithdrawApprovalAction),
 }
 
 /// `runTurn`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTurnAction {
+    /// CEL for the board item this member serves. Empty means no link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
     /// Opt in to safe launch retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<TurnRetry>,
@@ -611,6 +632,7 @@ impl Action {
             Action::SettleBoard(a) => Some(&a.completion),
             Action::CancelBoard(a) => Some(&a.completion),
             Action::RequestApproval(a) => Some(&a.completion),
+            Action::WithdrawApproval(a) => Some(&a.completion),
             Action::Recruit(a) => Some(&a.completion),
             Action::Retire(a) => a.completion.as_ref(),
             _ => None,
@@ -825,8 +847,8 @@ pub struct CallAction {
 /// with the same `key` is open, a repeat keeps it (nothing new is opened).
 /// It ends once, as `{kind: approvalResolved, name: <key>}` with payload
 /// `{approvalId, key, state, decision, values, resolvedBy, at}`, `state`
-/// being `resolved` or `expired` (or `canceled`, which only a stopping
-/// host does); a machine that stops cancels its open approvals.
+/// being `resolved`, `expired` or `canceled`. A machine may withdraw an
+/// open question. Stopping the machine cancels its remaining questions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestApprovalAction {
@@ -860,6 +882,19 @@ pub struct RequestApprovalAction {
     /// Name under `data` that receives the approval id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+}
+
+/// `withdrawApproval` ends only this instance's open question with this
+/// key. A winning withdrawal delivers `approvalResolved` with state
+/// `canceled` and no decision. If a resolution won, its answer stands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WithdrawApprovalAction {
+    /// Optional receipt for the withdrawal attempt.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
+    /// The original request's correlation key (CEL after `=`).
+    pub key: String,
 }
 
 /// `acquireLease`.
@@ -980,6 +1015,50 @@ mod tests {
             AuthorKind::parse(AuthorKind::Machine.as_str()),
             Some(AuthorKind::Machine)
         );
+    }
+
+    #[test]
+    fn handles_event_matches_across_states_and_globs() {
+        let def: MachineDef = serde_json::from_value(serde_json::json!({
+            "initial": "waiting",
+            "states": {
+                "waiting": {
+                    "messages": "defer",
+                    "on": [{"event": {"kind": "signal", "name": "go"}, "to": "listening"}]
+                },
+                "listening": {
+                    "on": [
+                        {"event": {"kind": "external", "name": "idle"}},
+                        {"event": {"kind": "external", "name": "swarm.*"}}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(def.handles_event(EventKind::External, Some("idle")));
+        assert!(def.handles_event(EventKind::External, Some("swarm.closed")));
+        assert!(!def.handles_event(EventKind::External, Some("closing")));
+        assert!(!def.handles_event(EventKind::External, None));
+
+        let unnamed: MachineDef = serde_json::from_value(serde_json::json!({
+            "initial": "only",
+            "states": {
+                "only": {"on": [{"event": {"kind": "external"}}]}
+            }
+        }))
+        .unwrap();
+        assert!(unnamed.handles_event(EventKind::External, Some("anything")));
+        assert!(unnamed.handles_event(EventKind::External, None));
+
+        let none: MachineDef = serde_json::from_value(serde_json::json!({
+            "initial": "only",
+            "states": {
+                "only": {"on": [{"event": {"kind": "board", "name": "done"}}]}
+            }
+        }))
+        .unwrap();
+        assert!(!none.handles_event(EventKind::External, Some("idle")));
+        assert!(none.handles_event(EventKind::Board, Some("done")));
     }
 }
 

@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    ref: &ci-templates 4151503e4d8496bf68024c20416552abf35a24a0
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -12,13 +12,20 @@ include:
       stage: prepare
       context: "."
       dockerfile: deploy/ci/Dockerfile
-      input_paths: deploy/ci
+      input_paths: "deploy/ci rust-toolchain.toml"
       mr_rules:
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes:
-            - deploy/ci/**
+            - deploy/ci/**/*
+            - rust-toolchain.toml
       protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  - project: so/ci-templates
+    ref: *ci-templates
+    file: /templates/rust-cache/template.yml
+  - project: so/ci-templates
+    ref: *ci-templates
+    file: /templates-v2/_pilot.yml
   - project: so/ci-templates
     ref: *ci-templates
     file: /templates-v2/oci-promote/template.yml
@@ -74,9 +81,11 @@ include:
       image: daimyo-native-binaries
       digest_var: DAIMYO_NATIVE_BINARIES_IMAGE
       target: native-binaries
+      needs: [rust-preflight]
       branch_tag: ""
       build_args: |
         DAIMYO_COOK=native
+        CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
         DAIMYO_GIT_SHA=$CI_COMMIT_SHA
       paths: &rust-inputs
@@ -88,11 +97,12 @@ include:
         - harness/molecule/patches/**/*
         - rust-toolchain.toml
         - .sqlx/**/*
-        - crates/**/*
-        - bins/*/Cargo.toml
-        - bins/daimyo-server/**/*
-        - bins/daimyo-sidecar/**/*
-        - bins/daimyoctl/**/*
+        # Keep top-level package inputs (manifests, build.rs, Cedar) and
+        # release source trees. Test-only merges reuse the published images.
+        - crates/*/*
+        - crates/*/{src,migrations}/**/*
+        - bins/*/*
+        - bins/{daimyo-exec,daimyo-server,daimyo-sidecar,daimyoctl}/src/**/*
         - Dockerfile
         - .dockerignore
   - local: .gitlab/ci/image.yml
@@ -137,10 +147,14 @@ include:
       image: daimyo-molecule
       digest_var: DAIMYO_MOLECULE_IMAGE
       target: molecule
+      needs: [rust-preflight, molecule-previous-ref]
       build_args: |
         DAIMYO_COOK=molecule
+        CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
-      paths:
+        DAIMYO_GIT_SHA=$CI_COMMIT_SHA
+        PREVIOUS_MOLECULE_IMAGE=$PREVIOUS_MOLECULE_IMAGE
+      paths: &molecule-paths
         - Cargo.toml
         - Cargo.lock
         - .cargo/config.toml
@@ -150,21 +164,22 @@ include:
         - Dockerfile
         - .dockerignore
         - .sqlx/**/*
-        - bins/*/Cargo.toml
-        - crates/*/Cargo.toml
-        - bins/daimyo-exec/**/*
-        - bins/daimyo-molecule/**/*
-        - bins/daimyo-sidecar/**/*
-        - crates/daimyo-a2a/**/*
-        - crates/daimyo-archive/**/*
-        - crates/daimyo-expr/**/*
-        - crates/daimyo-kernel/**/*
-        - crates/daimyo-launcher/**/*
-        - crates/daimyo-store/**/*
-        - crates/daimyo-supervise/**/*
-        - crates/daimyo-telemetry/**/*
-        - crates/daimyo-types/**/*
-        - crates/daimyo-workload/**/*
+        - bins/*/*
+        - crates/*/*
+        - bins/daimyo-exec/src/**/*
+        - bins/daimyo-molecule/src/**/*
+        - bins/daimyo-sidecar/src/**/*
+        - crates/daimyo-a2a/src/**/*
+        - crates/daimyo-archive/src/**/*
+        - crates/daimyo-expr/src/**/*
+        - crates/daimyo-kernel/src/**/*
+        - crates/daimyo-launcher/src/**/*
+        - crates/daimyo-store/src/**/*
+        - crates/daimyo-store/migrations/**/*
+        - crates/daimyo-supervise/src/**/*
+        - crates/daimyo-telemetry/src/**/*
+        - crates/daimyo-types/src/**/*
+        - crates/daimyo-workload/src/**/*
 
   - local: .gitlab/ci/image.yml
     inputs:
@@ -295,7 +310,7 @@ include:
       image: daimyo-harness-agy
       digest_var: HARNESS_AGY_IMAGE
       dockerfile: harness/agy/Dockerfile
-      paths: [sdk/typescript/**/*, harness/agy/**/*]
+      paths: [sdk/typescript/**/*, harness/agy/**/*, scripts/bun-version-guard.sh]
   - local: .gitlab/ci/image.yml
     inputs:
       ci_templates: *ci-templates
@@ -330,9 +345,9 @@ include:
       name: sandbox-tools
       image: sandbox-tools
       digest_var: SANDBOX_TOOLS_IMAGE
-      context: deploy/images/tools
+      context: .
       dockerfile: deploy/images/tools/Dockerfile
-      paths: [deploy/images/tools/**/*]
+      paths: [deploy/images/tools/**/*, scripts/bun-version-guard.sh]
   - local: .gitlab/ci/image.yml
     inputs:
       ci_templates: *ci-templates
@@ -343,6 +358,68 @@ include:
       dockerfile: deploy/images/nix/Dockerfile
       paths: [deploy/images/nix/**/*]
 
+# Keep the client checkout on the same audited revision as the includes.
+# Both advisory jobs use the separate MR engine and never publish.
+.daimyo-dagger-pilot:
+  extends: .aether-dagger-mr-pilot
+  stage: test
+  tags: [build-stack-heavy]
+  needs:
+    - job: rust-preflight
+      optional: true
+      artifacts: false
+  timeout: 45m
+  variables:
+    DAIMYO_DAGGER_REF: *ci-templates
+    MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
+  before_script:
+    - !reference [.aether-dagger-mr-pilot, before_script]
+    - |
+      work=$(mktemp -d)
+      trap 'rm -rf -- "$work"' EXIT
+      # ci-templates is internal. Limit its GitLab helper to this clone.
+      git -c "credential.${CI_SERVER_URL}.helper=" -c "credential.${CI_SERVER_URL}.helper="'!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f' \
+        clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
+      git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
+
+pilot:dagger-1:
+  extends: .daimyo-dagger-pilot
+  script:
+    - bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --groups budgets canary
+
+# Always manual, even when the two small test groups run automatically.
+pilot:dagger-1:workspace:
+  extends: .daimyo-dagger-pilot
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_COMMIT_REF_PROTECTED == "false"'
+      when: manual
+      allow_failure: true
+  timeout: 90m
+  script:
+    - |
+      threads=$(LIBTEST_THREAD_LIMIT=4 bash scripts/ci-libtest-threads.sh)
+      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --workspace \
+        test-report --daimyo=true --test-threads "$threads" export --path "$work/report"
+      # test-report preserves JUnit on failure. Export success alone is insufficient.
+      if ! grep -q '<testcase[ >]' "$work/report/junit.xml"; then
+        echo "Missing nextest report or no test cases" >&2
+        exit 1
+      fi
+      mv "$work/report/junit.xml" dagger-workspace.xml
+      mv "$work/report/exit-code" dagger-workspace.exit
+      result=$(cat dagger-workspace.exit)
+      if [ "$result" != 0 ]; then
+        echo "Dagger workspace tests failed, see the nextest report" >&2
+        exit 1
+      fi
+  artifacts:
+    when: always
+    access: developer
+    expire_in: 7 days
+    reports:
+      junit: dagger-workspace.xml
+    paths: [dagger-workspace.xml, dagger-workspace.exit]
+
 build:daimyo-native:
   timeout: 2h
 
@@ -351,6 +428,265 @@ build:daimyo-native:
 # 8654 hit the 1h default with the image built but not yet pushed.
 build:daimyo-molecule:
   timeout: 2h
+
+# Resolve the previously published linux/amd64 `daimyo-molecule:main` digest
+# before `build:daimyo-molecule` runs so the new image retains the prior
+# `molecule-agent.wasm` through rolling upgrades.
+molecule-previous-ref:
+  stage: check
+  tags: [build-stack-light]
+  image:
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.4.0@sha256:ea80add98bd3d4199c18e6cf75d2e7d71235c8f0ec4cda8db4e595bac100ec19
+    entrypoint: [""]
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        paths: *molecule-paths
+  script:
+    - |
+      set -eu
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      export DOCKER_CONFIG="$tmp/docker"
+      mkdir -p "$DOCKER_CONFIG"
+      ref="${CI_REGISTRY_IMAGE}/daimyo-molecule:main"
+      digest="$(skopeo inspect --override-os linux --override-arch amd64 "docker://${ref}" | jq -r '.Digest')"
+      case "$digest" in
+        sha256:*)
+          hex="${digest#sha256:}"
+          [ "${#hex}" -eq 64 ] && [ -z "$(printf '%s' "$hex" | tr -d '0-9a-f')" ] || {
+            echo "Invalid previous daimyo-molecule:main digest: $digest" >&2
+            exit 1
+          }
+          ;;
+        *)
+          echo "Missing or invalid previous daimyo-molecule:main digest: $digest" >&2
+          exit 1
+          ;;
+      esac
+      printf 'PREVIOUS_MOLECULE_IMAGE=%s@%s\n' "${CI_REGISTRY_IMAGE}/daimyo-molecule" "$digest" > previous-molecule.env
+      cat previous-molecule.env
+  artifacts:
+    expire_in: 1 day
+    reports:
+      dotenv: previous-molecule.env
+
+# Verify the pushed linux/amd64 Molecule runner digest, embedded agent
+# component(s), cold-launch verification report, Molecule source revision, and
+# Daimyo source SHA together, and publish one immutable JSON artifact record.
+molecule-artifact:
+  stage: publish
+  tags: [build-stack-medium]
+  image:
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.4.0@sha256:ea80add98bd3d4199c18e6cf75d2e7d71235c8f0ec4cda8db4e595bac100ec19
+    entrypoint: [""]
+  interruptible: false
+  needs:
+    - job: build:daimyo-molecule
+      artifacts: true
+    - job: rust-preflight
+      artifacts: true
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        paths: *molecule-paths
+  script:
+    - |
+      set -eu
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      # Public registry: verify unauthenticated pullability just like consumers.
+      export DOCKER_CONFIG="$tmp/docker"
+      mkdir -p "$DOCKER_CONFIG"
+
+      expected_repo="${CI_REGISTRY_IMAGE}/daimyo-molecule"
+      case "${DAIMYO_MOLECULE_IMAGE_DIGEST:-}" in
+        sha256:*)
+          digest_hex="${DAIMYO_MOLECULE_IMAGE_DIGEST#sha256:}"
+          [ "${#digest_hex}" -eq 64 ] && [ -z "$(printf '%s' "$digest_hex" | tr -d '0-9a-f')" ] || {
+            echo "Invalid DAIMYO_MOLECULE_IMAGE_DIGEST: ${DAIMYO_MOLECULE_IMAGE_DIGEST}" >&2
+            exit 1
+          }
+          ;;
+        *)
+          echo "Missing or invalid DAIMYO_MOLECULE_IMAGE_DIGEST: ${DAIMYO_MOLECULE_IMAGE_DIGEST:-}" >&2
+          exit 1
+          ;;
+      esac
+      expected_image="${expected_repo}@${DAIMYO_MOLECULE_IMAGE_DIGEST}"
+      if [ "${DAIMYO_MOLECULE_IMAGE:-}" != "$expected_image" ]; then
+        echo "DAIMYO_MOLECULE_IMAGE (${DAIMYO_MOLECULE_IMAGE:-}) != $expected_image" >&2
+        exit 1
+      fi
+
+      expected_molecule_rev="$(tr -d '\r\n' < molecule-rev.txt)"
+      [ "${#expected_molecule_rev}" -eq 40 ] && [ -z "$(printf '%s' "$expected_molecule_rev" | tr -d '0-9a-f')" ] || {
+        echo "Invalid molecule-rev.txt: $expected_molecule_rev" >&2
+        exit 1
+      }
+
+      skopeo inspect --override-os linux --override-arch amd64 "docker://${expected_image}" > "$tmp/inspect.json"
+      jq -e \
+        --arg digest "$DAIMYO_MOLECULE_IMAGE_DIGEST" \
+        --arg sha "$CI_COMMIT_SHA" '
+        .Os == "linux" and
+        .Architecture == "amd64" and
+        .Digest == $digest and
+        ((.Labels // {})["org.opencontainers.image.revision"] == $sha)
+      ' "$tmp/inspect.json" >/dev/null || {
+        echo "Image metadata verification failed for ${expected_image}:" >&2
+        jq '{Os, Architecture, Digest, revision: (.Labels // {})["org.opencontainers.image.revision"]}' "$tmp/inspect.json" >&2
+        exit 1
+      }
+
+      skopeo copy --override-os linux --override-arch amd64 "docker://${expected_image}" "dir:$tmp/img"
+      extract_from_layers() {
+        target="$1"
+        out="$2"
+        # Scan topmost layer first so overrides match OCI layer semantics.
+        for entry in $(jq -r '.layers | reverse | .[] | "\(.mediaType)|\(.digest)"' "$tmp/img/manifest.json"); do
+          media="${entry%%|*}"
+          ldigest="${entry#*|}"
+          blob="$tmp/img/${ldigest#sha256:}"
+          case "$media" in
+            *+gzip|*gzip) tar_flag="-z" ;;
+            *.tar) tar_flag="" ;;
+            *) echo "Unsupported layer mediaType: $media" >&2; exit 1 ;;
+          esac
+          tar $tar_flag -tf "$blob" > "$tmp/tar.list"
+          member="$(awk -v t="$target" '$0 == t || $0 == "./" t { print; exit }' "$tmp/tar.list")"
+          if [ -n "$member" ]; then
+            tar $tar_flag -xOf "$blob" "$member" > "$out"
+            return 0
+          fi
+        done
+        return 1
+      }
+
+      extract_from_layers "opt/molecule/components/agents/molecule-agent.sha256" "$tmp/agent.sha256" || {
+        echo "Missing opt/molecule/components/agents/molecule-agent.sha256 in ${expected_image}" >&2
+        exit 1
+      }
+      extract_from_layers "opt/molecule/components/agents/molecule-agent.wasm" "$tmp/agent.wasm" || {
+        echo "Missing opt/molecule/components/agents/molecule-agent.wasm in ${expected_image}" >&2
+        exit 1
+      }
+      extract_from_layers "opt/molecule/molecule-source.rev" "$tmp/image-molecule.rev" || {
+        echo "Missing opt/molecule/molecule-source.rev in ${expected_image}" >&2
+        exit 1
+      }
+      extract_from_layers "opt/molecule/verify-launch.json" "$tmp/verify-launch.json" || {
+        echo "Missing opt/molecule/verify-launch.json in ${expected_image}" >&2
+        exit 1
+      }
+
+      agent_component="$(tr -d '\r\n' < "$tmp/agent.sha256")"
+      agent_hex="$(sha256sum "$tmp/agent.wasm" | cut -d' ' -f1)"
+      computed_component="molecule-agent@sha256:${agent_hex}"
+      if [ "$agent_component" != "$computed_component" ]; then
+        echo "Agent pin file ($agent_component) != sha256(molecule-agent.wasm) ($computed_component)" >&2
+        exit 1
+      fi
+
+      previous_agent_component=""
+      previous_hex=""
+      if extract_from_layers "opt/molecule/components/agents/previous-molecule-agent.sha256" "$tmp/prev-agent.sha256"; then
+        previous_agent_component="$(tr -d '\r\n' < "$tmp/prev-agent.sha256")"
+        case "$previous_agent_component" in
+          molecule-agent@sha256:*)
+            previous_hex="${previous_agent_component#molecule-agent@sha256:}"
+            [ "${#previous_hex}" -eq 64 ] && [ -z "$(printf '%s' "$previous_hex" | tr -d '0-9a-f')" ] || {
+              echo "Invalid previous-molecule-agent.sha256: $previous_agent_component" >&2
+              exit 1
+            }
+            ;;
+          *)
+            echo "Invalid previous-molecule-agent.sha256: $previous_agent_component" >&2
+            exit 1
+            ;;
+        esac
+        extract_from_layers "opt/molecule/components/agents/previous-${previous_hex}.wasm" "$tmp/prev-agent.wasm" || {
+          echo "Missing opt/molecule/components/agents/previous-${previous_hex}.wasm in ${expected_image}" >&2
+          exit 1
+        }
+        computed_prev="molecule-agent@sha256:$(sha256sum "$tmp/prev-agent.wasm" | cut -d' ' -f1)"
+        if [ "$previous_agent_component" != "$computed_prev" ]; then
+          echo "Previous agent pin file ($previous_agent_component) != sha256(previous-${previous_hex}.wasm) ($computed_prev)" >&2
+          exit 1
+        fi
+      fi
+
+      jq -e \
+        --arg agent "$agent_component" \
+        --arg agent_digest "sha256:${agent_hex}" \
+        --arg prev "$previous_agent_component" \
+        --arg prev_digest "${previous_hex:+sha256:${previous_hex}}" '
+        .schema_version == 1 and
+        .agent_component == $agent and
+        .previous_agent_component == (if $prev == "" then null else $prev end) and
+        (.orgs | index("personal") != null and index("seven30") != null) and
+        .missing_component_rejected == true and
+        .turn_executed == true and
+        (.agents | index($agent_digest) != null) and
+        ($prev_digest == "" or (.agents | index($prev_digest) != null)) and
+        (.checks | length >= (if $prev == "" then 2 else 4 end)) and
+        (.checks | all(.outcome == "launched")) and
+        (.checks | any(.org == "personal" and .agent_component == $agent)) and
+        (.checks | any(.org == "seven30" and .agent_component == $agent)) and
+        ($prev == "" or (
+          (.checks | any(.org == "personal" and .agent_component == $prev)) and
+          (.checks | any(.org == "seven30" and .agent_component == $prev))
+        ))
+      ' "$tmp/verify-launch.json" >/dev/null || {
+        echo "Cold-launch verification report invalid for ${expected_image}:" >&2
+        cat "$tmp/verify-launch.json" >&2
+        exit 1
+      }
+
+      image_molecule_rev="$(tr -d '\r\n' < "$tmp/image-molecule.rev")"
+      if [ "$image_molecule_rev" != "$expected_molecule_rev" ]; then
+        echo "Image molecule-source.rev ($image_molecule_rev) != Cargo.toml ($expected_molecule_rev)" >&2
+        exit 1
+      fi
+
+      jq -n \
+        --arg platform "linux/amd64" \
+        --arg repository "$expected_repo" \
+        --arg image "$expected_image" \
+        --arg image_digest "$DAIMYO_MOLECULE_IMAGE_DIGEST" \
+        --arg agent_component "$agent_component" \
+        --arg previous_agent_component "$previous_agent_component" \
+        --arg source_sha "$CI_COMMIT_SHA" \
+        --arg molecule_rev "$image_molecule_rev" \
+        --slurpfile verify "$tmp/verify-launch.json" \
+        '{
+          schema_version: 1,
+          platform: $platform,
+          repository: $repository,
+          image: $image,
+          image_digest: $image_digest,
+          agent_component: $agent_component,
+          previous_agent_component: (if $previous_agent_component == "" then null else $previous_agent_component end),
+          agents: $verify[0].agents,
+          verify_launch: {
+            orgs: $verify[0].orgs,
+            missing_component_rejected: $verify[0].missing_component_rejected,
+            turn_executed: $verify[0].turn_executed
+          },
+          source_sha: $source_sha,
+          molecule_rev: $molecule_rev
+        }' > molecule-artifact.json
+      cat molecule-artifact.json
+  artifacts:
+    expire_in: never
+    paths:
+      - molecule-artifact.json
 
 # helm-test already covers deploy/helm/daimyo render invariants; disable duplicate chart:check.
 chart:check:

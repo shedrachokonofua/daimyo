@@ -27,6 +27,7 @@ use daimyo_types::crd::{
     ConfigRef, GrantAuth, GrantSpec, HeaderRef, HttpGrant, McpGrant, ModelGrant, OrgSpec, Quotas,
     Resources, SecretRef,
 };
+use daimyo_types::git_route::{GitRestriction, RunnerGitSupport};
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
 use daimyo_types::principal::{Actor, Principal};
@@ -870,6 +871,7 @@ fn model_grant() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["marrow-author".to_owned()],
             budget_usd: Some(5.0),
+            gateway: false,
         }),
         git: None,
         http: None,
@@ -4115,6 +4117,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                 model: Some(ModelGrant {
                     models: vec!["marrow-author".to_owned()],
                     budget_usd: Some(5.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,
@@ -7692,6 +7695,7 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
             refs: Some(vec!["refs/heads/cicada/a".to_owned()]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }],
     );
     let launch_spec = daimyo_launcher::LaunchSpec {
@@ -7947,15 +7951,18 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
     );
 }
 
-/// 1.5: ref-scoped Git write grants must be refused on the Molecule runtime at
-/// admission AND refused before credential installation on any legacy sidecar
+/// 1.5: scoped Git write grants are admitted on Molecule and Pod runtimes,
+/// and refused before credential installation on any legacy runner or sidecar
 /// that does not advertise `scoped-git-writes`.
 #[tokio::test]
 async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let harness = Harness::new(None).await;
     let principal = harness.principal();
 
-    // 1. Seed a Molecule agent with a scoped Git write grant -> admission must fail 403!
+    // 1. Seed a Molecule agent with a scoped Git write grant (including
+    //    `allowPushOptions: false`). Admission succeeds; launch against a
+    //    legacy backend that does not advertise `scoped-git-writes` MUST fail
+    //    start without installing the scoped Git grant.
     let mol_agent = "mol-scoped";
     {
         let mut conn = harness.store.engine_conn().await.unwrap();
@@ -7980,6 +7987,7 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
                 refs: Some(vec!["refs/heads/cicada/*".to_owned()]),
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: Some(false),
             }),
             http: None,
             mcp: None,
@@ -8045,8 +8053,15 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let mol_err = admission
         .create_task(&principal, &mol_req)
         .await
-        .expect_err("molecule runtime must refuse scoped git write grant");
+        .expect_err("no molecule runner reports either restriction of the grant");
     assert_eq!(mol_err.kind, ProblemKind::PolicyDenied);
+    assert!(
+        mol_err
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.ends_with(": refs, allowPushOptions")),
+        "{mol_err:?}"
+    );
     assert_eq!(
         mol_err.extra.get("code").and_then(Value::as_str),
         Some("scoped_git_unsupported_runtime")
@@ -8079,6 +8094,7 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
                 refs: Some(vec!["refs/heads/cicada/*".to_owned()]),
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }),
             http: None,
             mcp: None,
@@ -8201,6 +8217,30 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
         "expected legacy sidecar refusal message, got {:?}",
         ended.failure_message
     );
+
+    // 3. The same molecule agent launches once a runner reports every
+    //    restriction its grant sets.
+    let reporting = Arc::new(
+        daimyo_launcher::FakeBackend::new().with_molecule_git_support(RunnerGitSupport(vec![
+            [GitRestriction::Refs, GitRestriction::PushOptions].into(),
+        ])),
+    );
+    let deps = Arc::new(daimyo_engine::EngineDeps {
+        store: base_deps.store.clone(),
+        live: None,
+        backend: reporting,
+        broker: legacy_deps.broker.clone(),
+        archive: None,
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: base_deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+        search: base_deps.search.clone(),
+    });
+    let row = run_to_terminal(&harness, deps, mol_agent).await;
+    assert_eq!(row.state, TaskState::Succeeded);
 }
 
 /// R2 §2.3 + M2 waking branch:
@@ -8485,6 +8525,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
                 refs: Some(vec!["refs/heads/cicada/*".to_owned()]),
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }),
             http: None,
             mcp: None,
@@ -9638,6 +9679,7 @@ async fn persist_handle_if_not_revoked_aborts_when_revoked_during_scoped_install
                 refs: Some(vec!["refs/heads/cicada/*".into()]),
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }),
             http: None,
             mcp: None,
@@ -9950,7 +9992,58 @@ async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
         assert_eq!(task.state, TaskState::Succeeded, "{task:?}");
     }
     assert!(child.ended_at < parent.ended_at);
-    assert!(urgent.ended_at < late.ended_at, "priority goes first");
+    if urgent.ended_at >= late.ended_at {
+        async fn task_detail(tx: &mut PgConnection, id: &str) -> String {
+            #[derive(sqlx::FromRow)]
+            struct TaskDetailRow {
+                id: String,
+                state: String,
+                priority: Option<i16>,
+                created_at: chrono::DateTime<chrono::Utc>,
+                ended_at: Option<chrono::DateTime<chrono::Utc>>,
+                queue_started: Option<bool>,
+                queue_waited_secs: Option<i64>,
+            }
+            let row: TaskDetailRow = sqlx::query_as(
+                "SELECT id, state, priority, created_at, ended_at, queue_started, queue_waited_secs
+                 FROM tasks WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("task row");
+            let running_at: Option<String> = sqlx::query_scalar(
+                "SELECT event->>'time' FROM outbox
+                 WHERE event->>'type' = 'daimyo.task.state.v1'
+                   AND event->>'subject' LIKE '%' || $1
+                   AND event->'data'->>'state' = 'running'
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .expect("running event");
+            format!(
+                "id={} state={} priority={:?} created_at={} running_at={:?} ended_at={:?} queue_started={:?} queue_waited_secs={:?}",
+                row.id,
+                row.state,
+                row.priority,
+                row.created_at,
+                running_at,
+                row.ended_at,
+                row.queue_started,
+                row.queue_waited_secs
+            )
+        }
+        let mut tx = harness.store.engine_tx().await.expect("tx");
+        let urgent_detail = task_detail(&mut tx, &urgent.id).await;
+        let late_detail = task_detail(&mut tx, &late.id).await;
+        let parent_detail = task_detail(&mut tx, &parent.id).await;
+        let child_detail = task_detail(&mut tx, &child.id).await;
+        panic!(
+            "priority goes first:\n  urgent: {urgent_detail}\n  late:   {late_detail}\n  parent: {parent_detail}\n  child:  {child_detail}"
+        );
+    }
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM leases")
         .fetch_one(&mut *tx)
@@ -10237,4 +10330,592 @@ async fn a_slow_launch_keeps_its_place() {
     shutdown.cancel();
     engine.await.expect("stops");
     assert_eq!(backend.count("start"), 2, "each was launched once");
+}
+
+/// A backend serving a recording [`ScriptedAgent`] that captures every
+/// `LaunchSpec.deadline` and `TaskMessage.task.deadline`.
+struct DeadlineCaptureBackend {
+    agent: ScriptedAgent,
+    messages: Arc<Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+    launch_deadlines: Mutex<std::collections::BTreeMap<String, Vec<chrono::DateTime<chrono::Utc>>>>,
+    /// When armed, the first `start` call cancels this token and returns a
+    /// capacity error so the supervisor releases its lease before recording a
+    /// backend handle (exercising adoption/re-claim after `Standing::Begun`).
+    interrupt_first_start: Mutex<Option<CancellationToken>>,
+}
+
+impl DeadlineCaptureBackend {
+    async fn new(
+        interrupt_first_start: Option<CancellationToken>,
+    ) -> (
+        Arc<Self>,
+        Arc<Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+    ) {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let (agent, seen) = ScriptedAgent::spawn_recording(messages.clone()).await;
+        (
+            Arc::new(Self {
+                agent,
+                messages,
+                launch_deadlines: Mutex::new(std::collections::BTreeMap::new()),
+                interrupt_first_start: Mutex::new(interrupt_first_start),
+            }),
+            seen,
+        )
+    }
+
+    fn launch_deadlines(&self, task: &TaskId) -> Vec<chrono::DateTime<chrono::Utc>> {
+        self.launch_deadlines
+            .lock()
+            .expect("lock")
+            .get(task.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn message_deadlines(&self, task: &TaskId) -> Vec<chrono::DateTime<chrono::Utc>> {
+        self.messages
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|msg| &msg.task.id == task)
+            .map(|msg| msg.task.deadline)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Backend for DeadlineCaptureBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.launch_deadlines
+            .lock()
+            .expect("lock")
+            .entry(spec.target.workload.to_string())
+            .or_default()
+            .push(spec.deadline);
+        if let Some(shutdown) = self.interrupt_first_start.lock().expect("lock").take() {
+            shutdown.cancel();
+            return Err(LaunchError::Capacity("simulated re-claim".to_owned()));
+        }
+        Ok((
+            Handle(json!({"task": "deadline-capture"})),
+            self.agent.url().clone(),
+        ))
+    }
+
+    async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        Ok(Some(self.agent.url().clone()))
+    }
+
+    async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
+        Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+        _timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+async fn pg_now(harness: &Harness) -> chrono::DateTime<chrono::Utc> {
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("now")
+}
+
+async fn set_turn_group_capacity(harness: &Harness, projects: Value, capacity: u32) {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE orgs SET spec = spec || $1")
+        .bind(json!({"leaseGroups": {"agents": {
+            "capacity": capacity, "projects": projects, "lifetime": "turn"}}}))
+        .execute(&mut *tx)
+        .await
+        .expect("update capacity");
+    daimyo_store::log_wake::notify_work(&mut tx, daimyo_store::lease_groups::WAKE_TOPIC)
+        .await
+        .expect("wake");
+    tx.commit().await.expect("commit");
+}
+
+async fn grant_expiries(harness: &Harness, task: &TaskId) -> Vec<chrono::DateTime<chrono::Utc>> {
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query_scalar("SELECT expires_at FROM grants_issued WHERE workload_id = $1 ORDER BY id")
+        .bind(task.as_str())
+        .fetch_all(&mut *conn)
+        .await
+        .expect("grants")
+}
+
+/// Wait > run budget before `Standing::Begun`: the committed post-grant row
+/// deadline is the single source of truth for minted grants, `LaunchSpec`,
+/// `TaskMessage`, and the running task, and is extended exactly once.
+#[tokio::test]
+async fn a_waiting_one_shot_uses_the_post_grant_deadline_everywhere() {
+    let harness = Harness::new(None).await;
+    let projects = json!([harness.project.as_str()]);
+    let _filler = limit_turns(&harness, projects.clone(), 0).await;
+    let (backend, _seen) = DeadlineCaptureBackend::new(None).await;
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+
+    let mut req = harness.request(AGENT, json!({"mode": "echo"}));
+    req.deadline = Some(Duration::from_secs(2));
+    let task = admission
+        .create_task(&harness.principal(), &req)
+        .await
+        .expect("admitted")
+        .id;
+    let pre_grant_deadline = harness.row(&task).await.deadline;
+
+    let (engine, shutdown) = start_engine(deps);
+    // Ensure the supervisor has loaded `pre_grant_deadline` and parked in `take_place`.
+    let mut claimed = false;
+    for _ in 0..100 {
+        if harness.row(&task).await.lease_owner.is_some() {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(claimed, "task should be claimed while waiting");
+
+    // Wait strictly longer than the 2s run budget while holding the task in line.
+    while pg_now(&harness).await <= pre_grant_deadline + chrono::Duration::milliseconds(400) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let waiting_row = harness.row(&task).await;
+    assert_eq!(waiting_row.state, TaskState::Admitted);
+    assert_eq!(waiting_row.deadline, pre_grant_deadline);
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let lease_created_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM leases WHERE holder_task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("lease created_at");
+    assert!(
+        daimyo_store::lease_groups::waits(&mut conn, &task)
+            .await
+            .expect("waits")
+    );
+    drop(conn);
+
+    let before_promote = pg_now(&harness).await;
+    set_turn_group_capacity(&harness, projects, 1).await;
+    let row = harness.terminal(&task).await;
+    let after_promote = pg_now(&harness).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert_eq!(row.state, TaskState::Succeeded, "{row:?}");
+    let extended = row.deadline - pre_grant_deadline;
+    assert!(
+        extended >= before_promote - lease_created_at
+            && extended <= after_promote - lease_created_at,
+        "expected exactly one wait extension (extended={extended:?}, min={:?}, max={:?})",
+        before_promote - lease_created_at,
+        after_promote - lease_created_at,
+    );
+    assert!(
+        row.deadline > before_promote + chrono::Duration::seconds(1),
+        "post-grant deadline should restore the run budget"
+    );
+    assert_eq!(backend.launch_deadlines(&task), vec![row.deadline]);
+    assert_eq!(backend.message_deadlines(&task), vec![row.deadline]);
+    let expiries = grant_expiries(&harness, &task).await;
+    assert!(!expiries.is_empty(), "expected minted grant row");
+    assert!(
+        expiries
+            .iter()
+            .all(|exp| *exp == row.deadline + chrono::Duration::minutes(5)),
+        "expected all grant expiries to match post-grant deadline + 5m: {expiries:?} vs {}",
+        row.deadline
+    );
+}
+
+/// Adopting / re-claiming a one-shot after `Standing::Begun` (before a backend
+/// handle is recorded) preserves the single post-grant deadline extension
+/// across `mint_context`, `LaunchSpec`, and `TaskMessage`.
+#[tokio::test]
+async fn a_reclaimed_one_shot_after_begun_keeps_one_deadline_extension() {
+    let harness = Harness::new(None).await;
+    let projects = json!([harness.project.as_str()]);
+    let _filler = limit_turns(&harness, projects.clone(), 0).await;
+    let first_shutdown = CancellationToken::new();
+    let (backend, _seen) = DeadlineCaptureBackend::new(Some(first_shutdown.clone())).await;
+    let first_deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(first_deps.clone());
+
+    let mut req = harness.request(AGENT, json!({"mode": "echo"}));
+    req.deadline = Some(Duration::from_secs(3));
+    let task = admission
+        .create_task(&harness.principal(), &req)
+        .await
+        .expect("admitted")
+        .id;
+    let pre_grant_deadline = harness.row(&task).await.deadline;
+
+    let first_token = first_shutdown.clone();
+    let first_engine = tokio::spawn(async move { Engine::new(first_deps).run(first_token).await });
+    let mut claimed = false;
+    for _ in 0..100 {
+        if harness.row(&task).await.lease_owner.is_some() {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(claimed, "task should be claimed while waiting");
+
+    while pg_now(&harness).await <= pre_grant_deadline + chrono::Duration::milliseconds(400) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let lease_created_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM leases WHERE holder_task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("lease created_at");
+    drop(conn);
+
+    let before_promote = pg_now(&harness).await;
+    set_turn_group_capacity(&harness, projects, 1).await;
+    first_engine.await.expect("first engine stops");
+    let after_first = pg_now(&harness).await;
+
+    let post_grant_row = harness.row(&task).await;
+    assert!(
+        matches!(
+            post_grant_row.state,
+            TaskState::Admitted | TaskState::Starting
+        ),
+        "unexpected state before re-claim: {:?}",
+        post_grant_row.state
+    );
+    assert!(post_grant_row.backend_handle.is_none());
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let begun_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT begun_at FROM leases WHERE holder_task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("lease begun_at");
+    // Simulate the crashed first replica's lease expiring so adoption re-claims immediately.
+    sqlx::query("UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("expire lease");
+    drop(conn);
+    assert!(begun_at.is_some(), "place should already be begun");
+    let extended = post_grant_row.deadline - pre_grant_deadline;
+    assert!(
+        extended >= before_promote - lease_created_at && extended <= after_first - lease_created_at,
+        "expected exactly one wait extension (extended={extended:?}, min={:?}, max={:?})",
+        before_promote - lease_created_at,
+        after_first - lease_created_at,
+    );
+
+    let (second_engine, second_shutdown) =
+        start_engine(harness.deps_with_backend(Duration::from_secs(30), backend.clone()));
+    let final_row = harness.terminal(&task).await;
+    second_shutdown.cancel();
+    second_engine.await.expect("second engine stops");
+
+    assert_eq!(final_row.state, TaskState::Succeeded, "{final_row:?}");
+    assert_eq!(
+        final_row.deadline, post_grant_row.deadline,
+        "re-claim/adoption must not extend the deadline a second time"
+    );
+    assert_eq!(
+        backend.launch_deadlines(&task),
+        vec![post_grant_row.deadline, post_grant_row.deadline]
+    );
+    assert_eq!(
+        backend.message_deadlines(&task),
+        vec![post_grant_row.deadline]
+    );
+    let expiries = grant_expiries(&harness, &task).await;
+    assert!(
+        expiries.len() >= 2,
+        "expected minted grant rows from both attempts, got {}",
+        expiries.len()
+    );
+    assert!(
+        expiries
+            .iter()
+            .all(|exp| *exp == post_grant_row.deadline + chrono::Duration::minutes(5)),
+        "expected all grant expiries to match post-grant deadline + 5m: {expiries:?} vs {}",
+        post_grant_row.deadline
+    );
+}
+
+/// External hard stops (shortened `tasks.deadline` on unqueued or waiting
+/// tasks) and cancellation during a queue wait remain enforced.
+#[tokio::test]
+async fn external_hard_stop_and_wait_cancellation_are_preserved() {
+    // (a) Unqueued task whose deadline is externally shortened past now times out unstarted.
+    let harness = Harness::new(None).await;
+    let (backend, _seen) = DeadlineCaptureBackend::new(None).await;
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let mut req = harness.request(AGENT, json!({"mode": "echo"}));
+    req.deadline = Some(Duration::from_secs(60));
+    let unqueued = admission
+        .create_task(&harness.principal(), &req)
+        .await
+        .expect("admitted")
+        .id;
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query("UPDATE tasks SET deadline = now() - interval '1 second' WHERE id = $1")
+        .bind(unqueued.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("shorten deadline");
+    drop(conn);
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&unqueued).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert!(backend.launch_deadlines(&unqueued).is_empty());
+    assert!(backend.message_deadlines(&unqueued).is_empty());
+
+    // (b) Waiting task canceled after pre-grant deadline ends canceled without extending deadline.
+    // (c) Waiting task whose deadline is externally shortened before promotion times out on launch
+    //     without sending a message.
+    let harness = Harness::new(None).await;
+    let projects = json!([harness.project.as_str()]);
+    let _filler = limit_turns(&harness, projects.clone(), 0).await;
+    let (backend, _seen) = DeadlineCaptureBackend::new(None).await;
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let user = harness.principal();
+
+    let mut cancel_req = harness.request(AGENT, json!({"mode": "echo"}));
+    cancel_req.deadline = Some(Duration::from_secs(2));
+    let to_cancel = admission
+        .create_task(&user, &cancel_req)
+        .await
+        .expect("admitted")
+        .id;
+    let pre_cancel_deadline = harness.row(&to_cancel).await.deadline;
+
+    let mut shorten_req = harness.request(AGENT, json!({"mode": "echo"}));
+    shorten_req.deadline = Some(Duration::from_secs(60));
+    let to_shorten = admission
+        .create_task(&user, &shorten_req)
+        .await
+        .expect("admitted")
+        .id;
+
+    let (engine, shutdown) = start_engine(deps);
+    for _ in 0..100 {
+        if harness.row(&to_cancel).await.lease_owner.is_some()
+            && harness.row(&to_shorten).await.lease_owner.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while pg_now(&harness).await <= pre_cancel_deadline + chrono::Duration::milliseconds(300) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    admission
+        .cancel(&user, &to_cancel, None)
+        .await
+        .expect("cancel");
+    let canceled = harness.terminal(&to_cancel).await;
+    assert_eq!(canceled.state, TaskState::Canceled);
+    assert_eq!(canceled.deadline, pre_cancel_deadline);
+    assert!(backend.launch_deadlines(&to_cancel).is_empty());
+    assert!(backend.message_deadlines(&to_cancel).is_empty());
+
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query("UPDATE tasks SET deadline = now() - interval '2 minutes' WHERE id = $1")
+        .bind(to_shorten.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("shorten waiting deadline");
+    drop(conn);
+    set_turn_group_capacity(&harness, projects, 1).await;
+    let timed_out = harness.terminal(&to_shorten).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(timed_out.state, TaskState::TimedOut);
+    assert!(backend.message_deadlines(&to_shorten).is_empty());
+}
+
+struct DrainingOnceBackend {
+    draining_url: Url,
+    healthy_agent: ScriptedAgent,
+    starts: std::sync::atomic::AtomicUsize,
+    finished: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl Backend for DrainingOnceBackend {
+    async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let n = self
+            .starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if n == 1 {
+            Ok((
+                Handle(json!({"task": "draining-1", "runner": "drain"})),
+                self.draining_url.clone(),
+            ))
+        } else {
+            Ok((
+                Handle(json!({"task": format!("healthy-{n}"), "runner": "healthy"})),
+                self.healthy_agent.url().clone(),
+            ))
+        }
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if handle.0.get("runner").and_then(Value::as_str) == Some("drain") {
+            Ok(Some(self.draining_url.clone()))
+        } else {
+            Ok(Some(self.healthy_agent.url().clone()))
+        }
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.finished.lock().expect("lock").push(handle.0.clone());
+        Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+        _timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+/// A draining runner answering HTTP 503 with JSON-RPC `CODE_RUNNER_DRAINING`
+/// (-32004) hands the unstarted one-shot task off to a non-draining runner
+/// instead of failing it.
+#[tokio::test]
+async fn draining_runner_hands_off_unstarted_one_shot_task_to_non_draining_runner() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+
+    let drain_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = drain_hits.clone();
+    let app = axum::Router::new()
+        .route("/readyz", get(|| async { StatusCode::OK }))
+        .route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": daimyo_a2a::CODE_RUNNER_DRAINING,
+                                "message": "the runner is draining and not accepting new turns",
+                                "data": { "reason": "draining" }
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let draining_url: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(DrainingOnceBackend {
+        draining_url,
+        healthy_agent: ScriptedAgent::spawn().await,
+        starts: std::sync::atomic::AtomicUsize::new(0),
+        finished: Mutex::new(Vec::new()),
+    });
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "echo"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    poll_count(
+        || {
+            backend
+                .finished
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|h| h.get("runner").and_then(Value::as_str) == Some("drain"))
+                .count()
+        },
+        1,
+    )
+    .await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded, "{row:?}");
+    assert_eq!(row.resumes_used, 0);
+    assert_eq!(backend.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(drain_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        backend
+            .finished
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|h| h.get("runner").and_then(Value::as_str) == Some("drain"))
+    );
 }

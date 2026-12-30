@@ -68,6 +68,19 @@ pub fn build_model_client() -> anyhow::Result<molecule_reqwest::Client> {
         .build()?)
 }
 
+/// Builds the outbound HTTP client for gateway model grants: no redirects and
+/// no automatic transport retries, so one logical call sends at most one request.
+pub fn build_gateway_model_client() -> anyhow::Result<molecule_reqwest::Client> {
+    Ok(molecule_reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(molecule_reqwest::redirect::Policy::none())
+        .retry(molecule_reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .user_agent(MODEL_USER_AGENT)
+        .build()?)
+}
+
 /// Computes a stable, non-secret hash of `(org, api_key)` used to scope
 /// tenant/key-bound cooldowns so one org's exhausted key never blocks another.
 pub fn scope_hash(org: &str, api_key: &str) -> String {
@@ -400,6 +413,10 @@ pub struct ProviderConfig {
     pub temperature: Option<f64>,
     /// Declared fallback aliases keyed by requested model alias.
     pub fallbacks: BTreeMap<String, Vec<String>>,
+    /// The upstream is a model gateway: send one request per logical model call
+    /// and return its typed error unchanged without retrying, failing over, or
+    /// cooling down models.
+    pub gateway: bool,
     /// Runner-wide scoped cooldown registry.
     pub cooldowns: Arc<ModelCooldowns>,
     /// Runner-wide model context-window cache (for fallback window re-checks).
@@ -434,6 +451,7 @@ pub struct ResilientOpenAiProvider {
     scope: String,
     temperature: Option<f64>,
     fallbacks: Vec<String>,
+    gateway: bool,
     cooldowns: Arc<ModelCooldowns>,
     model_limits: Arc<ModelLimitsCache>,
     primary_context_window: u32,
@@ -467,6 +485,7 @@ impl ResilientOpenAiProvider {
             scope,
             temperature: cfg.temperature,
             fallbacks,
+            gateway: cfg.gateway,
             cooldowns: cfg.cooldowns,
             model_limits: cfg.model_limits,
             primary_context_window: cfg.primary_context_window,
@@ -496,14 +515,22 @@ impl ResilientOpenAiProvider {
             return Ok(self.api_key.clone());
         };
         let current = grants.current();
-        let (base, key) = current
-            .model_named(names.get(alias).map(String::as_str))
+        let grant = current
+            .model_grant_named(names.get(alias).map(String::as_str))
             .ok_or_else(|| anyhow::anyhow!("model grant unavailable"))?;
         anyhow::ensure!(
-            normalize_base(base.as_str()) == self.upstream_base,
+            normalize_base(grant.upstream.as_str()) == self.upstream_base,
             "model gateway changed during turn"
         );
-        Ok(key.expose().to_owned())
+        anyhow::ensure!(
+            grant.gateway == self.gateway,
+            "model gateway mode changed during turn"
+        );
+        anyhow::ensure!(
+            grant.allows_model(alias),
+            "requested model {alias} is not permitted by this gateway grant"
+        );
+        Ok(grant.token.expose().to_owned())
     }
 
     fn remaining_deadline(&self) -> Duration {
@@ -591,12 +618,19 @@ impl ModelProvider for ResilientOpenAiProvider {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
-        let candidates = self.cooldowns.ordered_candidates(
-            &self.upstream_base,
-            &self.scope,
-            &self.primary_model,
-            &self.fallbacks,
-        );
+        // The model gateway owns retry, failover, and tier cooldowns. Bypass
+        // the local registry so cooldown state never skips the primary or
+        // triggers a second request.
+        let candidates = if self.gateway {
+            vec![self.primary_model.clone()]
+        } else {
+            self.cooldowns.ordered_candidates(
+                &self.upstream_base,
+                &self.scope,
+                &self.primary_model,
+                &self.fallbacks,
+            )
+        };
         if let Some(first) = candidates.first()
             && first != &self.primary_model
         {
@@ -623,7 +657,7 @@ impl ModelProvider for ResilientOpenAiProvider {
 
             // Re-resolve context window for fallback aliases so smaller fallback
             // windows trigger clean compaction rather than an oversized dispatch.
-            if self.secondary || candidate != &self.primary_model {
+            if !self.gateway && (self.secondary || candidate != &self.primary_model) {
                 let fallback_window = self
                     .model_limits
                     .resolve_context_window(
@@ -662,7 +696,10 @@ impl ModelProvider for ResilientOpenAiProvider {
                 .concurrency_max_total
                 .min(self.remaining_deadline() / 2);
             let mut concurrency_attempt: u32 = 0;
-            let mut server_retried = false;
+            // A gateway provider never gets the same-model retry. With only the
+            // primary candidate, every terminal error returns directly instead
+            // of failing over or recording a cooldown.
+            let mut server_retried = self.gateway;
 
             loop {
                 let mut req = self
@@ -687,6 +724,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                             Some(self.call_ids.clone()),
                             wire_names.clone(),
                         );
+                        stream.gateway = self.gateway;
                         // Peek before returning so a pre-first-delta empty
                         // `content_filter` can be retried once cleanly.
                         match stream.prime().await {
@@ -754,6 +792,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                             response.headers(),
                             &["x-ratelimit-scope", "x-rate-limit-scope"],
                         );
+                        let gateway_retry_after = header_raw(response.headers(), "retry-after");
                         let err_body = response.text().await.unwrap_or_default();
                         let action = classify_http_error(
                             code,
@@ -765,6 +804,32 @@ impl ModelProvider for ResilientOpenAiProvider {
                         );
                         let message =
                             format!("model endpoint returned {status}: {}", err_body.trim());
+
+                        if self.gateway {
+                            // Preserve the gateway's status, raw body, and
+                            // Retry-After unchanged without local retry,
+                            // failover, or cooldown classification.
+                            let message = match gateway_retry_after {
+                                Some(value) => format!("{message}; Retry-After: {value}"),
+                                None => message,
+                            };
+                            let outcome = match code {
+                                429 => "throttled",
+                                402 => "budget",
+                                _ => "error",
+                            };
+                            self.record_served(candidate, outcome);
+                            return Err(ModelFailure {
+                                kind: if code == 429 {
+                                    ErrorKind::Throttled
+                                } else {
+                                    ErrorKind::Other
+                                },
+                                message,
+                                partial_text: None,
+                            }
+                            .into());
+                        }
 
                         match action {
                             ErrorAction::BudgetExhausted => {
@@ -790,15 +855,16 @@ impl ModelProvider for ResilientOpenAiProvider {
                                 // while retry budget remains.
                                 let elapsed = call_started.elapsed();
                                 let budget_left = concurrency_budget.saturating_sub(elapsed);
-                                if !budget_left.is_zero() {
-                                    let exp = self.timing.concurrency_base.saturating_mul(
-                                        1u32.checked_shl(concurrency_attempt.min(10))
-                                            .unwrap_or(1024),
-                                    );
-                                    let target = retry_after
-                                        .unwrap_or(exp)
-                                        .min(self.timing.concurrency_max_sleep);
-                                    let sleep_for = jittered(target).min(budget_left);
+                                let exp = self.timing.concurrency_base.saturating_mul(
+                                    1u32.checked_shl(concurrency_attempt.min(10))
+                                        .unwrap_or(1024),
+                                );
+                                if let Some(sleep_for) = compute_retry_delay(
+                                    retry_after,
+                                    exp,
+                                    self.timing.concurrency_max_sleep,
+                                    budget_left,
+                                ) {
                                     concurrency_attempt = concurrency_attempt.saturating_add(1);
                                     self.metrics
                                         .model_retries_total
@@ -807,6 +873,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                                     tracing::warn!(
                                         model = %candidate,
                                         attempt = concurrency_attempt,
+                                        retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
                                         sleep_ms = sleep_for.as_millis() as u64,
                                         "concurrency 429; backing off and retrying same model"
                                     );
@@ -814,6 +881,14 @@ impl ModelProvider for ResilientOpenAiProvider {
                                         tokio::time::sleep(sleep_for).await;
                                     }
                                     continue;
+                                }
+                                if retry_after.is_some_and(|d| d > budget_left) {
+                                    tracing::warn!(
+                                        model = %candidate,
+                                        retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                                        budget_left_ms = budget_left.as_millis() as u64,
+                                        "concurrency 429 Retry-After exceeds remaining retry budget; stopping retries"
+                                    );
                                 }
                                 let err: anyhow::Error = ModelFailure {
                                     kind: ErrorKind::Throttled,
@@ -880,12 +955,13 @@ impl ModelProvider for ResilientOpenAiProvider {
                             ErrorAction::ServerError { retry_after } => {
                                 if !server_retried {
                                     let budget_left = self.remaining_deadline() / 2;
-                                    if !budget_left.is_zero() {
+                                    if let Some(sleep_for) = compute_retry_delay(
+                                        retry_after,
+                                        self.timing.server_retry_base,
+                                        Duration::from_secs(5),
+                                        budget_left,
+                                    ) {
                                         server_retried = true;
-                                        let target = retry_after
-                                            .unwrap_or(self.timing.server_retry_base)
-                                            .min(Duration::from_secs(5));
-                                        let sleep_for = jittered(target).min(budget_left);
                                         self.metrics
                                             .model_retries_total
                                             .with_label_values(&["server_error"])
@@ -893,6 +969,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                                         tracing::warn!(
                                             model = %candidate,
                                             status = code,
+                                            retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
                                             sleep_ms = sleep_for.as_millis() as u64,
                                             "upstream 5xx/529; retrying once before failover"
                                         );
@@ -900,6 +977,15 @@ impl ModelProvider for ResilientOpenAiProvider {
                                             tokio::time::sleep(sleep_for).await;
                                         }
                                         continue;
+                                    }
+                                    if retry_after.is_some_and(|d| d > budget_left) {
+                                        tracing::warn!(
+                                            model = %candidate,
+                                            status = code,
+                                            retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                                            budget_left_ms = budget_left.as_millis() as u64,
+                                            "upstream 5xx/529 Retry-After exceeds remaining retry budget; skipping retry"
+                                        );
                                     }
                                 }
                                 let err: anyhow::Error = ModelFailure {
@@ -1123,7 +1209,7 @@ pub(crate) fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
         && secs.is_finite()
         && secs >= 0.0
     {
-        return Some(Duration::from_secs_f64(secs.min(3600.0)));
+        return Duration::try_from_secs_f64(secs).ok();
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
         let delta = dt.with_timezone(&Utc) - Utc::now();
@@ -1172,7 +1258,7 @@ fn parse_body_retry_after(doc: &Value) -> Option<Duration> {
         .or_else(|| doc.get("retryAfter"))?;
     raw.as_f64()
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(|s| Duration::from_secs_f64(s.min(3600.0)))
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
 }
 
 fn is_budget_exhausted(lower: &str) -> bool {
@@ -1304,8 +1390,49 @@ fn classify_http_error(
     }
 }
 
-/// Applies decorrelated 50%–100% jitter to `target` so retrying runners do not
-/// stampede a busy backend in lockstep.
+/// Maximum upward jitter added on top of an explicit server `Retry-After` floor.
+const MAX_SERVER_WAIT_JITTER: Duration = Duration::from_secs(5);
+
+/// Computes the retry delay for a retryable provider response.
+///
+/// - Positive server `Retry-After` values are preserved as strict lower bounds
+///   (never shortened by local caps or downward jitter), jittered upward only
+///   within `budget_left`. If `server_wait > budget_left`, returns `None` so
+///   the caller fails fast or fails over rather than retrying early.
+/// - Missing, zero, or malformed hints fall back to `local_delay` capped at
+///   `local_cap` and jittered downward (50%–100%), clamped to `budget_left`.
+fn compute_retry_delay(
+    retry_after: Option<Duration>,
+    local_delay: Duration,
+    local_cap: Duration,
+    budget_left: Duration,
+) -> Option<Duration> {
+    match retry_after.filter(|d| !d.is_zero()) {
+        Some(server_wait) => {
+            if server_wait > budget_left {
+                return None;
+            }
+            let headroom = budget_left.saturating_sub(server_wait);
+            let jitter_cap = (server_wait / 5).min(MAX_SERVER_WAIT_JITTER).min(headroom);
+            let extra = if jitter_cap.is_zero() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs_f64(rand::rng().random_range(0.0..=jitter_cap.as_secs_f64()))
+            };
+            Some(server_wait.saturating_add(extra))
+        }
+        None => {
+            if budget_left.is_zero() {
+                return None;
+            }
+            let capped = local_delay.min(local_cap);
+            Some(jittered(capped).min(budget_left))
+        }
+    }
+}
+
+/// Applies decorrelated 50%–100% jitter to locally chosen `target` delays so
+/// retrying runners do not stampede a busy backend in lockstep.
 fn jittered(target: Duration) -> Duration {
     if target.is_zero() {
         return Duration::ZERO;
@@ -1646,9 +1773,16 @@ impl SseParser {
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, require_frame_end: bool) {
         if !self.buf.is_empty() {
             let frame = std::mem::take(&mut self.buf);
+            if require_frame_end {
+                // A gateway SSE frame is complete only at its blank line.
+                self.queue.push_back(Err(network_error(
+                    "gateway stream ended with an incomplete SSE frame",
+                )));
+                return;
+            }
             let decoded = String::from_utf8_lossy(&frame);
             match parse_sse_frame(&decoded) {
                 Ok(Some(ev)) => self.queue.push_back(Ok(ev)),
@@ -2131,6 +2265,9 @@ struct OpenAiSseStream {
     call_ids: Option<ModelCallIds>,
     synthetic_seq: Option<u64>,
     wire_names: WireToolNames,
+    /// Gateway streams are terminal only at a complete `[DONE]` frame.
+    gateway: bool,
+    saw_done: bool,
 }
 
 impl OpenAiSseStream {
@@ -2161,7 +2298,24 @@ impl OpenAiSseStream {
             call_ids,
             synthetic_seq: None,
             wire_names,
+            gateway: false,
+            saw_done: false,
         }
+    }
+
+    fn map_event(&mut self, event: &SseEvent) -> Mapped {
+        if self.gateway
+            && event.event != "done"
+            && let Some(error) = event.data.get("error").filter(|e| !e.is_null())
+        {
+            return Mapped::End(Err(ModelFailure {
+                kind: ErrorKind::Network,
+                message: format!("gateway model stream failed: {error}"),
+                partial_text: (!self.acc.text.is_empty()).then(|| self.acc.text.clone()),
+            }
+            .into()));
+        }
+        map_openai_event(&event.event, &event.data, &mut self.acc)
     }
 
     fn id_slot(&self) -> Arc<Mutex<Option<String>>> {
@@ -2189,7 +2343,12 @@ impl OpenAiSseStream {
         loop {
             if let Some(item) = self.parser.pop() {
                 match item {
-                    Ok(event) => return Some(event),
+                    Ok(event) => {
+                        if event.event == "done" {
+                            self.saw_done = true;
+                        }
+                        return Some(event);
+                    }
                     Err(err) => {
                         self.error = Some(err);
                         return None;
@@ -2204,9 +2363,14 @@ impl OpenAiSseStream {
                     return None;
                 }
                 None => {
-                    self.parser.flush();
+                    self.parser.flush(self.gateway);
                     return match self.parser.pop() {
-                        Some(Ok(event)) => Some(event),
+                        Some(Ok(event)) => {
+                            if event.event == "done" {
+                                self.saw_done = true;
+                            }
+                            Some(event)
+                        }
                         Some(Err(err)) => {
                             self.error = Some(err);
                             None
@@ -2226,7 +2390,7 @@ impl OpenAiSseStream {
                 self.done = true;
                 break;
             };
-            match map_openai_event(&event.event, &event.data, &mut self.acc) {
+            match self.map_event(&event) {
                 Mapped::Deltas(deltas) => {
                     self.pending.extend(deltas);
                     break;
@@ -2286,7 +2450,7 @@ impl ModelCompletionStream for OpenAiSseStream {
                 return Ok(None);
             };
             let had_id = self.acc.response_id.is_some();
-            let mapped = map_openai_event(&event.event, &event.data, &mut self.acc);
+            let mapped = self.map_event(&event);
             if !had_id && self.acc.response_id.is_some() {
                 self.sync_response_id();
             }
@@ -2308,7 +2472,7 @@ impl ModelCompletionStream for OpenAiSseStream {
         if !self.done {
             self.done = true;
             while let Some(event) = self.next_event().await {
-                match map_openai_event(&event.event, &event.data, &mut self.acc) {
+                match self.map_event(&event) {
                     Mapped::End(Ok(())) => break,
                     Mapped::End(Err(err)) => {
                         self.error = Some(err);
@@ -2327,6 +2491,17 @@ impl ModelCompletionStream for OpenAiSseStream {
                 failure.partial_text = Some(std::mem::take(&mut self.acc.text));
             }
             return Err(err);
+        }
+        if self.gateway && !self.saw_done {
+            return Err(ModelFailure {
+                kind: ErrorKind::Network,
+                message: format!(
+                    "gateway model {} stream closed before a complete [DONE] frame",
+                    self.served_model
+                ),
+                partial_text: (!self.acc.text.is_empty()).then(|| self.acc.text.clone()),
+            }
+            .into());
         }
         if self.acc.finish_reason.is_none() {
             return Err(ModelFailure {
@@ -2483,6 +2658,7 @@ mod tests {
         fallbacks.insert("moira/frontier".to_owned(), vec!["moira/strong".to_owned()]);
 
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/frontier".to_owned(),
@@ -2593,6 +2769,7 @@ mod tests {
         // Turn 1 (org A): hits tier_exhausted on moira/strong, fails over to moira/balanced.
         let served1 = ServedModelTracker::new();
         let p1 = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2625,6 +2802,7 @@ mod tests {
         // Turn 2 (org B): skips cooled shared tier moira/strong and dispatches directly to moira/balanced!
         let served2 = ServedModelTracker::new();
         let p2 = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2709,6 +2887,7 @@ mod tests {
 
         // Org A gets org-scoped 429 on moira/strong and fails over.
         let p_a = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2733,6 +2912,7 @@ mod tests {
         // Org B MUST still dispatch directly to moira/strong!
         let served_b = ServedModelTracker::new();
         let p_b = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base.clone(),
             primary_model: "moira/strong".to_owned(),
@@ -2816,6 +2996,7 @@ mod tests {
         let mut fallbacks = BTreeMap::new();
         fallbacks.insert("moira/large".to_owned(), vec!["moira/tiny".to_owned()]);
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: "moira/large".to_owned(),
@@ -2911,6 +3092,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_errors_leave_cooldowns_and_retry_metrics_untouched() {
+        for status in [429, 402, 503, 529] {
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        [("retry-after", "30")],
+                        "{\"error\":{\"type\":\"quota\",\"code\":\"allowance/expired\"}}",
+                    )
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let cooldowns = Arc::new(ModelCooldowns::new());
+            let metrics = Arc::new(RunnerMetrics::new());
+            let provider = ResilientOpenAiProvider::new(ProviderConfig {
+                gateway: true,
+                client: build_model_client().unwrap(),
+                upstream_base: base,
+                primary_model: "tier/strong".to_owned(),
+                api_key: "tok-test".to_owned(),
+                org: "personal".to_owned(),
+                temperature: None,
+                fallbacks: [("tier/strong".to_owned(), vec!["tier/balanced".to_owned()])].into(),
+                cooldowns: cooldowns.clone(),
+                model_limits: Arc::new(ModelLimitsCache::new()),
+                primary_context_window: 200_000,
+                default_context_window: 200_000,
+                deadline: Instant::now() + Duration::from_secs(30),
+                metrics: metrics.clone(),
+                served: ServedModelTracker::new(),
+                call_ids: ModelCallIds::new(),
+                timing: fast_timing(),
+            });
+            let error = match provider.complete(simple_request("hi")).await {
+                Ok(_) => panic!("gateway error status {status} unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("allowance/expired"));
+            assert!(
+                cooldowns.entries.lock().unwrap().is_empty(),
+                "status {status}"
+            );
+            for reason in [
+                "concurrency_429",
+                "server_error",
+                "transport",
+                "content_filter",
+            ] {
+                assert_eq!(
+                    metrics
+                        .model_retries_total
+                        .with_label_values(&[reason])
+                        .get(),
+                    0,
+                    "status {status} recorded {reason}"
+                );
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_model_allowlist_denies_disallowed_and_allows_permitted_alias() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, SeqCst);
+                    ok_sse("ok")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let file = daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Session(
+                daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
+            vec![daimyo_types::grants::IssuedGrant::Model {
+                name: "gw".into(),
+                token: daimyo_types::grants::SecretString::new("tok-gw"),
+                upstream: base.parse().unwrap(),
+                fallbacks: Default::default(),
+                gateway: true,
+                models: vec!["tier/balanced".into()],
+            }],
+        );
+        let grants = Arc::new(crate::grants::GrantsCell::new(file));
+        let make_provider = |alias: &str, secondary: bool| {
+            ResilientOpenAiProvider::new(ProviderConfig {
+                gateway: true,
+                client: build_model_client().unwrap(),
+                upstream_base: base.clone(),
+                primary_model: alias.to_owned(),
+                api_key: "tok-gw".to_owned(),
+                org: "personal".to_owned(),
+                temperature: None,
+                fallbacks: BTreeMap::new(),
+                cooldowns: Arc::new(ModelCooldowns::new()),
+                model_limits: Arc::new(ModelLimitsCache::new()),
+                primary_context_window: 200_000,
+                default_context_window: 200_000,
+                deadline: Instant::now() + Duration::from_secs(30),
+                metrics: Arc::new(RunnerMetrics::new()),
+                served: ServedModelTracker::new(),
+                call_ids: ModelCallIds::new(),
+                timing: fast_timing(),
+            })
+            .with_grants(grants.clone(), BTreeMap::new(), secondary)
+        };
+
+        let denied = match make_provider("tier/strong", false)
+            .complete(simple_request("hi"))
+            .await
+        {
+            Ok(_) => panic!("disallowed primary model must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            denied
+                .to_string()
+                .contains("not permitted by this gateway grant"),
+            "{denied}"
+        );
+        let denied_secondary = match make_provider("tier/strong", true)
+            .complete(simple_request("hi"))
+            .await
+        {
+            Ok(_) => panic!("disallowed secondary model must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            denied_secondary
+                .to_string()
+                .contains("not permitted by this gateway grant"),
+            "{denied_secondary}"
+        );
+        assert_eq!(requests.load(SeqCst), 0);
+
+        let mut stream = make_provider("tier/balanced", false)
+            .complete(simple_request("hi"))
+            .await
+            .expect("allowed model succeeds");
+        assert_eq!(stream.finish().await.unwrap().message.content, "ok");
+        assert_eq!(requests.load(SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn server_503_retries_once_then_fails_over() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_c = seen.clone();
@@ -2938,6 +3279,7 @@ mod tests {
         let mut fallbacks = BTreeMap::new();
         fallbacks.insert("moira/strong".to_owned(), vec!["moira/balanced".to_owned()]);
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: "moira/strong".to_owned(),
@@ -2986,6 +3328,7 @@ mod tests {
             );
         }
         ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: primary.to_owned(),
@@ -3733,6 +4076,7 @@ mod tests {
 
         let call_ids = ModelCallIds::new();
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: build_model_client().unwrap(),
             upstream_base: base,
             primary_model: "chatgpt/gpt-6.2-sol".to_owned(),
@@ -3922,6 +4266,276 @@ mod tests {
         assert_eq!(completion.message.tool_calls[1].name, colliding_dotted);
         assert_eq!(completion.message.tool_calls[2].name, overlong);
         assert!(seen_body.lock().unwrap().is_some());
+        server.abort();
+    }
+
+    #[test]
+    fn parse_retry_after_handles_http_date_zero_large_seconds_and_malformed() {
+        let header_with = |value: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+            headers
+        };
+
+        assert_eq!(parse_retry_after(&header_with("0")), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(&header_with("60")),
+            Some(Duration::from_secs(60))
+        );
+        // No 3600 s clip on explicit numeric seconds.
+        assert_eq!(
+            parse_retry_after(&header_with("7200")),
+            Some(Duration::from_secs(7200))
+        );
+        let future_date = (Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        let parsed = parse_retry_after(&header_with(&future_date)).expect("future HTTP-date");
+        assert!(
+            parsed >= Duration::from_secs(55) && parsed <= Duration::from_secs(61),
+            "unexpected HTTP-date wait: {parsed:?}"
+        );
+        let past_date = (Utc::now() - chrono::Duration::seconds(60)).to_rfc2822();
+        assert_eq!(parse_retry_after(&header_with(&past_date)), None);
+        assert_eq!(parse_retry_after(&header_with("not-a-date")), None);
+        assert_eq!(parse_retry_after(&header_with("-5")), None);
+    }
+
+    #[test]
+    fn compute_retry_delay_preserves_positive_server_floor_and_rejects_over_budget() {
+        for local_cap in [Duration::from_secs(15), Duration::from_secs(5)] {
+            for _ in 0..20 {
+                let wait = compute_retry_delay(
+                    Some(Duration::from_secs(60)),
+                    Duration::from_millis(500),
+                    local_cap,
+                    Duration::from_secs(100),
+                )
+                .expect("60s fits in 100s budget");
+                assert!(
+                    wait >= Duration::from_secs(60) && wait <= Duration::from_secs(65),
+                    "server wait must stay in [60s, 65s], got {wait:?} (local_cap={local_cap:?})"
+                );
+            }
+        }
+
+        // Exact boundary fits with zero upward jitter.
+        assert_eq!(
+            compute_retry_delay(
+                Some(Duration::from_secs(60)),
+                Duration::from_millis(500),
+                Duration::from_secs(15),
+                Duration::from_secs(60),
+            ),
+            Some(Duration::from_secs(60))
+        );
+
+        // Out-of-budget positive Retry-After stops retrying instead of shortening.
+        assert_eq!(
+            compute_retry_delay(
+                Some(Duration::from_secs(60)),
+                Duration::from_millis(500),
+                Duration::from_secs(15),
+                Duration::from_secs(45),
+            ),
+            None
+        );
+
+        // Zero and missing hints use bounded local fallback (never immediate 0 ms spin).
+        for hint in [Some(Duration::ZERO), None] {
+            let wait = compute_retry_delay(
+                hint,
+                Duration::from_secs(30),
+                Duration::from_secs(15),
+                Duration::from_secs(100),
+            )
+            .expect("local fallback fits");
+            assert!(
+                wait >= Duration::from_millis(7_500) && wait <= Duration::from_secs(15),
+                "local fallback must be in [7.5s, 15s], got {wait:?} (hint={hint:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_fails_fast_when_retry_after_exceeds_budget() {
+        let attempts_429 = Arc::new(AtomicUsize::new(0));
+        let a429 = attempts_429.clone();
+        let app_429 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let a = a429.clone();
+                async move {
+                    a.fetch_add(1, SeqCst);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "60")],
+                        axum::Json(json!({
+                            "error": { "type": "concurrency", "message": "slots in use" }
+                        })),
+                    )
+                }
+            }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base1 = format!("http://{}/v1", l1.local_addr().unwrap());
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app_429).await;
+        });
+
+        let provider_429 = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base1,
+            primary_model: "moira/strong".to_owned(),
+            api_key: "sk-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            gateway: false,
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(4),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: fast_timing(),
+        });
+        let started = Instant::now();
+        let err = provider_429
+            .complete(simple_request("hi"))
+            .await
+            .err()
+            .expect("must fail fast");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            err.downcast_ref::<ModelFailure>().map(|f| f.kind),
+            Some(ErrorKind::Throttled)
+        );
+        assert_eq!(attempts_429.load(SeqCst), 1);
+        s1.abort();
+
+        let attempts_503 = Arc::new(AtomicUsize::new(0));
+        let a503 = attempts_503.clone();
+        let app_503 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let a = a503.clone();
+                async move {
+                    a.fetch_add(1, SeqCst);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "60")],
+                        "overloaded",
+                    )
+                }
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{}/v1", l2.local_addr().unwrap());
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app_503).await;
+        });
+
+        let provider_503 = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base2,
+            primary_model: "moira/strong".to_owned(),
+            api_key: "sk-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            gateway: false,
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(4),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: fast_timing(),
+        });
+        let started = Instant::now();
+        let err = provider_503
+            .complete(simple_request("hi"))
+            .await
+            .err()
+            .expect("must fail fast");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            err.downcast_ref::<ModelFailure>().map(|f| f.kind),
+            Some(ErrorKind::Other)
+        );
+        assert_eq!(attempts_503.load(SeqCst), 1);
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_uses_bounded_fallback_for_zero_retry_after() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let a = attempts.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let a = a.clone();
+                async move {
+                    if a.fetch_add(1, SeqCst) == 0 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "0")],
+                            axum::Json(json!({
+                                "error": { "type": "concurrency", "message": "slots in use" }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        ok_sse("ok").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base,
+            primary_model: "moira/strong".to_owned(),
+            api_key: "sk-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            gateway: false,
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(10),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: RetryTiming {
+                concurrency_base: Duration::from_millis(40),
+                concurrency_max_sleep: Duration::from_millis(100),
+                concurrency_max_total: Duration::from_secs(2),
+                server_retry_base: Duration::from_millis(40),
+            },
+        });
+        let started = Instant::now();
+        let mut stream = provider.complete(simple_request("hi")).await.unwrap();
+        while stream.next_delta().await.unwrap().is_some() {}
+        assert_eq!(stream.finish().await.unwrap().message.content, "ok");
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "zero Retry-After must still apply bounded fallback (>= 50% of 40ms)"
+        );
+        assert_eq!(attempts.load(SeqCst), 2);
         server.abort();
     }
 }

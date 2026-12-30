@@ -17,6 +17,17 @@ publish = false
 incremental = false
 debug = false
 
+# The large-day audit export test links, hashes and compresses over 1 GiB of
+# records. Unoptimized, the crates on that path take most of its run.
+[profile.dev.package]
+daimyo-archive = { opt-level = 3 }
+daimyo-store = { opt-level = 3 }
+serde_json = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+sqlx-core = { opt-level = 3 }
+sqlx-postgres = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+
 # Panics must unwind: the server catches them at its isolation boundaries
 # (CEL parsing, axum handlers, supervised background loops) and keeps
 # serving. `panic = "abort"` would turn each of those into a process exit.
@@ -54,9 +65,9 @@ daimyo-exec = { path = "bins/daimyo-exec", version = "0.1.0" }
 # --- molecule (SPEC-0003): the wasm agent host the molecule runner embeds ---
 # Pinned by revision: the runner and its component registry must agree on the
 # WIT the agent component was built against.
-molecule-host = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "7715bd7ed236f0fad9053b30db5a95958685b955" }
-molecule-cli = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "7715bd7ed236f0fad9053b30db5a95958685b955" }
-molecule-mcp = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "7715bd7ed236f0fad9053b30db5a95958685b955" }
+molecule-host = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "aca9f357eb7937aabf3f0ec03038a4e521e6c009" }
+molecule-cli = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "aca9f357eb7937aabf3f0ec03038a4e521e6c009" }
+molecule-mcp = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "aca9f357eb7937aabf3f0ec03038a4e521e6c009" }
 
 # --- async runtime ---------------------------------------------------------
 tokio = { version = "1.53.2", features = ["full"] }
@@ -190,6 +201,8 @@ prometheus = "0.14.0"
 thiserror = "2.0.21"
 anyhow = "1.0.104"
 bytes = "1.12.1"
+sha1 = "0.11.0"
+flate2 = "1.1"
 sha2 = "0.11.0"
 # Directory-relative file operations for the sidecar's tool files (§9.6):
 # a path is opened component by component without following symlinks.

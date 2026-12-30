@@ -19,10 +19,8 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 
 use daimyo_authz::{Action, Resource};
-use daimyo_exec::proto::{Describe, Reply, Request};
-use daimyo_exec::{
-    EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, HOME_DIR, SIGNAL_MARKER, TIMEOUT_MARKER, WORK_DIR,
-};
+use daimyo_exec::proto::{Describe, ExecOutcome, JobRunState, PROTOCOL_VERSION, Reply, Request};
+use daimyo_exec::{HOME_DIR, JOBS_DIR, WORK_DIR};
 use daimyo_store::log_wake::{LogWake, notify_work};
 use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
 use daimyo_store::swarm_sandbox_slots::{self, Bind, SandboxHead, Slot, SlotState};
@@ -35,6 +33,7 @@ use daimyo_types::session::SessionState;
 use daimyo_types::swarm::{PushFence, SwarmSandboxSpec};
 use daimyo_types::workload::Workload;
 
+use super::swarm_sandbox_vfs::{checked, identity, log_loss};
 use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
 use crate::error::{Result, SandboxError};
 use crate::exec::Target;
@@ -67,6 +66,8 @@ const OP_REPLY_CAP: usize = 192 * 1024 * 1024;
 const SHELL_GRACE: Duration = Duration::from_secs(15);
 /// The longest a shell command may run.
 const SHELL_MAX: Duration = Duration::from_secs(4 * 3600);
+/// Default upper bound advertised for remote shell jobs when caller omits or exceeds it.
+const SHELL_DEFAULT_MAX: Duration = Duration::from_secs(600);
 /// Slots and pods the sweeper handles per pass.
 const SWEEP_BATCH: i64 = 64;
 /// Slots released at once, so one slow save does not hold up the others.
@@ -86,6 +87,73 @@ fn refused(kind: ProblemKind, detail: impl Into<String>) -> SandboxError {
     SandboxError::Refused(Box::new(Problem::new(kind).with_detail(detail.into())))
 }
 
+fn contains_token_number(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let idx = start + offset;
+        let end = idx + needle.len();
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Returns true when `message` indicates file-descriptor exhaustion (`EMFILE` /
+/// `Error 24`, including dynamic-loader FD close failures) rather than an
+/// arbitrary command exit 127 or missing binary.
+pub(super) fn is_fd_exhaustion_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("too many open files")
+        || contains_token_number(&lower, "emfile")
+        || contains_token_number(&lower, "os error 24")
+        || contains_token_number(&lower, "errno 24")
+        || (lower.contains("cannot close file descriptor")
+            && contains_token_number(&lower, "error 24"))
+        || (lower.contains("error while loading shared libraries")
+            && contains_token_number(&lower, "error 24"))
+}
+
+/// Labels FD-exhaustion (`EMFILE`) failures distinctly in persisted `save_error`
+/// and rescue logs without misclassifying unrelated exit 127 failures.
+pub(super) fn classify_save_error(message: &str) -> String {
+    if is_fd_exhaustion_error(message)
+        && !message
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("emfile:")
+    {
+        format!("emfile: {message}")
+    } else {
+        message.to_owned()
+    }
+}
+
+fn quarantined_refusal(slot: &Slot) -> SandboxError {
+    let reason = slot
+        .save_error
+        .as_deref()
+        .map(|err| format!(": {err}"))
+        .unwrap_or_default();
+    SandboxError::Refused(Box::new(
+        Problem::new(ProblemKind::Conflict)
+            .with_detail(format!(
+                "this session's member container slot {} is quarantined{reason}",
+                slot.slot
+            ))
+            .with_extra("quarantined", json!(true)),
+    ))
+}
+
 pub(super) fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) -> SandboxError {
     SandboxError::Refused(Box::new(
         Problem::new(kind)
@@ -96,14 +164,12 @@ pub(super) fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) ->
 
 /// What stands between a member and its container.
 enum Waiting {
-    /// The pod is starting, or waits for room for `reason`.
+    /// The pod is starting, or waits for room for `reason` (node, quota, org, api).
     Pod { id: String, reason: Option<String> },
     /// The pod gives its containers back and a new one follows.
     Replacement,
     /// All `slots` containers are held.
     Slot { slots: i64 },
-    /// The org runs as many sandboxes as it may.
-    Org,
     /// The member's own earlier container is being reset.
     Reset,
 }
@@ -134,11 +200,6 @@ impl Waiting {
                 ProblemKind::Conflict,
                 format!("all {slots} member containers of the swarm are in use; you are in line"),
                 2,
-            ),
-            Self::Org => (
-                ProblemKind::Unavailable,
-                "the org runs as many sandboxes as its quota allows".to_owned(),
-                10,
             ),
             Self::Reset => (
                 ProblemKind::Conflict,
@@ -205,7 +266,8 @@ fn policy_args(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<Stri
     args
 }
 
-/// The `daimyo-exec shell` argv of one command.
+/// The `daimyo-exec shell` argv of one command (kept for direct `shell` tests).
+#[cfg(test)]
 pub fn shell_argv(
     class: &SandboxClassSpec,
     nix: bool,
@@ -232,11 +294,62 @@ pub fn shell_argv(
     argv
 }
 
+/// Returns whether a file operation must run under Landlock `--read-only`.
+pub fn op_read_only(op: &Request) -> bool {
+    !matches!(op, Request::Write { .. })
+}
+
 /// The `daimyo-exec op` argv of one file operation.
 pub fn op_argv(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<String> {
     let mut argv = vec![EXEC_BIN.to_owned(), "op".to_owned()];
     argv.extend(policy_args(class, nix, read_only));
     argv
+}
+
+/// The `daimyo-exec start-job` argv for a supervised job under [`JOBS_DIR`].
+pub fn start_job_argv(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<String> {
+    let mut argv = vec![
+        EXEC_BIN.to_owned(),
+        "start-job".to_owned(),
+        "--jobs-dir".to_owned(),
+        JOBS_DIR.to_owned(),
+    ];
+    argv.extend(policy_args(class, nix, read_only));
+    argv.extend(["--home".to_owned(), HOME_DIR.to_owned()]);
+    if nix {
+        argv.push("--nix-develop".to_owned());
+    }
+    argv
+}
+
+/// The `daimyo-exec read-job` argv for reading a supervised job's ordered log.
+pub fn read_job_argv(id: &str, cursor: u64, wait_ms: u64, max_bytes: u64) -> Vec<String> {
+    vec![
+        EXEC_BIN.to_owned(),
+        "read-job".to_owned(),
+        "--jobs-dir".to_owned(),
+        JOBS_DIR.to_owned(),
+        "--id".to_owned(),
+        id.to_owned(),
+        "--cursor".to_owned(),
+        cursor.to_string(),
+        "--wait-ms".to_owned(),
+        wait_ms.to_string(),
+        "--max-bytes".to_owned(),
+        max_bytes.to_string(),
+    ]
+}
+
+/// The `daimyo-exec stop-job` argv for stopping a supervised job.
+pub fn stop_job_argv(id: &str) -> Vec<String> {
+    vec![
+        EXEC_BIN.to_owned(),
+        "stop-job".to_owned(),
+        "--jobs-dir".to_owned(),
+        JOBS_DIR.to_owned(),
+        "--id".to_owned(),
+        id.to_owned(),
+    ]
 }
 
 /// The largest JSON request passed in argv instead of on the exec's stdin.
@@ -274,11 +387,17 @@ pub fn describe(spec: &SwarmSandboxSpec, class: &SandboxClassSpec, nix: bool) ->
     let shared = class.swarm.clone().unwrap_or_default();
     let mut text = format!(
         "A Linux container of this swarm's shared pod (sandbox class {}), yours alone during \
-         your turn. The working directory is {WORK_DIR} and HOME is {HOME_DIR}. The working \
+         your turn. The working directory is {WORK_DIR} and HOME is {HOME_DIR}. Sibling slots \
+         share the pod's loopback network namespace; derive bound local ports from \
+         ${} (base ${}, stride {}, slot index ${}) to avoid collisions. The working \
          directory is saved, except build output such as target/ and node_modules/. Between \
          turns you may get a fresh container: everything else, HOME and running processes \
          included, is then gone.",
-        spec.class
+        spec.class,
+        manifest::PORT_OFFSET_ENV,
+        manifest::SLOT_PORT_BASE_ENV,
+        manifest::SLOT_PORT_STRIDE,
+        manifest::SLOT_INDEX_ENV,
     );
     if let Some(description) = shared.description.as_deref().filter(|d| !d.is_empty()) {
         text.push_str(" Image: ");
@@ -300,27 +419,25 @@ pub fn describe(spec: &SwarmSandboxSpec, class: &SandboxClassSpec, nix: bool) ->
     }
     Describe {
         enabled: true,
+        protocol_version: PROTOCOL_VERSION,
         description: text,
         commands: shared.commands,
     }
 }
 
-/// What came out of one exec.
+/// What came out of one exec (tail kept, exact dropped byte counts).
 #[derive(Debug, Default)]
 struct Collected {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    truncated: bool,
+    stdout_dropped: u64,
+    stderr_dropped: u64,
     exit_code: Option<i32>,
     timed_out: bool,
 }
 
-pub(super) fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool) {
-    let room = cap.saturating_sub(buf.len());
-    if chunk.len() > room {
-        *truncated = true;
-    }
-    buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+pub(super) fn push_tail_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, dropped: &mut u64) {
+    daimyo_exec::proto::push_tail_capped(buf, chunk, cap, dropped);
 }
 
 pub(super) fn chunk(data: String, encoding: Option<String>) -> Vec<u8> {
@@ -333,46 +450,20 @@ pub(super) fn chunk(data: String, encoding: Option<String>) -> Vec<u8> {
     }
 }
 
-/// Strips `marker` (and the line break before it) from the end of `stderr`.
-fn strip_marker(stderr: &mut Vec<u8>, marker: &str) -> bool {
-    let text = String::from_utf8_lossy(stderr);
-    let Some(at) = text.rfind(marker) else {
-        return false;
-    };
-    if !text[at..]
-        .lines()
-        .next()
-        .is_some_and(|l| l.starts_with(marker))
-    {
-        return false;
+fn outcome_to_session_job(
+    outcome: &ExecOutcome,
+) -> (daimyo_types::jobs::JobState, Option<i32>, String) {
+    use daimyo_types::jobs::JobState;
+    match outcome {
+        ExecOutcome::Exited(0) => (JobState::Succeeded, Some(0), "exit 0".to_owned()),
+        ExecOutcome::Exited(code) => (JobState::Failed, Some(*code), format!("exit {code}")),
+        ExecOutcome::Signaled(sig) => (JobState::Failed, None, format!("killed by signal {sig}")),
+        ExecOutcome::TimedOut => (JobState::Failed, None, "timed out".to_owned()),
+        ExecOutcome::NotStarted(reason) => {
+            (JobState::Failed, None, format!("not started: {reason}"))
+        }
+        ExecOutcome::Lost(reason) => (JobState::Lost, None, format!("lost: {reason}")),
     }
-    let cut = text[..at].trim_end_matches('\n').len();
-    stderr.truncate(cut);
-    true
-}
-
-/// The reply of a shell command from its exec.
-fn shell_reply(mut out: Collected) -> Result<Reply> {
-    let exit_code = match out.exit_code {
-        Some(EXIT_TIMED_OUT) if strip_marker(&mut out.stderr, TIMEOUT_MARKER) => {
-            out.timed_out = true;
-            None
-        }
-        Some(EXIT_SIGNALED) if strip_marker(&mut out.stderr, SIGNAL_MARKER) => None,
-        Some(EXIT_SETUP) if out.stderr.starts_with(b"daimyo-exec: ") => {
-            return Err(SandboxError::Exec(
-                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            ));
-        }
-        code => code,
-    };
-    Ok(Reply::Exec {
-        exit_code,
-        stdout: out.stdout,
-        stderr: out.stderr,
-        truncated: out.truncated,
-        timed_out: out.timed_out,
-    })
 }
 
 /// Runs `work` in a task of its own, so that a caller that goes away (a
@@ -385,7 +476,264 @@ async fn detached<T: Send + 'static>(
         .map_err(|err| SandboxError::Exec(format!("workspace task ended: {err}")))?
 }
 
+/// Request body for `POST /v1/swarms/{id}/sandbox/tunnel`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SwarmTunnelRequest {
+    /// Grant name, for logs.
+    pub name: String,
+    /// Control WebSocket URL (`wss://` or `ws://`).
+    pub url: String,
+    /// Workload task token sent to the tunnel server on stdin (never argv/env/logs).
+    pub token: String,
+    /// Optional loopback port allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<u16>>,
+}
+
+/// Drops the tunnel exec cleanly when the streaming HTTP response ends.
+struct TunnelStream {
+    rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl futures::Stream for TunnelStream {
+    type Item = std::result::Result<bytes::Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
+    }
+}
+
+impl Drop for TunnelStream {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+// Molecule 522158567a98 automatically reads parent AGENTS.md files and
+// read_agents_md turns every error into absence. Direct reads look identical.
+fn visible(req: &Request) -> bool {
+    match req {
+        Request::ReadJob { .. } | Request::StopJob { .. } => false,
+        Request::Read { path, .. } => {
+            std::path::Path::new(path).file_name() != Some(std::ffi::OsStr::new("AGENTS.md"))
+        }
+        Request::Exec { .. }
+        | Request::Start { .. }
+        | Request::Write { .. }
+        | Request::Glob { .. }
+        | Request::Grep { .. } => true,
+    }
+}
+
+fn loss_reply(outcome: &str) -> Reply {
+    Reply::failed(format!(
+        "The sandbox restarted and this workspace was emptied. {outcome} Changes since that save, the home folder, /tmp and running processes are lost."
+    ))
+}
+
 impl SandboxService {
+    /// Opens a streaming `daimyo-sidecar tunnel` exec inside the calling
+    /// member's swarm pod (`tunnel` container) so Deskplane can reach loopback
+    /// ports served by any member container in the pod.
+    ///
+    /// Never launches a pod on its own: callers open the tunnel once a pod is
+    /// already `Ready`. Closing the returned stream signals `close` on stdin
+    /// and aborts the exec; if stdin stalls, the sidecar self-terminates after
+    /// its heartbeat timeout.
+    pub async fn swarm_sandbox_tunnel(
+        &self,
+        principal: &Principal,
+        req: SwarmTunnelRequest,
+    ) -> std::result::Result<
+        crate::exec::BoxStream<std::result::Result<bytes::Bytes, std::convert::Infallible>>,
+        Problem,
+    > {
+        self.swarm_sandbox_tunnel_inner(principal, req)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn swarm_sandbox_tunnel_inner(
+        &self,
+        principal: &Principal,
+        req: SwarmTunnelRequest,
+    ) -> Result<crate::exec::BoxStream<std::result::Result<bytes::Bytes, std::convert::Infallible>>>
+    {
+        if req.name.trim().is_empty() || req.name.len() > 128 {
+            return Err(SandboxError::Invalid {
+                detail: "tunnel grant name must be 1..=128 characters".to_owned(),
+            });
+        }
+        if req.token.trim().is_empty() || req.token.len() > 32 * 1024 {
+            return Err(SandboxError::Invalid {
+                detail: "tunnel token must be 1..=32768 characters".to_owned(),
+            });
+        }
+        if req.url.len() > 2048 || !(req.url.starts_with("wss://") || req.url.starts_with("ws://"))
+        {
+            return Err(SandboxError::Invalid {
+                detail: "tunnel url must be an absolute ws:// or wss:// URL".to_owned(),
+            });
+        }
+        let member = self.member(principal).await?.ok_or_else(|| {
+            refused(
+                ProblemKind::PolicyDenied,
+                "swarm sandbox tunnels are for member sessions of a role its `sandbox` names",
+            )
+        })?;
+        let mut tx = self.store.org_tx(&member.org).await?;
+        let head = swarm_sandbox_slots::get(&mut tx, &member.swarm).await?;
+        let pod = match head.and_then(|h| h.sandbox_id) {
+            Some(sandbox_id) => sandboxes::get(&mut tx, &sandbox_id).await?,
+            None => None,
+        };
+        drop(tx);
+        let Some(pod) = pod.filter(|p| p.state == SandboxState::Ready) else {
+            return Err(retry(
+                ProblemKind::Conflict,
+                "the swarm's pod is not ready yet",
+                2,
+            ));
+        };
+        let Some(pod_name) = pod.pod.clone() else {
+            return Err(retry(
+                ProblemKind::Conflict,
+                "the swarm's pod has no pod name yet",
+                2,
+            ));
+        };
+        let pods = self.pods(&member.org);
+        let params = kube::api::AttachParams {
+            container: Some(manifest::TUNNEL_CONTAINER.to_owned()),
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+            ..kube::api::AttachParams::default()
+        };
+        let mut attached = pods
+            .exec(&pod_name, [manifest::SIDECAR_IMAGE_BIN, "tunnel"], &params)
+            .await
+            .map_err(|err| {
+                let text = err.to_string();
+                if text.contains("container not found") || text.contains("is not valid for pod") {
+                    retry(
+                        ProblemKind::Unavailable,
+                        "the swarm's pod predates the tunnel container; it will gain localhost tunneling on next launch",
+                        30,
+                    )
+                } else {
+                    SandboxError::from(err)
+                }
+            })?;
+        let Some(mut stdin) = attached.stdin() else {
+            attached.abort();
+            return Err(SandboxError::Exec(
+                "tunnel exec did not expose stdin".to_owned(),
+            ));
+        };
+        let mut start = serde_json::to_vec(&req).map_err(|err| SandboxError::Invalid {
+            detail: format!("serializing tunnel start: {err}"),
+        })?;
+        start.push(b'\n');
+        let mut stdout = attached.stdout();
+        let mut stderr = attached.stderr();
+        let status = attached.take_status();
+        let grant_name = req.name;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task_stop = stop.clone();
+        let (tx_out, rx_out) = tokio::sync::mpsc::channel(4);
+        let _ = tx_out.try_send(bytes::Bytes::from_static(b"ok\n"));
+
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if stdin.write_all(&start).await.is_err() || stdin.flush().await.is_err() {
+                attached.abort();
+                return;
+            }
+            drop(start);
+            let out_task = tokio::spawn(async move {
+                if let Some(mut r) = stdout.take() {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+            });
+            let err_name = grant_name.clone();
+            let err_task = tokio::spawn(async move {
+                if let Some(mut r) = stderr.take() {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        tracing::debug!(
+                            grant = %err_name,
+                            stderr = %String::from_utf8_lossy(&buf[..n]).trim(),
+                            "swarm tunnel sidecar"
+                        );
+                    }
+                }
+            });
+            let mut status_fut = Box::pin(async move {
+                match status {
+                    Some(fut) => {
+                        let _ = fut.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            });
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    () = task_stop.cancelled() => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            async {
+                                let _ = stdin.write_all(b"close\n").await;
+                                let _ = stdin.flush().await;
+                            },
+                        ).await;
+                        attached.abort();
+                        break;
+                    }
+                    () = &mut status_fut => {
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        if stdin.write_all(b"\n").await.is_err() || stdin.flush().await.is_err() {
+                            break;
+                        }
+                        if tx_out.send(bytes::Bytes::from_static(b"ok\n")).await.is_err() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                async {
+                                    let _ = stdin.write_all(b"close\n").await;
+                                    let _ = stdin.flush().await;
+                                },
+                            ).await;
+                            attached.abort();
+                            break;
+                        }
+                    }
+                }
+            }
+            out_task.abort();
+            err_task.abort();
+        });
+
+        Ok(Box::pin(TunnelStream { rx: rx_out, stop }))
+    }
+
     /// What the shell and file tools of `principal` run against, or
     /// `enabled: false` when it gets no member container (not a swarm member session,
     /// or its role has none).
@@ -401,6 +749,7 @@ impl SandboxService {
             )),
             Ok(None) => Ok(Describe {
                 enabled: false,
+                protocol_version: PROTOCOL_VERSION,
                 description: String::new(),
                 commands: Vec::new(),
             }),
@@ -476,16 +825,355 @@ impl SandboxService {
     }
 
     async fn swarm_sandbox_call_inner(&self, principal: &Principal, req: Request) -> Result<Reply> {
+        use tracing::Instrument as _;
+        let op_name = match &req {
+            Request::Exec { .. } => "exec",
+            Request::Read { .. } => "read",
+            Request::Write { .. } => "write",
+            Request::Glob { .. } => "glob",
+            Request::Grep { .. } => "grep",
+            Request::Start { .. } => "start",
+            Request::ReadJob { .. } => "readJob",
+            Request::StopJob { .. } => "stopJob",
+        };
+        let span = tracing::info_span!(
+            "daimyo.sandbox.call",
+            op = op_name,
+            sandbox_id = tracing::field::Empty,
+            slot = tracing::field::Empty,
+            queue_ms = tracing::field::Empty,
+            restore_ms = tracing::field::Empty,
+            exec_ms = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            exit_code = tracing::field::Empty,
+            signal = tracing::field::Empty,
+            dropped_bytes = tracing::field::Empty,
+            timeout_clamped = tracing::field::Empty,
+        );
+        self.swarm_sandbox_call_with_span(principal, req, span.clone())
+            .instrument(span)
+            .await
+    }
+
+    async fn swarm_sandbox_call_with_span(
+        &self,
+        principal: &Principal,
+        req: Request,
+        span: tracing::Span,
+    ) -> Result<Reply> {
         let member = self.member(principal).await?.ok_or_else(|| {
             refused(
                 ProblemKind::PolicyDenied,
                 "swarm sandbox calls are for member sessions of a role its `sandbox` names",
             )
         })?;
+        let queue_started = std::time::Instant::now();
         let (pod, slot) = self.place(&member).await?;
+        let queue_ms = u64::try_from(queue_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        span.record("sandbox_id", pod.id.as_str());
+        span.record("slot", slot.slot);
+        span.record("queue_ms", queue_ms);
+
+        self.call_in_slot(principal, member, pod, slot, req, span, queue_ms)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_in_slot(
+        &self,
+        principal: &Principal,
+        member: Member,
+        pod: SandboxRow,
+        mut slot: Slot,
+        req: Request,
+        span: tracing::Span,
+        queue_ms: u64,
+    ) -> Result<Reply> {
+        let restore_started = std::time::Instant::now();
+        // Only a checked helper that refused dispatch can repeat a request.
+        // A second interruption is surfaced rather than replayed indefinitely.
+        let mut repeat = false;
+        loop {
+            // A prepared slot is checked by the operation itself, so probe only
+            // after it refused, or when an open report may be delivered.
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let open = swarm_sandbox_slots::workspace_loss(&mut tx, &member.swarm, &member.session)
+                .await?
+                .is_some();
+            drop(tx);
+            let prepared = self.prepare(&member, &pod, &slot, repeat || open).await;
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let report =
+                swarm_sandbox_slots::workspace_loss(&mut tx, &member.swarm, &member.session)
+                    .await?;
+            slot = match prepared {
+                Ok(s) => s,
+                Err(e) if report.is_some() && !matches!(e, SandboxError::Refused(_)) => {
+                    return Ok(loss_reply(&format!("The restore failed: {e}.")));
+                }
+                Err(e) => return Err(e),
+            };
+            if visible(&req)
+                && let Some((version, restored)) = report
+            {
+                let message = match restored {
+                    Some(true) => "Daimyo restored the last saved files.",
+                    Some(false) => "No saved version exists.",
+                    // Only a release leaves this open, and it prepares nothing.
+                    None => "The restore failed: no preparation recorded a result.",
+                };
+                let reply = loss_reply(message);
+                // Acknowledge last, never detached from the caller. A newer
+                // report keeps its row and reaches the next visible call.
+                swarm_sandbox_slots::deliver_loss(&mut tx, &slot, &version).await?;
+                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                return Ok(reply);
+            }
+            drop(tx);
+            let restore_ms =
+                u64::try_from(restore_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            span.record("restore_ms", restore_ms);
+            let result = self
+                .dispatch(
+                    principal, &member, &pod, &slot, &req, &span, queue_ms, restore_ms,
+                )
+                .await;
+            if !matches!(result, Err(SandboxError::SlotMissing)) || repeat {
+                return result;
+            }
+            repeat = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        &self,
+        principal: &Principal,
+        member: &Member,
+        pod: &SandboxRow,
+        slot: &Slot,
+        req: &Request,
+        span: &tracing::Span,
+        queue_ms: u64,
+        restore_ms: u64,
+    ) -> Result<Reply> {
         let nix = self.member_nix(&member.class);
-        self.prepare(&member, &pod, &slot).await?;
-        match req {
+        let check = |argv| checked(argv, identity(slot).as_ref());
+        let reply = match req.clone() {
+            Request::Start {
+                id,
+                command,
+                cwd,
+                env,
+                stdin,
+                timeout_ms,
+                read_only,
+                background,
+                tool_call_id,
+                label,
+            } => {
+                if let Err(msg) = daimyo_exec::proto::validate_job_id(&id) {
+                    return Ok(Reply::failed(msg));
+                }
+                let requested = Duration::from_millis(timeout_ms);
+                let remaining = (pod.expires_at - Utc::now()).to_std().unwrap_or_default();
+                if remaining.is_zero() {
+                    return Err(retry(
+                        ProblemKind::Conflict,
+                        "the swarm's swarm pod is expiring; retry",
+                        5,
+                    ));
+                }
+                let max_allowed = SHELL_MAX.min(remaining);
+                let timeout = requested.min(max_allowed);
+                let timeout_clamped = requested > timeout;
+                let effective_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                span.record("timeout_clamped", timeout_clamped);
+                if background
+                    && let Ok(session_id) = daimyo_types::ids::SessionId::new(&member.session)
+                {
+                    let mut tx = self.store.org_tx(&member.org).await?;
+                    daimyo_store::session_jobs::register_remote_command(
+                        &mut tx,
+                        &session_id,
+                        member.org.as_str(),
+                        &id,
+                        &command,
+                        &cwd,
+                        &tool_call_id,
+                        &label,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                }
+                let start_req = Request::Start {
+                    id: id.clone(),
+                    command,
+                    cwd,
+                    env,
+                    stdin,
+                    timeout_ms: effective_timeout_ms,
+                    read_only,
+                    background,
+                    tool_call_id,
+                    label,
+                };
+                let input =
+                    serde_json::to_vec(&start_req).map_err(|err| SandboxError::Invalid {
+                        detail: err.to_string(),
+                    })?;
+                let argv = crate::exec::bounded_argv(
+                    check(start_job_argv(&member.class, nix, read_only)),
+                    OP_TIMEOUT,
+                );
+                let (argv, framed_stdin) = inline_stdin_argv(argv, input);
+                let out = self
+                    .run_in(
+                        principal,
+                        pod,
+                        slot,
+                        argv,
+                        Vec::new(),
+                        framed_stdin,
+                        OP_TIMEOUT,
+                        OP_REPLY_CAP,
+                        Some(member.spec.push_fence),
+                    )
+                    .await?;
+                match serde_json::from_slice::<Reply>(&out.stdout) {
+                    Ok(Reply::JobStarted { id, state, .. }) => Reply::JobStarted {
+                        id,
+                        state,
+                        queue_ms,
+                        restore_ms,
+                        timeout_clamped,
+                        effective_timeout_ms: Some(effective_timeout_ms),
+                    },
+                    Ok(other) => other,
+                    Err(err) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        if background
+                            && let Ok(session_id) =
+                                daimyo_types::ids::SessionId::new(&member.session)
+                        {
+                            let mut tx = self.store.org_tx(&member.org).await?;
+                            let _ = daimyo_store::session_jobs::settle_remote_command(
+                                &mut tx,
+                                &session_id,
+                                &id,
+                                daimyo_types::jobs::JobState::Failed,
+                                None,
+                                &format!("not started: {err}"),
+                                Some(0),
+                            )
+                            .await?;
+                            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                        }
+                        Reply::Failed {
+                            message: format!(
+                                "daimyo-exec start-job answered {err}: {}",
+                                stderr.trim()
+                            ),
+                        }
+                    }
+                }
+            }
+            Request::ReadJob {
+                id,
+                cursor,
+                wait_ms,
+                max_bytes,
+            } => {
+                let capped_wait = wait_ms.min(30_000);
+                let capped_bytes = max_bytes.clamp(1, 4 * 1024 * 1024);
+                let argv = crate::exec::bounded_argv(
+                    check(read_job_argv(&id, cursor, capped_wait, capped_bytes)),
+                    Duration::from_millis(capped_wait) + SHELL_GRACE,
+                );
+                let out = self
+                    .run_in(
+                        principal,
+                        pod,
+                        slot,
+                        argv,
+                        Vec::new(),
+                        Vec::new(),
+                        Duration::from_millis(capped_wait) + SHELL_GRACE,
+                        OP_REPLY_CAP,
+                        None,
+                    )
+                    .await?;
+                let reply: Reply = match serde_json::from_slice(&out.stdout) {
+                    Ok(r) => r,
+                    Err(err) => Reply::Failed {
+                        message: format!(
+                            "daimyo-exec read-job answered {err}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                    },
+                };
+                if let Reply::JobChunk {
+                    ref id,
+                    next_cursor,
+                    state: JobRunState::Finished,
+                    outcome: Some(ref outcome),
+                    exec_ms,
+                    dropped_bytes,
+                    ..
+                } = reply
+                {
+                    span.record("exec_ms", exec_ms);
+                    span.record("outcome", outcome.as_str());
+                    span.record("dropped_bytes", dropped_bytes);
+                    if let Some(code) = outcome.exit_code() {
+                        span.record("exit_code", code);
+                    }
+                    if let Some(sig) = outcome.signal() {
+                        span.record("signal", sig);
+                    }
+                    self.settle_if_registered(member, id, outcome, next_cursor)
+                        .await?;
+                }
+                reply
+            }
+            Request::StopJob { id } => {
+                let argv = crate::exec::bounded_argv(check(stop_job_argv(&id)), OP_TIMEOUT);
+                let out = self
+                    .run_in(
+                        principal,
+                        pod,
+                        slot,
+                        argv,
+                        Vec::new(),
+                        Vec::new(),
+                        OP_TIMEOUT,
+                        OP_REPLY_CAP,
+                        None,
+                    )
+                    .await?;
+                let reply: Reply = match serde_json::from_slice(&out.stdout) {
+                    Ok(r) => r,
+                    Err(err) => Reply::Failed {
+                        message: format!(
+                            "daimyo-exec stop-job answered {err}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                    },
+                };
+                if let Reply::JobStopped {
+                    ref id,
+                    state: JobRunState::Finished,
+                    outcome: Some(ref outcome),
+                } = reply
+                {
+                    span.record("outcome", outcome.as_str());
+                    if let Some(sig) = outcome.signal() {
+                        span.record("signal", sig);
+                    }
+                    self.settle_if_registered(member, id, outcome, 0).await?;
+                }
+                reply
+            }
             Request::Exec {
                 command,
                 cwd,
@@ -495,7 +1183,9 @@ impl SandboxService {
                 max_output_bytes,
                 read_only,
             } => {
-                let timeout = Duration::from_millis(timeout_ms).min(SHELL_MAX);
+                // Route foreground exec through durable start + read_job so
+                // outcomes, signals, tail output, and timeouts share one path.
+                let requested = Duration::from_millis(timeout_ms);
                 let remaining = (pod.expires_at - Utc::now()).to_std().unwrap_or_default();
                 if remaining.is_zero() {
                     return Err(retry(
@@ -504,36 +1194,188 @@ impl SandboxService {
                         5,
                     ));
                 }
-                let timeout = timeout.min(remaining);
-                let argv = shell_argv(&member.class, nix, &cwd, read_only, timeout, &command);
-                let out = self
+                let max_allowed = SHELL_DEFAULT_MAX.min(SHELL_MAX).min(remaining);
+                let timeout = requested.min(max_allowed);
+                let timeout_clamped = requested > timeout;
+                let effective_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                let job_id = format!("fg-{}", ulid::Ulid::generate());
+                let start_req = Request::Start {
+                    id: job_id.clone(),
+                    command,
+                    cwd,
+                    env,
+                    stdin,
+                    timeout_ms: effective_timeout_ms,
+                    read_only,
+                    background: false,
+                    tool_call_id: String::new(),
+                    label: String::new(),
+                };
+                let input =
+                    serde_json::to_vec(&start_req).map_err(|err| SandboxError::Invalid {
+                        detail: err.to_string(),
+                    })?;
+                let argv = crate::exec::bounded_argv(
+                    check(start_job_argv(&member.class, nix, read_only)),
+                    OP_TIMEOUT,
+                );
+                let (argv, framed_stdin) = inline_stdin_argv(argv, input);
+                let start_out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
-                        env,
-                        stdin,
-                        timeout + SHELL_GRACE,
-                        usize::try_from(max_output_bytes).unwrap_or(usize::MAX),
+                        Vec::new(),
+                        framed_stdin,
+                        OP_TIMEOUT,
+                        OP_REPLY_CAP,
                         Some(member.spec.push_fence),
                     )
                     .await?;
-                shell_reply(out)
+                match serde_json::from_slice::<Reply>(&start_out.stdout) {
+                    Ok(Reply::JobStarted { .. }) => {}
+                    Ok(Reply::Failed { message }) => {
+                        return Ok(Reply::Exec {
+                            outcome: ExecOutcome::NotStarted(message),
+                            exit_code: None,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            truncated: false,
+                            stdout_dropped_bytes: 0,
+                            stderr_dropped_bytes: 0,
+                            timed_out: false,
+                            queue_ms,
+                            restore_ms,
+                            exec_ms: 0,
+                            timeout_clamped,
+                            effective_timeout_ms: Some(effective_timeout_ms),
+                        });
+                    }
+                    other => {
+                        let msg = match other {
+                            Err(e) => format!(
+                                "start-job parse error {e}: {}",
+                                String::from_utf8_lossy(&start_out.stderr).trim()
+                            ),
+                            Ok(r) => format!("unexpected start-job reply: {r:?}"),
+                        };
+                        return Ok(Reply::Exec {
+                            outcome: ExecOutcome::NotStarted(msg),
+                            exit_code: None,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            truncated: false,
+                            stdout_dropped_bytes: 0,
+                            stderr_dropped_bytes: 0,
+                            timed_out: false,
+                            queue_ms,
+                            restore_ms,
+                            exec_ms: 0,
+                            timeout_clamped,
+                            effective_timeout_ms: Some(effective_timeout_ms),
+                        });
+                    }
+                }
+                let cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
+                let mut cursor = 0u64;
+                let mut combined = Vec::new();
+                let mut dropped_bytes = 0u64;
+                let mut exec_ms = 0u64;
+                let outcome = loop {
+                    let read_argv = crate::exec::bounded_argv(
+                        check(read_job_argv(&job_id, cursor, 15_000, 1024 * 1024)),
+                        Duration::from_secs(30),
+                    );
+                    let chunk_out = self
+                        .run_in(
+                            principal,
+                            pod,
+                            slot,
+                            read_argv,
+                            Vec::new(),
+                            Vec::new(),
+                            Duration::from_secs(30),
+                            OP_REPLY_CAP,
+                            None,
+                        )
+                        .await?;
+                    match serde_json::from_slice::<Reply>(&chunk_out.stdout) {
+                        Ok(Reply::JobChunk {
+                            bytes,
+                            next_cursor,
+                            state,
+                            outcome,
+                            exec_ms: ems,
+                            dropped_bytes: db,
+                            ..
+                        }) => {
+                            cursor = next_cursor;
+                            exec_ms = ems;
+                            dropped_bytes = dropped_bytes.max(db);
+                            push_tail_capped(&mut combined, &bytes, cap, &mut dropped_bytes);
+                            if state == JobRunState::Finished {
+                                break outcome.unwrap_or_else(|| {
+                                    ExecOutcome::Lost("job finished without outcome".to_owned())
+                                });
+                            }
+                        }
+                        Ok(Reply::Failed { message }) => break ExecOutcome::Lost(message),
+                        Ok(other) => {
+                            break ExecOutcome::Lost(format!(
+                                "unexpected read-job reply: {other:?}"
+                            ));
+                        }
+                        Err(err) => {
+                            break ExecOutcome::Lost(format!(
+                                "read-job parse error {err}: {}",
+                                String::from_utf8_lossy(&chunk_out.stderr).trim()
+                            ));
+                        }
+                    }
+                };
+                span.record("exec_ms", exec_ms);
+                span.record("outcome", outcome.as_str());
+                span.record("dropped_bytes", dropped_bytes);
+                span.record("timeout_clamped", timeout_clamped);
+                if let Some(code) = outcome.exit_code() {
+                    span.record("exit_code", code);
+                }
+                if let Some(sig) = outcome.signal() {
+                    span.record("signal", sig);
+                }
+                Reply::Exec {
+                    exit_code: outcome.exit_code(),
+                    timed_out: outcome.is_timed_out(),
+                    outcome,
+                    stdout: combined,
+                    stderr: Vec::new(),
+                    truncated: dropped_bytes > 0,
+                    stdout_dropped_bytes: dropped_bytes,
+                    stderr_dropped_bytes: 0,
+                    queue_ms,
+                    restore_ms,
+                    exec_ms,
+                    timeout_clamped,
+                    effective_timeout_ms: Some(effective_timeout_ms),
+                }
             }
             op => {
-                let read_only = false;
+                // Enforce Landlock read-only confinement on non-Write file ops.
+                let read_only = op_read_only(&op);
                 let input = serde_json::to_vec(&op).map_err(|err| SandboxError::Invalid {
                     detail: err.to_string(),
                 })?;
-                let argv =
-                    crate::exec::bounded_argv(op_argv(&member.class, nix, read_only), OP_TIMEOUT);
+                let argv = crate::exec::bounded_argv(
+                    check(op_argv(&member.class, nix, read_only)),
+                    OP_TIMEOUT,
+                );
                 let (argv, stdin) = inline_stdin_argv(argv, input);
                 let out = self
                     .run_in(
                         principal,
-                        &pod,
-                        &slot,
+                        pod,
+                        slot,
                         argv,
                         Vec::new(),
                         stdin,
@@ -542,7 +1384,7 @@ impl SandboxService {
                         None,
                     )
                     .await?;
-                if out.truncated {
+                if out.stdout_dropped > 0 || out.stderr_dropped > 0 {
                     tracing::warn!(
                         sandbox = %pod.id,
                         slot = slot.slot,
@@ -554,7 +1396,7 @@ impl SandboxService {
                     });
                 }
                 match serde_json::from_slice(&out.stdout) {
-                    Ok(reply) => Ok(reply),
+                    Ok(reply) => reply,
                     Err(err) => {
                         let stderr = String::from_utf8_lossy(&out.stderr);
                         tracing::warn!(
@@ -566,35 +1408,61 @@ impl SandboxService {
                             error = %err,
                             "daimyo-exec op returned unparseable JSON"
                         );
-                        Ok(Reply::Failed {
+                        Reply::Failed {
                             message: format!("daimyo-exec op answered {err}: {}", stderr.trim()),
-                        })
+                        }
                     }
                 }
             }
-        }
+        };
+        Ok(reply)
+    }
+
+    async fn settle_if_registered(
+        &self,
+        member: &Member,
+        job_id: &str,
+        outcome: &ExecOutcome,
+        cursor: u64,
+    ) -> Result<()> {
+        let Ok(session_id) = daimyo_types::ids::SessionId::new(&member.session) else {
+            return Ok(());
+        };
+        let (state, exit_code, summary) = outcome_to_session_job(outcome);
+        let mut tx = self.store.org_tx(&member.org).await?;
+        let _ = daimyo_store::session_jobs::settle_remote_command(
+            &mut tx,
+            &session_id,
+            job_id,
+            state,
+            exit_code,
+            &summary,
+            Some(cursor),
+        )
+        .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        Ok(())
     }
 
     /// Materializes the member's mounts in its container once per bind.
-    async fn prepare(&self, member: &Member, pod: &SandboxRow, slot: &Slot) -> Result<()> {
+    async fn prepare(
+        &self,
+        member: &Member,
+        pod: &SandboxRow,
+        slot: &Slot,
+        probe: bool,
+    ) -> Result<Slot> {
         if slot.sandbox_id != pod.id {
             return Err(retry(ProblemKind::Conflict, "the swarm pod changed", 1));
         }
-        let mounts = {
-            let (service, org, session) =
-                (self.clone(), member.org.clone(), member.session.clone());
-            let (pod, slot) = (pod.clone(), slot.clone());
-            detached(async move { service.prepare_mounts(&org, &session, &pod, &slot).await })
-                .await?
-        };
-        if mounts > 0 {
-            tracing::info!(
-                org = %member.org, swarm = %member.swarm, session = %member.session,
-                sandbox = %pod.id, slot = slot.slot, mounts,
-                "materialized a member's workspace in its container"
-            );
-        }
-        Ok(())
+        let (service, org, session) = (self.clone(), member.org.clone(), member.session.clone());
+        let (pod, slot) = (pod.clone(), slot.clone());
+        detached(async move {
+            service
+                .prepare_mounts(&org, &session, &pod, &slot, probe)
+                .await
+        })
+        .await
     }
 
     /// A sync point of `principal`'s member container: commits what changed in its
@@ -634,22 +1502,47 @@ impl SandboxService {
                 1,
             ));
         };
+        if slot.is_quarantined() {
+            return Err(quarantined_refusal(&slot));
+        }
         if slot.state != SlotState::Bound {
             return Err(retry(ProblemKind::Conflict, "workspace releasing", 1));
         }
         if !slot.prepared {
             return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
         }
-        self.prepare(&member, &pod, &slot).await?;
+        let slot = self.prepare(&member, &pod, &slot, true).await?;
+        if park {
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let busy =
+                daimyo_store::session_jobs::has_live_remote_commands(&mut tx, &member.session)
+                    .await?;
+            drop(tx);
+            if busy {
+                return Err(retry(
+                    ProblemKind::Conflict,
+                    "cannot park or save slot as final while a remote job is live",
+                    2,
+                ));
+            }
+        }
         // One save of a session at a time here: a caller that gave up waiting
         // leaves its save running, and the next one starts from its result.
         let turn = self.sync_turn(&member.session).lock_owned().await;
         let service = self.clone();
         detached(async move {
             let _turn = turn;
-            let changed = service
+            let changed = match service
                 .sync_mounts(&member.org, &member.session, &pod, &slot, false)
-                .await?;
+                .await
+            {
+                Ok(n) => n,
+                Err(_) if matches!(service.intact(&pod, &slot).await, Ok(false)) => {
+                    service.prepare(&member, &pod, &slot, true).await?;
+                    return Ok(0);
+                }
+                Err(e) => return Err(e),
+            };
             if park {
                 let mut tx = service.store.org_tx(&member.org).await?;
                 swarm_sandbox_slots::park(&mut tx, &slot).await?;
@@ -792,10 +1685,6 @@ impl SandboxService {
                 ),
             });
         }
-        match self.enforce_quota(&mut tx, &member.org).await {
-            Err(SandboxError::Quota { .. }) => return Err(Waiting::Org.refusal()),
-            other => other?,
-        }
         let max_ttl = TimeDelta::from_std(class.max_ttl.to_std()).unwrap_or(TimeDelta::MAX);
         let expires_at = head.expires_at.min(Utc::now() + max_ttl);
         let ttl = expires_at - Utc::now();
@@ -805,6 +1694,10 @@ impl SandboxService {
                 format!("swarm {} has no time left", member.swarm),
             ));
         }
+        let over_quota = matches!(
+            self.enforce_quota(&mut tx, &member.org).await,
+            Err(SandboxError::Quota { .. })
+        );
         let id = ulid::Ulid::generate().to_string();
         sandboxes::insert(
             &mut tx,
@@ -834,6 +1727,19 @@ impl SandboxService {
         )
         .await?;
         queue::begin_launch(&mut tx, member.org.as_str(), &member.swarm, &id).await?;
+        if over_quota {
+            // Mark waiting_for = 'org' inside the same transaction so
+            // count_active_by_org never counts this queued launch against itself.
+            queue::set_waiting(
+                &mut tx,
+                &id,
+                Some((
+                    queue::WaitFor::Org,
+                    "the org runs as many sandboxes as its quota allows",
+                )),
+            )
+            .await?;
+        }
         queue::want(&mut tx, &member.swarm, &member.session).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         tracing::info!(
@@ -864,6 +1770,7 @@ impl SandboxService {
         Ok(match bind {
             Bind::Bound(slot) => Ok(slot),
             Bind::Releasing(_) => Err(Waiting::Reset),
+            Bind::Quarantined(slot) => return Err(quarantined_refusal(&slot)),
             Bind::Draining => Err(Waiting::Replacement),
             Bind::Full { slots } => Err(Waiting::Slot { slots }),
         })
@@ -928,19 +1835,19 @@ impl SandboxService {
         while let Some(event) = events.next().await {
             match event? {
                 ExecEvent::Stdout { data, encoding } => {
-                    push_capped(
+                    push_tail_capped(
                         &mut out.stdout,
                         &chunk(data, encoding),
                         cap,
-                        &mut out.truncated,
+                        &mut out.stdout_dropped,
                     );
                 }
                 ExecEvent::Stderr { data, encoding } => {
-                    push_capped(
+                    push_tail_capped(
                         &mut out.stderr,
                         &chunk(data, encoding),
                         cap,
-                        &mut out.truncated,
+                        &mut out.stderr_dropped,
                     );
                 }
                 ExecEvent::Exit {
@@ -952,13 +1859,18 @@ impl SandboxService {
                 }
             }
         }
+        if out.exit_code == Some(daimyo_exec::marker::LOST) && !self.intact(pod, slot).await? {
+            return Err(SandboxError::SlotMissing);
+        }
         Ok(out)
     }
 
-    /// One sweep: reset and free the slots of members that are gone, and
-    /// retire closed, idle or fully drained pods.
+    /// One sweep: poll live durable remote jobs (so cold sessions wake and
+    /// lost pods settle cleanly), reset and free slots of members that are
+    /// gone, and retire closed, idle or fully drained pods.
     pub async fn sweep_swarm_pods(&self) -> Result<()> {
         self.adopt_launches().await?;
+        self.poll_live_remote_jobs().await?;
         let mut conn = self.store.engine_conn().await?;
         let now = Utc::now();
         swarm_sandbox_slots::park_cold(&mut conn).await?;
@@ -1022,6 +1934,16 @@ impl SandboxService {
         let pod = sandboxes::get(&mut tx, &slot.sandbox_id).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         let Some(mut fenced) = fenced else {
+            tracing::debug!(
+                %org,
+                swarm = %slot.swarm_id,
+                sandbox = %slot.sandbox_id,
+                slot = slot.slot,
+                session = ?slot.session_id,
+                state = ?slot.state,
+                generation = slot.generation,
+                "skipping member container release; slot changed or has a live remote job"
+            );
             return Ok(());
         };
         // A pod that is not serving holds nothing to reset: it is replaced
@@ -1030,37 +1952,73 @@ impl SandboxService {
             // Never reset (or consume the reset budget) while the last
             // writable copy might still be in this container.
             // An interrupted restore is never a valid snapshot.
+            let saved = match fenced.prepared {
+                true => match self.intact(&pod, &fenced).await {
+                    Ok(true) => self.save(&org, &pod, &fenced).await,
+                    Ok(false) => Ok(()),
+                    Err(err) => Err(err),
+                },
+                false => Ok(()),
+            };
             if fenced.prepared
-                && let Err(err) = self.save(&org, &pod, &fenced).await
+                && matches!(self.intact(&pod, &fenced).await, Ok(false))
+                && let Some(lost) = self.invalidate(&org, &fenced).await?
             {
+                fenced = lost;
+                log_loss(&fenced, "released");
+            } else if let Err(err) = saved {
+                let save_err = classify_save_error(&err.to_string());
                 let mut tx = self.store.org_tx(&org).await?;
-                let failed =
-                    swarm_sandbox_slots::fail_save(&mut tx, &fenced, &err.to_string()).await?;
+                let failed = swarm_sandbox_slots::fail_save(&mut tx, &fenced, &save_err).await?;
                 tx.commit().await.map_err(daimyo_store::StoreError::from)?;
                 let Some(failed) = failed else {
                     return Err(err);
                 };
                 tracing::warn!(%org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
                     slot = slot.slot, session = ?slot.session_id, failures = failed.save_failures,
-                    error = %err, "a member workspace could not be saved");
+                    error = %save_err, "a member workspace could not be saved");
                 fenced = failed;
                 if fenced.save_failures < swarm_sandbox_slots::SAVE_FAILURE_LIMIT {
                     return Err(err);
                 }
-                self.rescue(&org, &pod, &fenced, &err.to_string()).await?;
+                if let Err(rescue_err) = self.rescue(&org, &pod, &fenced, &save_err).await {
+                    let rescue_msg = rescue_err.to_string();
+                    let combined_err =
+                        classify_save_error(&format!("{save_err}; rescue failed: {rescue_msg}"));
+                    if is_fd_exhaustion_error(&save_err) || is_fd_exhaustion_error(&rescue_msg) {
+                        let mut tx = self.store.org_tx(&org).await?;
+                        let quarantined =
+                            swarm_sandbox_slots::quarantine_slot(&mut tx, &fenced, &combined_err)
+                                .await?;
+                        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                        if quarantined.is_some() {
+                            tracing::error!(
+                                %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
+                                slot = slot.slot, session = ?slot.session_id,
+                                failures = fenced.save_failures,
+                                error = %combined_err,
+                                "quarantined member container slot after save and tar rescue failed with FD exhaustion (EMFILE)"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
+                            slot = slot.slot, session = ?slot.session_id,
+                            failures = fenced.save_failures,
+                            save_error = %save_err,
+                            rescue_error = %rescue_msg,
+                            "tar rescue failed after save-failure threshold; keeping slot for retry"
+                        );
+                    }
+                    return Err(rescue_err);
+                }
             }
-            let mut tx = self.store.org_tx(&org).await?;
             // A slow sync may outlive the original fence. Take a fresh
             // generation before touching the container, even on success.
-            let renewed = swarm_sandbox_slots::retry_release(
-                &mut tx,
-                &fenced.sandbox_id,
-                fenced.slot,
-                fenced.generation,
-            )
-            .await?;
+            let mut tx = self.store.org_tx(&org).await?;
+            let discarded = swarm_sandbox_slots::discard_workspace(&mut tx, &fenced).await?;
             tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-            let Some(current) = renewed else {
+            let Some(current) = discarded else {
                 return Ok(());
             };
             fenced = current;
@@ -1142,8 +2100,8 @@ impl SandboxService {
             match event? {
                 ExecEvent::Exit { exit_code, .. } => exit = exit_code,
                 ExecEvent::Stderr { data, encoding } => {
-                    let mut t = false;
-                    push_capped(&mut stderr, &chunk(data, encoding), 4096, &mut t);
+                    let mut dropped = 0u64;
+                    push_tail_capped(&mut stderr, &chunk(data, encoding), 4096, &mut dropped);
                 }
                 ExecEvent::Stdout { .. } => {}
             }
@@ -1175,6 +2133,157 @@ impl SandboxService {
         notify_work(&mut tx, WAKE_TOPIC).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         tracing::info!(%org, %swarm, %sandbox, "retired a swarm pod");
+        Ok(())
+    }
+
+    async fn poll_live_remote_jobs(&self) -> Result<()> {
+        let mut conn = self.store.engine_conn().await?;
+        let jobs = daimyo_store::session_jobs::live_remote_commands(&mut conn, SWEEP_BATCH).await?;
+        drop(conn);
+        let not_found_grace = TimeDelta::from_std(OP_TIMEOUT).unwrap_or(TimeDelta::minutes(2));
+        for (org_str, session_str, job_id, created_at) in jobs {
+            let (Ok(org), Ok(session_id)) = (
+                OrgName::new(&org_str),
+                daimyo_types::ids::SessionId::new(&session_str),
+            ) else {
+                continue;
+            };
+            let mut tx = self.store.org_tx(&org).await?;
+            let session_row = daimyo_store::sessions::get(&mut tx, &session_id).await?;
+            let Some(swarm_id) = session_row.and_then(|r| r.swarm_id) else {
+                continue;
+            };
+            let slot = swarm_sandbox_slots::held_by(&mut tx, &swarm_id, &session_str).await?;
+            let pod = match &slot {
+                Some(s) => sandboxes::get(&mut tx, &s.sandbox_id).await?,
+                None => None,
+            };
+            drop(tx);
+            let (Some(slot), Some(pod)) = (slot, pod) else {
+                // Slot or pod is gone: settle as lost (never rerun automatically).
+                let mut tx = self.store.org_tx(&org).await?;
+                let _ = daimyo_store::session_jobs::settle_remote_command(
+                    &mut tx,
+                    &session_id,
+                    &job_id,
+                    daimyo_types::jobs::JobState::Lost,
+                    None,
+                    "lost: sandbox pod or slot terminated",
+                    None,
+                )
+                .await?;
+                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                continue;
+            };
+            if pod.state != SandboxState::Ready {
+                if matches!(pod.state, SandboxState::Failed | SandboxState::Deleted) {
+                    let mut tx = self.store.org_tx(&org).await?;
+                    let _ = daimyo_store::session_jobs::settle_remote_command(
+                        &mut tx,
+                        &session_id,
+                        &job_id,
+                        daimyo_types::jobs::JobState::Lost,
+                        None,
+                        "lost: sandbox pod terminated",
+                        None,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                }
+                continue;
+            }
+            let pods = self.pods(&org);
+            let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
+            let target = Target {
+                pods: &pods,
+                sandbox: &pod.id,
+                pod: pod.pod.as_deref().unwrap_or(""),
+                container: &container,
+            };
+            let req = ExecRequest {
+                command: crate::exec::bounded_argv(
+                    checked(read_job_argv(&job_id, 0, 0, 1), identity(&slot).as_ref()),
+                    Duration::from_secs(15),
+                ),
+                cwd: None,
+                env: Vec::new(),
+                timeout_seconds: Some(15),
+                git_fence: None,
+            };
+            let Ok(mut events) =
+                crate::exec::exec(target, &req, &[], None, Duration::from_secs(15)).await
+            else {
+                continue;
+            };
+            let mut stdout = Vec::new();
+            let mut dropped = 0u64;
+            while let Some(Ok(event)) = events.next().await {
+                if let ExecEvent::Stdout { data, encoding } = event {
+                    push_tail_capped(&mut stdout, &chunk(data, encoding), 64 * 1024, &mut dropped);
+                }
+            }
+            if stdout.is_empty()
+                && slot.prepared
+                && matches!(self.intact(&pod, &slot).await, Ok(false))
+            {
+                // One member's failed restore must not stop the other polls.
+                if let Err(err) = self
+                    .prepare_mounts(&org, &session_str, &pod, &slot, true)
+                    .await
+                {
+                    tracing::warn!(%org, session = %session_str, error = %err,
+                        "could not restore a lost slot found by a job poll");
+                }
+                continue;
+            }
+            match serde_json::from_slice::<Reply>(&stdout) {
+                Ok(Reply::JobChunk {
+                    state: JobRunState::Finished,
+                    outcome: Some(outcome),
+                    next_cursor,
+                    ..
+                }) => {
+                    let (state, exit_code, summary) = outcome_to_session_job(&outcome);
+                    let mut tx = self.store.org_tx(&org).await?;
+                    let _ = daimyo_store::session_jobs::settle_remote_command(
+                        &mut tx,
+                        &session_id,
+                        &job_id,
+                        state,
+                        exit_code,
+                        &summary,
+                        Some(next_cursor),
+                    )
+                    .await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                }
+                Ok(Reply::NotFound) if Utc::now() - created_at > not_found_grace => {
+                    let mut tx = self.store.org_tx(&org).await?;
+                    let settled = daimyo_store::session_jobs::settle_remote_command(
+                        &mut tx,
+                        &session_id,
+                        &job_id,
+                        daimyo_types::jobs::JobState::Lost,
+                        None,
+                        "lost: remote job not found in container",
+                        None,
+                    )
+                    .await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                    if settled.is_some() {
+                        tracing::warn!(
+                            %org,
+                            session = %session_str,
+                            job = %job_id,
+                            sandbox = %pod.id,
+                            slot = slot.slot,
+                            "settled missing remote command job as lost"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 }
@@ -1295,60 +2404,53 @@ mod tests {
     }
 
     #[test]
-    fn the_exec_markers_become_timeouts_and_kills() {
-        let timed_out = shell_reply(Collected {
-            stdout: b"partial".to_vec(),
-            stderr: format!("warn\n\n{TIMEOUT_MARKER}\n").into_bytes(),
-            exit_code: Some(EXIT_TIMED_OUT),
-            ..Collected::default()
-        })
-        .unwrap();
+    fn outcome_maps_signal_timeout_not_started_and_lost_truthfully() {
+        use daimyo_types::jobs::JobState;
         assert_eq!(
-            timed_out,
-            Reply::Exec {
-                exit_code: None,
-                stdout: b"partial".to_vec(),
-                stderr: b"warn".to_vec(),
-                truncated: false,
-                timed_out: true
-            }
+            outcome_to_session_job(&ExecOutcome::Exited(0)),
+            (JobState::Succeeded, Some(0), "exit 0".to_owned())
         );
-        // A script's own exit 197 without the marker stays an exit code.
-        let own = shell_reply(Collected {
-            exit_code: Some(EXIT_TIMED_OUT),
-            ..Collected::default()
-        })
-        .unwrap();
-        assert!(matches!(
-            own,
-            Reply::Exec {
-                exit_code: Some(197),
-                timed_out: false,
-                ..
-            }
-        ));
-        let killed = shell_reply(Collected {
-            stderr: format!("\n{SIGNAL_MARKER} 9\n").into_bytes(),
-            exit_code: Some(EXIT_SIGNALED),
-            ..Collected::default()
-        })
-        .unwrap();
-        assert!(matches!(
-            killed,
-            Reply::Exec {
-                exit_code: None,
-                timed_out: false,
-                ..
-            }
-        ));
-        assert!(
-            shell_reply(Collected {
-                stderr: b"daimyo-exec: landlock is not enforced".to_vec(),
-                exit_code: Some(EXIT_SETUP),
-                ..Collected::default()
-            })
-            .is_err()
+        assert_eq!(
+            outcome_to_session_job(&ExecOutcome::Signaled(9)),
+            (JobState::Failed, None, "killed by signal 9".to_owned())
         );
+        assert_eq!(
+            outcome_to_session_job(&ExecOutcome::TimedOut),
+            (JobState::Failed, None, "timed out".to_owned())
+        );
+        assert_eq!(
+            outcome_to_session_job(&ExecOutcome::NotStarted("queue canceled".to_owned())),
+            (
+                JobState::Failed,
+                None,
+                "not started: queue canceled".to_owned()
+            )
+        );
+        assert_eq!(
+            outcome_to_session_job(&ExecOutcome::Lost("pod died".to_owned())),
+            (JobState::Lost, None, "lost: pod died".to_owned())
+        );
+    }
+
+    #[test]
+    fn op_enforces_read_only_for_non_write_operations() {
+        assert!(op_read_only(&Request::Read {
+            path: "a.txt".into(),
+            max_bytes: 10,
+        }));
+        assert!(op_read_only(&Request::Glob {
+            pattern: "**".into(),
+        }));
+        assert!(op_read_only(&Request::Grep {
+            pattern: "foo".into(),
+            path: String::new(),
+            max_matches: 10,
+        }));
+        assert!(!op_read_only(&Request::Write {
+            path: "a.txt".into(),
+            content: b"x".to_vec(),
+            expect: None,
+        }));
     }
 
     #[test]
@@ -1366,6 +2468,9 @@ mod tests {
         assert_eq!(info.commands, ["cargo", "rg"]);
         for part in [
             "/workspace/work",
+            "DAIMYO_PORT_OFFSET",
+            "DAIMYO_SLOT_PORT_BASE",
+            "DAIMYO_SLOT_INDEX",
             "Debian trixie, rust 1.99.",
             "/cache",
             "nix develop",
@@ -1398,5 +2503,28 @@ mod tests {
         let (argv_large, stdin_large) = inline_stdin_argv(vec!["cat".to_owned()], large.clone());
         assert_eq!(argv_large, vec!["cat".to_owned()]);
         assert_eq!(stdin_large, large);
+    }
+
+    #[test]
+    fn fd_exhaustion_classification_matches_emfile_and_ignores_unrelated_exit_127() {
+        let exec_err = "daimyo-exec exited Some(127): sh: error while loading shared libraries: libc.so.6: cannot close file descriptor: Error 24";
+        let tar_err = "keeping an unsaved workspace: tar exited Some(127): tar: error while loading shared libraries: libacl.so.1: cannot close file descriptor: Error 24";
+        assert!(is_fd_exhaustion_error(exec_err));
+        assert!(is_fd_exhaustion_error(tar_err));
+        assert!(is_fd_exhaustion_error("Too many open files (os error 24)"));
+        assert!(is_fd_exhaustion_error("spawn failed: EMFILE"));
+        assert!(classify_save_error(exec_err).starts_with("emfile: "));
+        assert_eq!(
+            classify_save_error("emfile: already labelled"),
+            "emfile: already labelled"
+        );
+
+        let generic_127 = "daimyo-exec exited Some(127): sh: foo: command not found";
+        let missing_lib = "tar exited Some(127): error while loading shared libraries: libmissing.so: cannot open shared object file: No such file or directory";
+        let unrelated_code = "request failed with error 240";
+        assert!(!is_fd_exhaustion_error(generic_127));
+        assert!(!is_fd_exhaustion_error(missing_lib));
+        assert!(!is_fd_exhaustion_error(unrelated_code));
+        assert_eq!(classify_save_error(generic_127), generic_127);
     }
 }

@@ -12,6 +12,7 @@
 
 pub mod agents;
 pub mod alarms;
+mod ancestry;
 pub mod api;
 pub mod artifacts;
 pub mod bindings;
@@ -36,3 +37,4 @@ pub mod sandbox;
 pub mod stores;
 pub mod swarm;
 pub mod swarm_sandbox;
+pub mod verify;

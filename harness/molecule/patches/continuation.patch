@@ -1,8 +1,8 @@
 diff --git a/crates/molecule/src/react.rs b/crates/molecule/src/react.rs
-index 6d16bb0..40de2ff 100644
+index 4b67e11..bed20f4 100644
 --- a/crates/molecule/src/react.rs
 +++ b/crates/molecule/src/react.rs
-@@ -86,7 +86,7 @@ pub enum ContentBlock {
+@@ -96,7 +96,7 @@ pub enum ContentBlock {
  }
  
  /// Rich output returned by a [`ToolHost`] invocation.
@@ -11,7 +11,7 @@ index 6d16bb0..40de2ff 100644
  pub struct ToolResultData {
      pub text: String,
      pub blocks: Vec<ContentBlock>,
-@@ -266,14 +266,26 @@ pub struct StreamPiece {
+@@ -278,14 +278,26 @@ pub struct StreamPiece {
  }
  
  /// What the model produced in one turn.
@@ -39,10 +39,10 @@ index 6d16bb0..40de2ff 100644
  /// Tool boundary. `invoke` returns the observation text; `Err` is an error
  /// observation, not a loop failure.
  pub trait ToolHost {
-@@ -725,13 +737,16 @@ fn run_resumed_inner(
-     let pinned_mcp_instructions = stored.pinned_mcp_instructions;
+@@ -748,13 +760,16 @@ fn run_resumed_inner(
      let initial_fold_passes = stored.fold_passes;
      tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
+     tools.reset_skill_routing();
 +    let mut resume = stored.progress;
      let mut history = stored.history;
 -    history.push(Message::User(input.to_string()));
@@ -61,8 +61,8 @@ index 6d16bb0..40de2ff 100644
 +        }
      }
      let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
-     let mut plan: Option<String> = stored.plan;
-@@ -744,6 +759,14 @@ fn run_resumed_inner(
+     let (mut plan, active_assignment) =
+@@ -770,6 +785,14 @@ fn run_resumed_inner(
      let mut turns_used: u32 = 0;
      let mut msg_seq: u32 = 0;
      let mut in_repair = false;
@@ -77,8 +77,8 @@ index 6d16bb0..40de2ff 100644
  
      let session_extras =
          |tools: &dyn ToolHost, fold_passes: u32| -> (BTreeMap<String, u64>, Vec<String>) {
-@@ -795,7 +818,10 @@ fn run_resumed_inner(
-         }
+@@ -823,7 +846,10 @@ fn run_resumed_inner(
+         apply_steers(&mut steers, &mut history, assignment);
          // Run once per outer step, before budgeting context. Recovery retries
          // and schema repairs must not trigger additional routing requests.
 -        if !in_repair && let Some(name) = tools.suggest_skill(input, &history, turns_used) {
@@ -89,7 +89,7 @@ index 6d16bb0..40de2ff 100644
              let call = ToolCall {
                  id: format!("auto_skill_{}_{}", history.len(), turns_used),
                  name: "load_skill".into(),
-@@ -822,6 +848,7 @@ fn run_resumed_inner(
+@@ -851,6 +877,7 @@ fn run_resumed_inner(
                      std::slice::from_ref(&call),
                      config.plan_enabled,
                      &mut gate,
@@ -97,10 +97,10 @@ index 6d16bb0..40de2ff 100644
                      &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
                  );
                  if let Some(Some(obs)) = results.pop() {
-@@ -929,7 +956,12 @@ fn run_resumed_inner(
-         let mut image_chunk = crate::compaction::DEFAULT_IMAGE_EVICT_CHUNK;
+@@ -972,7 +999,12 @@ fn run_resumed_inner(
          let mut recovery_attempt = 0u8;
          let mut text_block;
+         let mut turn_steers: Vec<String> = Vec::new();
 +        let mut recovered = resume.take();
          let turn = loop {
 +            if let Some(answer) = recovered.as_mut().and_then(|s| s.turn.take()) {
@@ -110,7 +110,7 @@ index 6d16bb0..40de2ff 100644
              let mut coalescer = DeltaCoalescer::default();
              text_block = None;
              history = crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
-@@ -1098,6 +1130,28 @@ fn run_resumed_inner(
+@@ -1139,6 +1171,32 @@ fn run_resumed_inner(
                  }
              }
          };
@@ -123,10 +123,14 @@ index 6d16bb0..40de2ff 100644
 +            plan: plan.clone(),
 +            stub_passes: compaction.stub_passes,
 +            fold_passes: compaction.fold_passes,
++            emergency_truncations: compaction.emergency_truncations,
++            stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
 +            pending_call_ids: Vec::new(),
 +            read_ledger: ledger,
 +            seen_agents_md: seen,
 +            pinned_mcp_instructions: pinned_mcp_instructions.clone(),
++            pinned_skills_catalog: pinned_skills_catalog.clone(),
++            assignment: Some(assignment.clone()),
 +            progress: Some(Progress {
 +                turn: Some(turn.clone()),
 +                results: receipts,
@@ -139,7 +143,7 @@ index 6d16bb0..40de2ff 100644
          if let Some(reasoning) = &turn.reasoning
              && !reasoning.is_empty()
          {
-@@ -1183,6 +1237,7 @@ fn run_resumed_inner(
+@@ -1241,6 +1299,7 @@ fn run_resumed_inner(
                  steers: &mut steers,
                  canceled: &mut canceled,
              },
@@ -147,10 +151,10 @@ index 6d16bb0..40de2ff 100644
              &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
          );
          let mut stop = false;
-@@ -1221,6 +1276,13 @@ fn run_resumed_inner(
-             plan: plan.clone(),
-             stub_passes: compaction.stub_passes,
+@@ -1301,6 +1360,13 @@ fn run_resumed_inner(
              fold_passes: compaction.fold_passes,
+             emergency_truncations: compaction.emergency_truncations,
+             stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
 +            progress: Some(Progress {
 +                turn: None,
 +                results: vec![],
@@ -161,15 +165,15 @@ index 6d16bb0..40de2ff 100644
              pending_call_ids: pending.clone(),
              read_ledger: read_ledger.clone(),
              seen_agents_md: seen_agents_md.clone(),
-@@ -1670,6 +1732,7 @@ fn finish_pending_with_extras(
-             plan,
-             stub_passes: compaction.stub_passes,
+@@ -1898,6 +1964,7 @@ fn finish_pending_with_extras(
              fold_passes: compaction.fold_passes,
+             emergency_truncations: compaction.emergency_truncations,
+             stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
 +            progress: None,
              pending_call_ids: pending,
              read_ledger,
              seen_agents_md,
-@@ -1725,25 +1788,58 @@ fn run_calls(
+@@ -1955,25 +2022,58 @@ fn run_calls(
      calls: &[ToolCall],
      plan_enabled: bool,
      gate: &mut Gate<'_>,
@@ -229,7 +233,7 @@ index 6d16bb0..40de2ff 100644
              gate.sink.tool_call(&calls[idx]);
              if *gate.canceled || !can_run() {
                  continue;
-@@ -1769,6 +1865,7 @@ fn run_calls(
+@@ -1999,6 +2099,7 @@ fn run_calls(
              poll_after_result(gate);
          }
          for idx in batch {
@@ -237,7 +241,7 @@ index 6d16bb0..40de2ff 100644
              report_result(gate.sink, &calls[idx], results[idx].as_ref());
          }
      }
-@@ -5456,7 +5553,7 @@ mod loop_tests {
+@@ -5799,7 +5900,7 @@ mod loop_tests {
          }
          #[derive(Default)]
          struct RecordingSink {
@@ -246,7 +250,7 @@ index 6d16bb0..40de2ff 100644
              reasonings: Vec<String>,
          }
          impl EventSink for RecordingSink {
-@@ -5467,7 +5564,7 @@ mod loop_tests {
+@@ -5810,7 +5911,7 @@ mod loop_tests {
              }
              fn checkpoint(&mut self, state: &SessionState) {
                  assert!(!state.history.is_empty());
@@ -255,7 +259,7 @@ index 6d16bb0..40de2ff 100644
              }
          }
          struct AllowAll;
-@@ -5504,9 +5601,61 @@ mod loop_tests {
+@@ -5848,9 +5949,69 @@ mod loop_tests {
          assert_eq!(out.status, Status::Completed);
          assert_eq!(out.answer, "recovered");
          assert_eq!(
@@ -264,6 +268,14 @@ index 6d16bb0..40de2ff 100644
 +            5,
              "mid-turn checkpoint must fire after tool batch"
          );
++        assert!(out.session.assignment.is_some());
++        for checkpoint in &sink.checkpoints {
++            assert_eq!(checkpoint.assignment, out.session.assignment);
++        }
++        assert_eq!(
++            sink.checkpoints.last().unwrap().emergency_truncations,
++            out.session.emergency_truncations
++        );
 +        // Restart after model completion, tool intent, result, batch, and final answer.
 +        struct CountTool(usize);
 +        impl ToolHost for CountTool {
@@ -319,11 +331,11 @@ index 6d16bb0..40de2ff 100644
      }
  
 diff --git a/crates/molecule/src/session.rs b/crates/molecule/src/session.rs
-index 2a99314..a790b51 100644
+index 31616f4..56197a5 100644
 --- a/crates/molecule/src/session.rs
 +++ b/crates/molecule/src/session.rs
-@@ -26,6 +26,9 @@ pub struct SessionState {
-     pub fold_passes: u32,
+@@ -244,6 +244,9 @@ pub struct SessionState {
+     pub stub_cooldown_until_tokens: u64,
      /// Ids of tool calls issued but not yet answered when the run ended.
      pub pending_call_ids: Vec<String>,
 +    /// Only present in a checkpoint for an unfinished invocation.
@@ -332,10 +344,10 @@ index 2a99314..a790b51 100644
      /// File path -> content hash recorded by `ReadLedger` so resumed turns
      /// can edit/overwrite unchanged files without re-reading them first.
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-@@ -145,6 +148,7 @@ mod tests {
-             plan: Some("1. read".to_string()),
-             stub_passes: 1,
-             fold_passes: 0,
+@@ -376,6 +379,7 @@ mod tests {
+             fold_passes: 1,
+             emergency_truncations: 1,
+             stub_cooldown_until_tokens: 0,
 +            progress: None,
              pending_call_ids: vec!["c1".to_string()],
              read_ledger: BTreeMap::new(),

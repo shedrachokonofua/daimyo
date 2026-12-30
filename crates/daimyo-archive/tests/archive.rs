@@ -231,6 +231,8 @@ async fn write_lays_out_the_task_directory_and_keeps_grant_secrets_out() {
             upstream: "https://litellm.example.test".parse().unwrap(),
             token: SecretString::new("sk-do-not-archive"),
             fallbacks: Default::default(),
+            gateway: false,
+            models: Vec::new(),
         }],
     );
     let archived = serde_json::to_string(&task_json).expect("json");
@@ -597,6 +599,28 @@ async fn read_jsonl_falls_back_to_an_archive_written_before_compression() {
         .await
         .expect("read");
     assert_eq!(missing, None);
+}
+
+#[tokio::test]
+async fn export_of_a_day_without_records_writes_an_empty_archive() {
+    let store = store().await;
+    let org = OrgName::new("seven30").unwrap();
+    let day = Utc::now().date_naive() - chrono::Duration::days(1);
+
+    let _serialized = export_lock().await;
+    let report = exporter()
+        .export_day(&store, &org, day)
+        .await
+        .expect("export")
+        .expect("the only exporter exports the day");
+    assert_eq!(report.records, 0);
+    assert_eq!(report.broken, None);
+
+    let records = read_jsonl(&ObjectStores::new(&storage()), BUCKET, &report.key)
+        .await
+        .expect("read")
+        .expect("the archive exists");
+    assert!(records.is_empty(), "{records:?}");
 }
 
 #[tokio::test]

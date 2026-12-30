@@ -2,7 +2,101 @@
 # Materialize the pinned Molecule source for Cargo and wasm component builds.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-revision=7715bd7ed236f0fad9053b30db5a95958685b955
+manifest="$root/Cargo.toml"
+
+parse_molecule() {
+  local mode="$1"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 (3.11+ with stdlib tomllib) is required to parse $manifest" >&2
+    exit 1
+  fi
+  python3 - "$manifest" "$mode" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit(
+        "error: Python 3.11+ (stdlib tomllib) is required to parse Cargo.toml "
+        f"(found {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro})"
+    )
+import tomllib
+
+manifest = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+if not manifest.is_file():
+    sys.exit(f"error: missing manifest {manifest}")
+
+data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+deps = data.get("workspace", {}).get("dependencies")
+if not isinstance(deps, dict):
+    sys.exit(f"error: missing [workspace.dependencies] in {manifest}")
+
+crates = ("molecule-host", "molecule-cli", "molecule-mcp")
+gits = {}
+revs = {}
+for name in crates:
+    spec = deps.get(name)
+    if not isinstance(spec, dict):
+        sys.exit(f"error: {name} must be a table dependency in [workspace.dependencies] of {manifest}")
+    forbidden = sorted(k for k in ("path", "branch", "tag") if k in spec)
+    if forbidden:
+        sys.exit(
+            f"error: {name} in {manifest} must pin git+rev only "
+            f"(unexpected keys: {', '.join(forbidden)})"
+        )
+    git_url = spec.get("git")
+    rev = spec.get("rev")
+    if (
+        not isinstance(git_url, str)
+        or not git_url
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in git_url)
+    ):
+        sys.exit(f"error: {name} in {manifest} is missing a valid git URL")
+    if not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{40}", rev):
+        sys.exit(
+            f"error: {name} in {manifest} must pin a 40-char lowercase hex rev (got {rev!r})"
+        )
+    gits[name] = git_url
+    revs[name] = rev
+
+if len(set(gits.values())) != 1:
+    sys.exit(f"error: molecule dependencies in {manifest} disagree on git URL: {gits}")
+if len(set(revs.values())) != 1:
+    sys.exit(f"error: molecule dependencies in {manifest} disagree on rev: {revs}")
+
+git_url = next(iter(gits.values()))
+rev = next(iter(revs.values()))
+if mode == "revision":
+    print(rev)
+elif mode == "manifest":
+    print("[workspace.dependencies]")
+    for name in crates:
+        print(f"{name} = {{ git = {json.dumps(git_url)}, rev = {json.dumps(rev)} }}")
+else:
+    sys.exit(f"error: unknown mode {mode!r}")
+PY
+}
+
+case "${1:-}" in
+  --print-revision)
+    [ "$#" -eq 1 ] || { echo "usage: $0 [--print-revision|--print-manifest|DESTINATION]" >&2; exit 2; }
+    parse_molecule revision
+    exit 0
+    ;;
+  --print-manifest)
+    [ "$#" -eq 1 ] || { echo "usage: $0 [--print-revision|--print-manifest|DESTINATION]" >&2; exit 2; }
+    parse_molecule manifest
+    exit 0
+    ;;
+  --*)
+    echo "usage: $0 [--print-revision|--print-manifest|DESTINATION]" >&2
+    exit 2
+    ;;
+esac
+
+revision="$(parse_molecule revision)"
 destination="${1:-$root/.daimyo-sources/molecule}"
 if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
   echo "Refusing non-directory or symlink Molecule source at $destination." >&2

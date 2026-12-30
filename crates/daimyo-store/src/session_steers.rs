@@ -7,6 +7,7 @@ use serde_json::Value;
 use sqlx::PgConnection;
 
 use crate::Result;
+use crate::jsonb;
 
 /// A message to admit to the current turn.
 #[derive(Clone, Debug)]
@@ -100,6 +101,7 @@ impl TryFrom<SqlRow> for SteerRow {
 /// Admits once per session and key, returning the original row on retry.
 /// The caller holds the session lock in its admission transaction.
 pub async fn admit(conn: &mut PgConnection, row: &NewSteer) -> Result<SteerRow> {
+    let idempotency_key = jsonb::text(&row.idempotency_key);
     sqlx::query(
         "INSERT INTO session_steers (org_id, session_id, task_id, runner_task_id, \
          idempotency_key, message_id, input, principal, trigger) \
@@ -110,12 +112,12 @@ pub async fn admit(conn: &mut PgConnection, row: &NewSteer) -> Result<SteerRow> 
     .bind(&row.org_id)
     .bind(row.session_id.as_str())
     .bind(&row.task_id)
-    .bind(&row.runner_task_id)
-    .bind(&row.idempotency_key)
+    .bind(jsonb::text(&row.runner_task_id).as_ref())
+    .bind(idempotency_key.as_ref())
     .bind(&row.message_id)
-    .bind(&row.input)
-    .bind(&row.principal)
-    .bind(&row.trigger)
+    .bind(jsonb::value(&row.input)?.as_ref())
+    .bind(jsonb::value(&row.principal)?.as_ref())
+    .bind(jsonb::value(&row.trigger)?.as_ref())
     .execute(&mut *conn)
     .await?;
     get(conn, &row.session_id, &row.idempotency_key)
@@ -129,11 +131,13 @@ pub async fn get(
     session: &SessionId,
     key: &str,
 ) -> Result<Option<SteerRow>> {
+    // `admit` stores the cleaned key, so a retry must look it up in that form.
+    let key = jsonb::text(key);
     let row = sqlx::query_as::<_, SqlRow>(
         "SELECT * FROM session_steers WHERE session_id = $1 AND idempotency_key = $2",
     )
     .bind(session.as_str())
-    .bind(key)
+    .bind(key.as_ref())
     .fetch_optional(conn)
     .await?;
     row.map(TryInto::try_into).transpose()

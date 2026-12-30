@@ -349,9 +349,14 @@ pub(crate) fn check_rank(priority: Option<i16>, key: Option<&str>) -> Result<(),
     key.map_or(Ok(()), |key| check_key("fairnessKey", key))
 }
 
+/// Validate optional explicit order keys with the same bound as fairness keys.
+pub(crate) fn check_order_key(key: Option<&str>) -> Result<(), Problem> {
+    key.map_or(Ok(()), |key| check_key("orderKey", key))
+}
+
 /// Where the turns of a swarm or task stand in their lease group. What is
 /// absent is inherited again.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rank {
     /// 1 goes first, 5 last.
@@ -360,6 +365,9 @@ pub struct Rank {
     /// Shares the places of one priority evenly between keys.
     #[serde(default)]
     pub fairness_key: Option<String>,
+    /// Ascending byte order within a priority before fairness. Actual wait time still counts toward promotion.
+    #[serde(default)]
+    pub order_key: Option<String>,
 }
 
 impl Rank {
@@ -369,7 +377,8 @@ impl Rank {
             return Err(Problem::new(ProblemKind::PolicyDenied)
                 .with_detail("an agent has the priority of whoever started it"));
         }
-        check_rank(self.priority, self.fairness_key.as_deref())
+        check_rank(self.priority, self.fairness_key.as_deref())?;
+        check_order_key(self.order_key.as_deref())
     }
 
     pub(crate) async fn set(
@@ -378,9 +387,16 @@ impl Rank {
         org: &str,
         what: lease_groups::Ranked<'_>,
     ) -> Result<(), Problem> {
-        lease_groups::set_rank(conn, org, what, self.priority, self.fairness_key.as_deref())
-            .await
-            .map_err(unavailable)
+        lease_groups::set_rank(
+            conn,
+            org,
+            what,
+            self.priority,
+            self.fairness_key.as_deref(),
+            self.order_key.as_deref(),
+        )
+        .await
+        .map_err(unavailable)
     }
 }
 
@@ -450,16 +466,19 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
 
 /// One round over the groups with something to do, each in its own
 /// transaction.
-pub async fn fill_groups(deps: &EngineDeps) -> daimyo_store::Result<()> {
+pub async fn fill_groups(deps: &Arc<EngineDeps>) -> daimyo_store::Result<()> {
     let mut tx = deps.store.engine_tx().await?;
     let groups = lease_groups::wanted(&mut tx).await?;
     tx.commit().await?;
     for (org, group) in groups {
         let mut tx = deps.store.engine_tx().await?;
-        let waited = lease_groups::fill(&mut tx, &org, &group).await?;
+        let (waited, expired) = lease_groups::fill_reporting(&mut tx, &org, &group).await?;
         tx.commit().await?;
         for seconds in waited {
             deps.metrics.observe_lease_wait(&org, &group, seconds);
+        }
+        for task in expired {
+            crate::completion::settle_terminal(deps, &task).await;
         }
     }
     Ok(())

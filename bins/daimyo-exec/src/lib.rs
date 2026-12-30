@@ -25,6 +25,7 @@
 //! without Landlock is refused, never silently unconfined.
 #![warn(missing_docs)]
 
+pub mod marker;
 pub mod proto;
 
 #[cfg(target_os = "linux")]
@@ -35,6 +36,9 @@ pub use linux::*;
 
 #[cfg(target_os = "linux")]
 pub mod target;
+
+#[cfg(target_os = "linux")]
+pub mod jobs;
 
 /// Exit code of `shell` when its script ran past `--timeout-ms` and was
 /// killed; stderr ends with [`TIMEOUT_MARKER`].
@@ -54,5 +58,64 @@ pub const SIGNAL_MARKER: &str = "daimyo-exec: killed by signal";
 pub const WORK_DIR: &str = "/workspace/work";
 /// `HOME` of every member command.
 pub const HOME_DIR: &str = "/workspace/home";
+/// Supervised remote job state (logs + status), deliberately outside Landlock's
+/// read-write paths so confined scripts cannot tamper with their own records.
+pub const JOBS_DIR: &str = "/workspace/jobs";
 /// The member's whole volume.
 pub const VOLUME_DIR: &str = "/workspace";
+/// Default git HTTP low-speed limit (bytes/sec) applied when unset so stalled
+/// clones and fetches fail cleanly instead of hanging until command timeout.
+pub const DEFAULT_GIT_HTTP_LOW_SPEED_LIMIT: &str = "1024";
+/// Default duration (seconds) below [`DEFAULT_GIT_HTTP_LOW_SPEED_LIMIT`] before
+/// git aborts a stalled HTTP transfer.
+pub const DEFAULT_GIT_HTTP_LOW_SPEED_TIME: &str = "120";
+
+/// Returns default `GIT_HTTP_LOW_SPEED_*` variables missing from both the
+/// inherited environment and caller-provided `overrides`, preserving explicit
+/// caller values (including `"0"`).
+pub fn missing_default_git_env(
+    inherited_has: impl Fn(&str) -> bool,
+    overrides: &[(String, String)],
+) -> Vec<(&'static str, &'static str)> {
+    [
+        ("GIT_HTTP_LOW_SPEED_LIMIT", DEFAULT_GIT_HTTP_LOW_SPEED_LIMIT),
+        ("GIT_HTTP_LOW_SPEED_TIME", DEFAULT_GIT_HTTP_LOW_SPEED_TIME),
+    ]
+    .into_iter()
+    .filter(|(key, _)| !inherited_has(key) && !overrides.iter().any(|(k, _)| k == key))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_git_env_sets_missing_keys_and_preserves_overrides() {
+        assert_eq!(
+            missing_default_git_env(|_| false, &[]),
+            vec![
+                ("GIT_HTTP_LOW_SPEED_LIMIT", "1024"),
+                ("GIT_HTTP_LOW_SPEED_TIME", "120"),
+            ]
+        );
+        assert_eq!(
+            missing_default_git_env(
+                |k| k == "GIT_HTTP_LOW_SPEED_LIMIT",
+                &[("GIT_HTTP_LOW_SPEED_TIME".to_owned(), "0".to_owned())],
+            ),
+            vec![]
+        );
+        assert_eq!(
+            missing_default_git_env(|k| k == "GIT_HTTP_LOW_SPEED_LIMIT", &[]),
+            vec![("GIT_HTTP_LOW_SPEED_TIME", "120")]
+        );
+        assert_eq!(
+            missing_default_git_env(
+                |_| false,
+                &[("GIT_HTTP_LOW_SPEED_LIMIT".to_owned(), "4096".to_owned())],
+            ),
+            vec![("GIT_HTTP_LOW_SPEED_TIME", "120")]
+        );
+    }
+}

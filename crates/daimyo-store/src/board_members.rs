@@ -64,7 +64,7 @@ pub async fn add(
     .bind(project)
     .bind(alias)
     .bind(workflow)
-    .bind(principal)
+    .bind(crate::jsonb::value(principal)?.as_ref())
     .bind(on_parent_close.as_str())
     .execute(conn)
     .await?;
@@ -243,7 +243,7 @@ pub async fn close(conn: &mut PgConnection, swarm: &str, how: &str) -> Result<()
          ) SELECT publish_board_member_item(item) FROM settled ORDER BY (item).id",
     )
     .bind(swarm)
-    .bind(how)
+    .bind(crate::jsonb::text(how).as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -279,7 +279,7 @@ pub async fn refuse(conn: &mut PgConnection, item: &str, detail: &str) -> Result
          ) SELECT publish_board_member_item(item) FROM settled",
     )
     .bind(item)
-    .bind(detail)
+    .bind(crate::jsonb::text(detail).as_ref())
     .execute(conn)
     .await?;
     Ok(())

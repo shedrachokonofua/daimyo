@@ -1,0 +1,148 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT t.id AS \"id!\", t.parent_task_id, t.effective_grant_digest, t.grant_epoch AS \"grant_epoch!\",\n               t.budget_id, t.accounting_label, t.accounting_operation, t.assignment_id,\n               t.task_mode AS \"task_mode!\", t.command_spec AS \"command_spec?: _\",\n               p.assignment_digest AS \"assignment_digest?\"\n        FROM tasks t\n        LEFT JOIN task_pinned_inputs p ON p.org_id = t.org_id AND p.task_id = t.id\n        WHERE t.id = ANY($1)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "parent_task_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "parent_task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "effective_grant_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "effective_grant_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "grant_epoch!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "grant_epoch"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "budget_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "budget_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "accounting_label",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "accounting_label"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "accounting_operation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "accounting_operation"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "assignment_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "assignment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "task_mode!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "task_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "command_spec?: _",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "command_spec"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "assignment_digest?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "task_pinned_inputs",
+            "name": "assignment_digest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "9001e5fb2bb5ba0f852081afd03c0e7daebb8dc9133d9f96f6909578861d84ed"
+}

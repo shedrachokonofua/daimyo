@@ -859,56 +859,29 @@ async fn supervise_leased(
             )
             .await;
         }
-        if let Some(full_grants) = full_grants_if_scoped {
-            let supported = deps
-                .backend
-                .sidecar_supports_scoped_git(&started_handle)
+        if let Some(full_grants) = full_grants_if_scoped
+            && let Err(err) = deps
+                .install_scoped_grants(&started_handle, &full_grants)
                 .await
-                .unwrap_or(false);
-            if !supported {
-                let _ = deps.backend.finish(&started_handle).await;
-                let saved = finish_terminal(
-                    &deps,
-                    heart,
-                    &task,
-                    TaskState::Starting,
-                    TaskInput::StartFailed,
-                    tasks::TaskPatch {
-                        failure_message: Some(
-                            "sidecar does not advertise scoped-git-writes capability".into(),
-                        ),
-                        ended: true,
-                        ..Default::default()
-                    },
-                    &events,
-                )
-                .await;
-                return ended(saved, TaskState::Failed);
-            }
-            if let Err(err) = deps
-                .backend
-                .replace_grants(&started_handle, &full_grants)
-                .await
-            {
-                let _ = deps.backend.finish(&started_handle).await;
-                let saved = finish_terminal(
-                    &deps,
-                    heart,
-                    &task,
-                    TaskState::Starting,
-                    TaskInput::StartFailed,
-                    tasks::TaskPatch {
-                        failure_message: Some(format!(
-                            "installing scoped git grants on command task failed: {err}"
-                        )),
-                        ended: true,
-                        ..Default::default()
-                    },
-                    &events,
-                )
-                .await;
-                return ended(saved, TaskState::Failed);
-            }
+        {
+            let _ = deps.backend.finish(&started_handle).await;
+            let saved = finish_terminal(
+                &deps,
+                heart,
+                &task,
+                TaskState::Starting,
+                TaskInput::StartFailed,
+                tasks::TaskPatch {
+                    failure_message: Some(format!(
+                        "installing scoped git grants on command task failed: {err}"
+                    )),
+                    ended: true,
+                    ..Default::default()
+                },
+                &events,
+            )
+            .await;
+            return ended(saved, TaskState::Failed);
         }
 
         // Atomically re-check cancel/revocation under a `FOR UPDATE` row lock

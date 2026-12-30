@@ -97,6 +97,10 @@ const KUBECONFIG_PATH: &str = "/run/daimyo/kubeconfig";
 const WORKSPACE_VOLUME: &str = "workspace";
 /// Where the agent sees its scratch volume.
 const WORKSPACE_MOUNT: &str = "/workspace";
+/// The agent's private temporary directory volume (disk-backed `emptyDir`).
+const TMP_VOLUME: &str = "tmp";
+/// Where the agent sees its writable `/tmp` under a read-only root filesystem.
+const TMP_MOUNT: &str = "/tmp";
 /// Prefix of dedicated emptyDir volumes holding staged `fileSet` slots,
 /// mounted read-only at `/workspace/inputs/<slot>` in the workload container
 /// and writable only in trusted init containers (`fetch-inputs`, `bootstrap`),
@@ -479,6 +483,7 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
         grants_live_volume(),
         config_volume(spec),
         workspace_volume(spec),
+        tmp_volume(spec),
     ];
     for idx in 0..spec.readonly_input_slots.len() {
         volumes.push(inputs_slot_volume(idx));
@@ -979,6 +984,12 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
             mount_path: WORKSPACE_MOUNT.to_owned(),
             ..VolumeMount::default()
         },
+        VolumeMount {
+            name: TMP_VOLUME.to_owned(),
+            mount_path: TMP_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        },
     ];
     for (idx, slot) in spec.readonly_input_slots.iter().enumerate() {
         // Each verified `fileSet` slot is mounted strictly read-only at
@@ -1274,6 +1285,23 @@ fn workspace_volume(spec: &LaunchSpec) -> Volume {
             }),
             ..Volume::default()
         },
+    }
+}
+
+/// Disk-backed `emptyDir` mounted at `/tmp` on the agent container only.
+///
+/// The root filesystem remains read-only while callers using hardcoded `/tmp`
+/// paths get a writable scratch volume bounded by `resources.workspace`
+/// (matching swarm slots), owned via `fsGroup`, and isolated from the sidecar,
+/// init containers, and workspace snapshots.
+fn tmp_volume(spec: &LaunchSpec) -> Volume {
+    Volume {
+        name: TMP_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity(spec.resources.workspace.clone())),
+            ..EmptyDirVolumeSource::default()
+        }),
+        ..Volume::default()
     }
 }
 

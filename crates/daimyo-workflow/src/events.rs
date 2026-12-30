@@ -6,6 +6,12 @@
 //! under `daimyo.<org>.approvals.>`. Each event's `sequence` is its
 //! resource's next one (§12.1): a run's state and step events share the
 //! run's counter, an approval has its own.
+//!
+//! An event is one broker message, so large step results travel as a
+//! reference and long errors as a prefix
+//! (`docs/specs/workflow-event-output.md`). The database keeps both whole.
+
+use std::borrow::Cow;
 
 use daimyo_store::{approvals, outbox, workflow_runs};
 use daimyo_types::events::{
@@ -19,6 +25,27 @@ use sqlx::PgConnection;
 use crate::error::into_problem;
 use crate::script::ROOT_PHASE;
 use daimyo_types::problem::Problem;
+
+/// The largest step output, in bytes of compact JSON, that a step event
+/// carries inline. It leaves 64 KiB of the broker's 1 MiB message limit for
+/// the rest of the event.
+const OUTPUT_INLINE_LIMIT: usize = 983_040;
+
+/// The longest error or failure, in UTF-8 bytes, that an event carries,
+/// [`TRUNCATION_MARKER`] included.
+const ERROR_LIMIT: usize = 8_192;
+
+const TRUNCATION_MARKER: &str = "...[truncated]";
+
+/// The value a step event reports as its output. The kind decides which read
+/// returns it when it is too large to travel inline.
+#[derive(Clone, Copy)]
+pub(crate) enum StepOutput<'a> {
+    /// The stored output of the step attempt.
+    Result(&'a Value),
+    /// A visit just appended to a machine step attempt's `input.visits`.
+    MachineVisit(&'a Value),
+}
 
 /// Inserts one workflow or approval event into the outbox: published on the
 /// NATS `subject`, with the resource path as the envelope `subject` (§12.1).
@@ -105,34 +132,96 @@ pub fn approval_subject(org: &str, approval: &str) -> String {
 }
 
 /// Payload of a `daimyo.workflow.run.v1` event.
-pub fn run_data(id: &str, workflow: &str, state: &str, failure: Option<&str>) -> Value {
+fn run_data(id: &str, workflow: &str, state: &str, failure: Option<&str>) -> Value {
     json!({
         "id": id,
         "workflow": workflow,
         "state": state,
-        "failure": failure,
+        "failure": failure.map(bounded_error),
     })
 }
 
 /// Payload of a `daimyo.workflow.step.v1` event.
-pub fn step_data(
+fn step_data(
     workflow_run_id: &str,
     step_path: &str,
     step_type: &str,
     state: &str,
     attempt: i32,
-    output: Option<&Value>,
+    output: Option<StepOutput<'_>>,
     error: Option<&str>,
-) -> Value {
-    json!({
+) -> Result<Value, serde_json::Error> {
+    let mut inline = None;
+    let mut reference = None;
+    if let Some(output) = output {
+        let (StepOutput::Result(value) | StepOutput::MachineVisit(value)) = output;
+        let bytes = json_len(value)?;
+        if bytes <= OUTPUT_INLINE_LIMIT {
+            inline = Some(value);
+        } else {
+            reference = Some(match output {
+                StepOutput::Result(_) => json!({
+                    "path": step_output_path(workflow_run_id, step_path, attempt),
+                    "bytes": bytes,
+                }),
+                // Visits are only readable as part of the run.
+                StepOutput::MachineVisit(visit) => json!({
+                    "path": format!("/v1/workflow-runs/{workflow_run_id}"),
+                    "bytes": bytes,
+                    "visit": visit["state"]["visit"],
+                }),
+            });
+        }
+    }
+    let mut data = json!({
         "workflowRunId": workflow_run_id,
         "stepPath": step_path,
         "type": step_type,
         "state": state,
         "attempt": attempt,
-        "output": output,
-        "error": error,
-    })
+        "output": inline,
+        "error": error.map(bounded_error),
+    });
+    if let Some(reference) = reference {
+        data["outputRef"] = reference;
+    }
+    Ok(data)
+}
+
+/// The API path that returns the stored output of one step attempt.
+fn step_output_path(run: &str, step_path: &str, attempt: i32) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("stepPath", step_path)
+        .append_pair("attempt", &attempt.to_string())
+        .finish();
+    format!("/v1/workflow-runs/{run}/steps/output?{query}")
+}
+
+/// The length of `value` as compact JSON, without building the text.
+fn json_len(value: &Value) -> Result<usize, serde_json::Error> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
+/// `error` within [`ERROR_LIMIT`] bytes, cut between characters.
+fn bounded_error(error: &str) -> Cow<'_, str> {
+    if error.len() <= ERROR_LIMIT {
+        return Cow::Borrowed(error);
+    }
+    let end = error.floor_char_boundary(ERROR_LIMIT - TRUNCATION_MARKER.len());
+    Cow::Owned(format!("{}{TRUNCATION_MARKER}", &error[..end]))
 }
 
 /// Payload of a `daimyo.approval.v1` event for a workflow approval.
@@ -210,7 +299,7 @@ pub(crate) async fn emit_step(
     step_type: &str,
     state: &str,
     attempt: i32,
-    output: Option<&Value>,
+    output: Option<StepOutput<'_>>,
     error: Option<&str>,
 ) -> Result<(), Problem> {
     // Step events share their run's sequence, so one counter orders a run's
@@ -226,7 +315,8 @@ pub(crate) async fn emit_step(
         &workflow_step_resource(workflow, run, step_path),
         WORKFLOW_STEP_V1,
         sequence,
-        step_data(run, step_path, step_type, state, attempt, output, error),
+        step_data(run, step_path, step_type, state, attempt, output, error)
+            .map_err(into_problem)?,
     )
     .await
 }
@@ -315,7 +405,84 @@ pub(crate) async fn signal_event(
 
 #[cfg(test)]
 mod tests {
-    use super::{approval_subject, run_subject, step_subject};
+    use serde_json::{Value, json};
+
+    use super::{
+        ERROR_LIMIT, StepOutput, TRUNCATION_MARKER, approval_subject, run_data, run_subject,
+        step_data, step_subject,
+    };
+
+    fn step(output: Option<StepOutput<'_>>, error: Option<&str>) -> Value {
+        step_data(
+            "run123",
+            "map/item[2]",
+            "call",
+            "succeeded",
+            2,
+            output,
+            error,
+        )
+        .expect("event data")
+    }
+
+    /// The limit counts the bytes of the JSON text: quotes, escapes and every
+    /// byte of a multibyte character.
+    #[test]
+    fn an_output_travels_inline_up_to_983040_bytes_of_json() {
+        // Two quotes, one two-byte escape and one two-byte character.
+        for (filler, fits) in [(983_034, true), (983_035, false)] {
+            let value = Value::String(format!("\n\u{e9}{}", "a".repeat(filler)));
+            let data = step(Some(StepOutput::Result(&value)), None);
+            if fits {
+                assert!(data["output"] == value, "the value is inline");
+                assert!(data.get("outputRef").is_none());
+            } else {
+                assert!(data["output"].is_null());
+                assert_eq!(data["outputRef"]["bytes"], 983_041);
+                assert_eq!(
+                    data["outputRef"]["path"],
+                    "/v1/workflow-runs/run123/steps/output?stepPath=map%2Fitem%5B2%5D&attempt=2"
+                );
+                assert!(data["outputRef"].get("visit").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_null_output_has_no_reference() {
+        for output in [None, Some(StepOutput::Result(&Value::Null))] {
+            let data = step(output, None);
+            assert!(data["output"].is_null());
+            assert!(data.get("outputRef").is_none());
+        }
+    }
+
+    #[test]
+    fn a_large_machine_visit_refers_to_the_run_and_its_stored_visit_number() {
+        let visit = json!({"state": {"visit": 3, "input": "a".repeat(1_100_000)}});
+        let data = step(Some(StepOutput::MachineVisit(&visit)), None);
+        assert!(data["output"].is_null());
+        assert_eq!(data["outputRef"]["path"], "/v1/workflow-runs/run123");
+        assert_eq!(data["outputRef"]["visit"], 3);
+    }
+
+    #[test]
+    fn step_errors_and_run_failures_are_cut_between_characters_at_8192_bytes() {
+        let exact = "a".repeat(ERROR_LIMIT);
+        // A two-byte character straddles the last byte the prefix may use.
+        let cut = ERROR_LIMIT - TRUNCATION_MARKER.len();
+        let long = format!("{}\u{e9}{}", "a".repeat(cut - 1), "b".repeat(100));
+        let bounded = format!("{}{TRUNCATION_MARKER}", "a".repeat(cut - 1));
+        for (error, expected) in [
+            (None, None),
+            (Some("boom"), Some("boom")),
+            (Some(exact.as_str()), Some(exact.as_str())),
+            (Some(long.as_str()), Some(bounded.as_str())),
+        ] {
+            assert!(step(None, error)["error"].as_str() == expected);
+            assert!(run_data("run123", "wf", "failed", error)["failure"].as_str() == expected);
+        }
+    }
 
     /// Every subject token must be non-empty and free of the NATS wildcards,
     /// or no stream matches and the event never publishes (§12.2).

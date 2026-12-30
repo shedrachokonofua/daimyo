@@ -355,3 +355,67 @@ async fn the_client_reconnects_after_the_control_channel_drops() {
     until_controls(&server, 2).await;
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn tunnel_stdin_protocol_connects_and_closes_on_close_and_timeout() {
+    let server = FakeServer::start(false).await;
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let tls = Arc::new(crate::proxy::tls_config(None).unwrap());
+    let shutdown = CancellationToken::new();
+    let task_shutdown = shutdown.clone();
+    let task = tokio::spawn(async move {
+        crate::tunnel::run_from_reader(reader, tls, task_shutdown, Duration::from_secs(2)).await
+    });
+    let start = serde_json::json!({
+        "name": "browser-tunnel",
+        "url": server.url.as_str(),
+        "token": TOKEN,
+    });
+    writer
+        .write_all(format!("{start}\n").as_bytes())
+        .await
+        .unwrap();
+    until_controls(&server, 1).await;
+    writer.write_all(b"\n").await.unwrap();
+    writer.write_all(b"close\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("tunnel stops on close")
+        .unwrap()
+        .unwrap();
+
+    // Missing heartbeats shut the tunnel down cleanly even without EOF.
+    let (mut w2, r2) = tokio::io::duplex(4096);
+    w2.write_all(format!("{start}\n").as_bytes()).await.unwrap();
+    let tls2 = Arc::new(crate::proxy::tls_config(None).unwrap());
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::tunnel::run_from_reader(
+            r2,
+            tls2,
+            CancellationToken::new(),
+            Duration::from_millis(200),
+        ),
+    )
+    .await
+    .expect("tunnel stops on heartbeat timeout")
+    .unwrap();
+    drop(w2);
+
+    // Unsupported URL scheme refused before dialing.
+    let tls3 = Arc::new(crate::proxy::tls_config(None).unwrap());
+    let bad = serde_json::json!({
+        "name": "browser-tunnel",
+        "url": "https://desktop.example/api/tunnel",
+        "token": "secret-should-not-appear",
+    });
+    let err = crate::tunnel::run_from_reader(
+        std::io::Cursor::new(format!("{bad}\n")),
+        tls3,
+        CancellationToken::new(),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("https rejected");
+    assert!(!err.to_string().contains("secret-should-not-appear"));
+}

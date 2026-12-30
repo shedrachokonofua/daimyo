@@ -124,77 +124,211 @@ impl Broker {
             )));
         }
         let admin = self.gitlab_admin().await?;
-        // The reconcile transaction must hold its per-agent advisory lock
-        // across the GitLab calls below, so it cannot use short statements;
-        // it runs on the dedicated identity pool instead of the engine or
-        // Deskplane cleanup pools. The transaction-scoped lock still serializes
-        // replicas on (org, agent).
+        let desired = desired_memberships(grants)?;
+        // Read the current identity and owned memberships on a short connection,
+        // then do read-only GitLab lookups/user creation and path resolution
+        // with no DB transaction or advisory lock held.
+        let (snapshot_identity, snapshot_owned) = {
+            let mut conn = store.git_identity_conn().await?;
+            let identity =
+                git_identities::get(&mut conn, context.org.as_str(), context.agent.as_str())
+                    .await?;
+            let owned = if identity.is_some() {
+                git_identities::list_memberships(
+                    &mut conn,
+                    context.org.as_str(),
+                    context.agent.as_str(),
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
+            drop(conn);
+            (identity, owned)
+        };
+        let snapshot_user = snapshot_identity
+            .as_ref()
+            .map(|identity| to_u64(identity.gitlab_user_id))
+            .transpose()?;
+        let username = format!("daimyo_{}_{}", context.org, context.agent);
+        let email = format!(
+            "{}.{}@{}",
+            context.agent,
+            context.org,
+            self.cfg
+                .git_identity_email_domain
+                .as_deref()
+                .unwrap_or("daimyo.invalid")
+        );
+        let ensured_user = match snapshot_user {
+            Some(_) => None,
+            None => Some(admin.ensure_user(&username, &username, &email).await?),
+        };
+        let mut prefetched_members = BTreeMap::new();
+        if let Some(user) = snapshot_user {
+            for row in &snapshot_owned {
+                let key = (row.kind.clone(), row.path.clone());
+                if !desired.contains_key(&key) {
+                    continue;
+                }
+                let kind = member_kind(&row.kind)?;
+                let member = admin.member(kind, to_u64(row.gitlab_id)?, user).await?;
+                prefetched_members.insert(key, member.map(|m| m.access_level));
+            }
+        }
+        let mut resolved_ids = BTreeMap::new();
+        for (kind, path) in desired.keys() {
+            if snapshot_owned
+                .iter()
+                .any(|row| &row.kind == kind && &row.path == path)
+            {
+                continue;
+            }
+            let id = admin.resolve_id(member_kind(kind)?, path).await?;
+            resolved_ids.insert((kind.clone(), path.clone()), id);
+        }
+        // The reconcile transaction still holds the per-agent advisory lock so
+        // concurrent replicas stay serialized on (org, agent), including first
+        // mints and drifting membership sets. On the steady-state hot path
+        // (identity and memberships unchanged and confirmed in GitLab) it does
+        // zero HTTP calls and zero writes before committing.
         let mut conn = store.git_identity_conn().await?;
         let mut tx = conn.begin().await.map_err(daimyo_store::StoreError::from)?;
         git_identities::lock_reconcile(&mut tx, context.org.as_str(), context.agent.as_str())
             .await?;
-        let user = match git_identities::get(&mut tx, context.org.as_str(), context.agent.as_str())
-            .await?
-        {
-            Some(identity) => to_u64(identity.gitlab_user_id)?,
-            None => {
-                let username = format!("daimyo_{}_{}", context.org, context.agent);
-                let email = format!(
-                    "{}.{}@{}",
-                    context.agent,
-                    context.org,
-                    self.cfg
-                        .git_identity_email_domain
-                        .as_deref()
-                        .unwrap_or("daimyo.invalid")
-                );
-                let user = admin.ensure_user(&username, &username, &email).await?;
-                git_identities::upsert(
-                    &mut tx,
-                    context.org.as_str(),
-                    context.agent.as_str(),
-                    to_i64(user)?,
-                )
-                .await?;
-                user
-            }
-        };
-        let desired = desired_memberships(grants)?;
+        let current_identity =
+            git_identities::get(&mut tx, context.org.as_str(), context.agent.as_str()).await?;
+        let current_user = current_identity
+            .as_ref()
+            .map(|identity| to_u64(identity.gitlab_user_id))
+            .transpose()?;
         let owned =
             git_identities::list_memberships(&mut tx, context.org.as_str(), context.agent.as_str())
                 .await?;
-        let mut added = Vec::new();
-        let reconciled = async {
-            for row in &owned {
-                let kind = member_kind(&row.kind)?;
-                match desired.get(&(row.kind.clone(), row.path.clone())) {
-                    None => {
-                        admin
-                            .remove_member_by_id(kind, to_u64(row.gitlab_id)?, user)
-                            .await?;
-                        git_identities::delete_membership(
-                            &mut tx,
-                            context.org.as_str(),
-                            context.agent.as_str(),
-                            &row.kind,
-                            &row.path,
-                        )
-                        .await?;
-                    }
-                    Some(level) => {
-                        let membership = admin.ensure_member(kind, &row.path, user, *level).await?;
-                        if membership.access_level != *level {
+        let fast_ok = current_user.is_some()
+            && current_user == snapshot_user
+            && owned == snapshot_owned
+            && owned.len() == desired.len()
+            && owned.iter().all(|row| {
+                let key = (row.kind.clone(), row.path.clone());
+                desired.get(&key).is_some_and(|level| {
+                    row.access_level == i16::from(*level)
+                        && prefetched_members.get(&key) == Some(&Some(*level))
+                })
+            });
+        let user = if fast_ok {
+            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            drop(conn);
+            current_user.expect("fast_ok requires current_user")
+        } else {
+            let user = match current_user {
+                Some(user) => user,
+                None => {
+                    let user = match ensured_user {
+                        Some(user) => user,
+                        None => admin.ensure_user(&username, &username, &email).await?,
+                    };
+                    git_identities::upsert(
+                        &mut tx,
+                        context.org.as_str(),
+                        context.agent.as_str(),
+                        to_i64(user)?,
+                    )
+                    .await?;
+                    user
+                }
+            };
+            let mut added = Vec::new();
+            let reconciled = async {
+                for row in &owned {
+                    let kind = member_kind(&row.kind)?;
+                    let key = (row.kind.clone(), row.path.clone());
+                    match desired.get(&key) {
+                        None => {
                             admin
-                                .set_member_level(kind, membership.gitlab_id, user, *level)
+                                .remove_member_by_id(kind, to_u64(row.gitlab_id)?, user)
                                 .await?;
+                            git_identities::delete_membership(
+                                &mut tx,
+                                context.org.as_str(),
+                                context.agent.as_str(),
+                                &row.kind,
+                                &row.path,
+                            )
+                            .await?;
                         }
+                        Some(level) => {
+                            let id = to_u64(row.gitlab_id)?;
+                            let same_snapshot = current_user == snapshot_user
+                                && snapshot_owned.iter().any(|old| {
+                                    old.kind == row.kind
+                                        && old.path == row.path
+                                        && old.gitlab_id == row.gitlab_id
+                                });
+                            let prefetched = same_snapshot
+                                .then(|| prefetched_members.get(&key))
+                                .flatten()
+                                .copied();
+                            match prefetched {
+                                Some(Some(actual)) if actual == *level => {}
+                                Some(Some(_)) => {
+                                    admin.set_member_level(kind, id, user, *level).await?;
+                                }
+                                Some(None) | None => {
+                                    let membership =
+                                        admin.ensure_member_by_id(kind, id, user, *level).await?;
+                                    if membership.access_level != *level {
+                                        admin
+                                            .set_member_level(
+                                                kind,
+                                                membership.gitlab_id,
+                                                user,
+                                                *level,
+                                            )
+                                            .await?;
+                                    }
+                                }
+                            }
+                            if row.access_level != i16::from(*level) {
+                                git_identities::upsert_membership(
+                                    &mut tx,
+                                    &git_identities::MembershipRow {
+                                        org_id: context.org.to_string(),
+                                        agent: context.agent.to_string(),
+                                        kind: row.kind.clone(),
+                                        path: row.path.clone(),
+                                        gitlab_id: row.gitlab_id,
+                                        access_level: i16::from(*level),
+                                    },
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                for ((kind, path), level) in &desired {
+                    if owned
+                        .iter()
+                        .any(|row| &row.kind == kind && &row.path == path)
+                    {
+                        continue;
+                    }
+                    let member = member_kind(kind)?;
+                    let id = match resolved_ids.get(&(kind.clone(), path.clone())) {
+                        Some(id) => *id,
+                        None => admin.resolve_id(member, path).await?,
+                    };
+                    let membership = admin.ensure_member_by_id(member, id, user, *level).await?;
+                    // Never take ownership of a membership an operator added.
+                    if membership.added {
+                        added.push((member, membership.gitlab_id));
                         git_identities::upsert_membership(
                             &mut tx,
                             &git_identities::MembershipRow {
                                 org_id: context.org.to_string(),
                                 agent: context.agent.to_string(),
-                                kind: row.kind.clone(),
-                                path: row.path.clone(),
+                                kind: kind.clone(),
+                                path: path.clone(),
                                 gitlab_id: to_i64(membership.gitlab_id)?,
                                 access_level: i16::from(*level),
                             },
@@ -202,47 +336,22 @@ impl Broker {
                         .await?;
                     }
                 }
+                Ok::<(), BrokerError>(())
             }
-            for ((kind, path), level) in &desired {
-                if owned
-                    .iter()
-                    .any(|row| &row.kind == kind && &row.path == path)
-                {
-                    continue;
+            .await;
+            if let Err(error) = reconciled {
+                for (kind, id) in added {
+                    if let Err(cleanup) = admin.remove_member_by_id(kind, id, user).await {
+                        tracing::warn!(%cleanup, gitlab_id = id, "could not undo a membership added by a failed identity reconcile");
+                    }
                 }
-                let member = member_kind(kind)?;
-                let membership = admin.ensure_member(member, path, user, *level).await?;
-                // Never take ownership of a membership an operator added.
-                if membership.added {
-                    added.push((member, membership.gitlab_id));
-                    git_identities::upsert_membership(
-                        &mut tx,
-                        &git_identities::MembershipRow {
-                            org_id: context.org.to_string(),
-                            agent: context.agent.to_string(),
-                            kind: kind.clone(),
-                            path: path.clone(),
-                            gitlab_id: to_i64(membership.gitlab_id)?,
-                            access_level: i16::from(*level),
-                        },
-                    )
-                    .await?;
-                }
+                drop(tx);
+                return Err(error);
             }
-            Ok::<(), BrokerError>(())
-        }
-        .await;
-        if let Err(error) = reconciled {
-            for (kind, id) in added {
-                if let Err(cleanup) = admin.remove_member_by_id(kind, id, user).await {
-                    tracing::warn!(%cleanup, gitlab_id = id, "could not undo a membership added by a failed identity reconcile");
-                }
-            }
-            drop(tx);
-            return Err(error);
-        }
-        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        drop(conn);
+            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            drop(conn);
+            user
+        };
         let scopes = pat_scopes(grants, !api.is_empty());
         let (id, token) = admin
             .create_pat(

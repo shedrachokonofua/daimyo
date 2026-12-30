@@ -33,6 +33,14 @@ metadata:
     {{- include "daimyo.labels" . | nindent 4 }}
     app.kubernetes.io/component: prepull
 spec:
+  updateStrategy:
+    type: {{ .Values.prepull.updateStrategy.type }}
+    {{- if eq .Values.prepull.updateStrategy.type "RollingUpdate" }}
+    {{- with .Values.prepull.updateStrategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "daimyo.selectorLabels" . | nindent 6 }}

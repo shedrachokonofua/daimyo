@@ -12,6 +12,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// A committed event awaiting publication to JetStream.
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +105,7 @@ pub async fn record_failure(
     error: &str,
     retry_after: Duration,
 ) -> Result<()> {
+    let error = jsonb::text(error);
     sqlx::query!(
         r#"
         UPDATE outbox
@@ -113,7 +115,7 @@ pub async fn record_failure(
         WHERE id = $1
         "#,
         id,
-        error,
+        error.as_ref(),
         retry_after.as_secs_f64()
     )
     .execute(conn)
@@ -125,6 +127,7 @@ pub async fn record_failure(
 /// attempt, keeps `error`, and marks the row dead so it is never due again.
 /// The row stays unpublished, for an operator to inspect.
 pub async fn mark_dead(conn: &mut PgConnection, id: i64, error: &str) -> Result<()> {
+    let error = jsonb::text(error);
     sqlx::query!(
         r#"
         UPDATE outbox
@@ -134,7 +137,7 @@ pub async fn mark_dead(conn: &mut PgConnection, id: i64, error: &str) -> Result<
         WHERE id = $1
         "#,
         id,
-        error
+        error.as_ref()
     )
     .execute(conn)
     .await?;
@@ -206,6 +209,7 @@ pub async fn insert(
     subject: &str,
     event: &Value,
 ) -> Result<i64> {
+    let event = jsonb::value(event)?;
     let id = sqlx::query_scalar!(
         r#"
         INSERT INTO outbox (org_id, subject, event)
@@ -214,7 +218,7 @@ pub async fn insert(
         "#,
         org,
         subject,
-        event
+        event.as_ref()
     )
     .fetch_one(conn)
     .await?;

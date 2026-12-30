@@ -57,6 +57,7 @@ object_store.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 daimyo-workflow.workspace = true
 tar.workspace = true
 parking_lot.workspace = true

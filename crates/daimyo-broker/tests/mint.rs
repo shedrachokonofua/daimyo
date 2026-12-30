@@ -142,6 +142,7 @@ fn model_grant() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["marrow-author".into(), "marrow-critic".into()],
             budget_usd: Some(5.0),
+            gateway: false,
         }),
         git: None,
         http: None,
@@ -162,6 +163,7 @@ fn git_grant() -> GrantSpec {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }),
         http: None,
         mcp: None,
@@ -566,6 +568,7 @@ async fn mint_rejects_a_grant_that_sets_two_kinds() {
         refs: None,
         expected_old_sha: None,
         fast_forward_only: false,
+        allow_push_options: None,
     });
 
     let err = fix
@@ -1045,6 +1048,7 @@ async fn mint_narrows_litellm_models_for_harness_and_keeps_image_grants_intact()
                 "moira/balanced".into(),
             ],
             budget_usd: Some(2.0),
+            gateway: false,
         }),
         git: None,
         http: None,
@@ -1237,4 +1241,539 @@ async fn mint_names_attached_data_stores_for_private_workloads_only() {
         .await
         .expect("external mint");
     assert!(external.data_stores.is_empty());
+}
+
+fn gateway_broker(
+    litellm_uri: &str,
+    cfg: Option<daimyo_broker::ModelGatewayConfig>,
+) -> (Broker, Arc<daimyo_identity::LocalSigner>) {
+    let org = OrgName::new("seven30").unwrap();
+    let signer = Arc::new(daimyo_identity::LocalSigner::generate([org]));
+    let issuer = Arc::new(daimyo_identity::TaskTokenIssuer::new(
+        Url::parse("https://daimyo.example.test").unwrap(),
+        signer.clone(),
+    ));
+    let models = Arc::new(daimyo_broker::LiteLlm::new(
+        Url::parse(litellm_uri).unwrap(),
+        daimyo_types::grants::SecretString::new("sk-admin"),
+    ));
+    let mut broker_cfg = BrokerConfig::new(
+        Url::parse("https://litellm.example.test").unwrap(),
+        Url::parse("https://daimyo.example.test").unwrap(),
+        Url::parse("https://gitlab.example.test").unwrap(),
+    );
+    broker_cfg.model_gateway = cfg;
+    (
+        Broker::new(models, issuer, broker_cfg, Arc::new(StaticSecrets)),
+        signer,
+    )
+}
+
+fn gateway_grant(budget_usd: Option<f64>) -> GrantSpec {
+    GrantSpec {
+        name: "models".into(),
+        model: Some(ModelGrant {
+            models: vec!["tier/strong".into()],
+            budget_usd,
+            gateway: true,
+        }),
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    }
+}
+
+fn gateway_config() -> daimyo_broker::ModelGatewayConfig {
+    daimyo_broker::ModelGatewayConfig {
+        upstream: Url::parse("https://gateway.example.test/v1").unwrap(),
+        audience: "gateway-audience".to_owned(),
+        funding_domain: "daimyo".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn gateway_model_grant_mints_task_token_with_stable_session_allowance_and_no_litellm_key() {
+    let litellm = MockServer::start().await;
+    let (_db, store, mut conn) = fresh_db().await;
+    let (broker, signer) = gateway_broker(&litellm.uri(), Some(gateway_config()));
+
+    // 1. One-shot task mint: gateway upstream, ES256 task token with allowance, no LiteLLM key.
+    let mut task_ctx = context();
+    task_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+    let task_file = broker
+        .mint(
+            &store,
+            &task_ctx,
+            None,
+            &[gateway_grant(Some(7.5))],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("gateway task mint");
+    assert!(
+        litellm.received_requests().await.unwrap().is_empty(),
+        "gateway grant must not call LiteLLM"
+    );
+    let (task_upstream, task_token, task_fallbacks, task_gateway, task_models) = task_file
+        .grants
+        .iter()
+        .find_map(|g| match g {
+            IssuedGrant::Model {
+                upstream,
+                token,
+                fallbacks,
+                gateway,
+                models,
+                ..
+            } => Some((upstream, token, fallbacks, *gateway, models)),
+            _ => None,
+        })
+        .expect("model grant");
+    assert!(task_gateway);
+    assert_eq!(task_upstream.as_str(), "https://gateway.example.test/v1");
+    assert!(task_fallbacks.is_empty());
+    assert_eq!(task_models, &vec!["tier/strong".to_owned()]);
+    let task_claims = signed_claims(task_token.expose());
+    let jwks = signer.jwks(&task_ctx.org).await.expect("jwks");
+    assert!(
+        jwks["keys"][0]["kid"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty())
+    );
+    let expected_task_exp =
+        u64::try_from((task_ctx.deadline + chrono::Duration::minutes(5)).timestamp()).unwrap();
+    assert_eq!(
+        task_claims["iss"],
+        "https://daimyo.example.test/orgs/seven30"
+    );
+    assert_eq!(task_claims["aud"], "gateway-audience");
+    assert_eq!(task_claims["exp"], expected_task_exp);
+    assert_eq!(
+        task_claims["allowance"]["id"],
+        format!("daimyo:{}:task:{}:models", task_ctx.org, task_ctx.workload)
+    );
+    assert_eq!(task_claims["allowance"]["domain"], "daimyo");
+    assert_eq!(
+        task_claims["allowance"]["cap"],
+        json!({"unit": "usd", "amount": 7.5})
+    );
+    assert_eq!(task_claims["allowance"]["exp"], expected_task_exp);
+
+    let ext_ref: Option<String> = sqlx::query_scalar(
+        "SELECT external_ref FROM grants_issued WHERE workload_id = $1 AND kind = 'model'",
+    )
+    .bind(task_ctx.workload.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(ext_ref.is_none(), "gateway grant has no LiteLLM key");
+
+    let mut task_ctx_rev = task_ctx.clone();
+    task_ctx_rev.deadline = Utc::now() + chrono::Duration::hours(2);
+    // Revoke succeeds without calling LiteLLM delete.
+    broker
+        .revoke(&mut conn, &task_ctx_rev.workload)
+        .await
+        .unwrap();
+    assert!(litellm.received_requests().await.unwrap().is_empty());
+
+    // 2. Long-lived session across 8 h renewal + turn-scoped mint inside that session.
+    let session = daimyo_types::ids::SessionId::generate();
+    let session_expires_at = Utc::now() + chrono::Duration::hours(48);
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: session.clone(),
+            org: task_ctx.org.clone(),
+            project: task_ctx.project.clone(),
+            agent: task_ctx.agent.clone(),
+            revision: task_ctx.revision.clone(),
+            turn_operation: operation(),
+            owner: "user:tester".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 48 * 3600,
+            expires_at: session_expires_at,
+        },
+    )
+    .await
+    .expect("create session");
+
+    let expected_session_allowance_exp =
+        u64::try_from((session_expires_at + chrono::Duration::minutes(5)).timestamp()).unwrap();
+    let expected_session_allowance_id = format!("daimyo:{}:session:{session}:models", task_ctx.org);
+
+    // First 8 h window mint.
+    let mut sess_ctx_1 = context();
+    sess_ctx_1.workload = Workload::Session(session.clone());
+    sess_ctx_1.session = Some(session.clone());
+    sess_ctx_1.deadline = Utc::now() + chrono::Duration::hours(8);
+    let sess_file_1 = broker
+        .mint(
+            &store,
+            &sess_ctx_1,
+            None,
+            &[gateway_grant(Some(20.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("session mint 1");
+    let tok1 = sess_file_1
+        .grants
+        .iter()
+        .find_map(|g| match g {
+            IssuedGrant::Model { token, .. } => Some(signed_claims(token.expose())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tok1["allowance"]["id"], expected_session_allowance_id);
+    assert_eq!(tok1["allowance"]["exp"], expected_session_allowance_exp);
+    assert_eq!(tok1["allowance"]["domain"], "daimyo");
+    assert!(tok1["exp"].as_u64().unwrap() < expected_session_allowance_exp);
+
+    // Renewed 8 h window mint: token exp advances, allowance id/domain/exp stay identical.
+    let mut sess_ctx_2 = sess_ctx_1.clone();
+    sess_ctx_2.deadline = sess_ctx_1.deadline + chrono::Duration::hours(8);
+    let sess_file_2 = broker
+        .mint(
+            &store,
+            &sess_ctx_2,
+            None,
+            &[gateway_grant(Some(25.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("session mint 2");
+    let tok2 = sess_file_2
+        .grants
+        .iter()
+        .find_map(|g| match g {
+            IssuedGrant::Model { token, .. } => Some(signed_claims(token.expose())),
+            _ => None,
+        })
+        .unwrap();
+    assert!(tok2["exp"].as_u64().unwrap() > tok1["exp"].as_u64().unwrap());
+    assert_eq!(tok2["allowance"]["id"], tok1["allowance"]["id"]);
+    assert_eq!(tok2["allowance"]["domain"], tok1["allowance"]["domain"]);
+    assert_eq!(tok2["allowance"]["exp"], tok1["allowance"]["exp"]);
+
+    // Turn-scoped mint inside the session: uses session ID and stored session expires_at,
+    // never the turn task ID or turn deadline.
+    let mut turn_ctx = context();
+    turn_ctx.workload = Workload::Task(TaskId::generate());
+    turn_ctx.session = Some(session.clone());
+    turn_ctx.deadline = Utc::now() + chrono::Duration::minutes(15);
+    let turn_file = broker
+        .mint(
+            &store,
+            &turn_ctx,
+            None,
+            &[gateway_grant(Some(20.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("session turn mint");
+    let tok_turn = turn_file
+        .grants
+        .iter()
+        .find_map(|g| match g {
+            IssuedGrant::Model { token, .. } => Some(signed_claims(token.expose())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tok_turn["allowance"]["id"], expected_session_allowance_id);
+    assert_eq!(tok_turn["allowance"]["exp"], expected_session_allowance_exp);
+    assert_eq!(
+        tok_turn["exp"].as_u64().unwrap(),
+        u64::try_from((turn_ctx.deadline + chrono::Duration::minutes(5)).timestamp()).unwrap()
+    );
+    assert!(
+        litellm.received_requests().await.unwrap().is_empty(),
+        "zero LiteLLM calls across all gateway mints"
+    );
+}
+
+#[tokio::test]
+async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_shared_budget() {
+    let litellm = MockServer::start().await;
+    let (_db, store, mut conn) = fresh_db().await;
+
+    // (d) Missing server gateway config never falls back to LiteLLM.
+    let (unconfigured, _) = gateway_broker(&litellm.uri(), None);
+    let err = unconfigured
+        .mint(
+            &store,
+            &context(),
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("model gateway is not configured"), "{err}");
+
+    let (broker, _) = gateway_broker(&litellm.uri(), Some(gateway_config()));
+
+    // (d) Missing or non-positive/non-finite budgetUsd fails closed.
+    for bad_budget in [
+        None,
+        Some(0.0),
+        Some(-1.0),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+    ] {
+        let err = broker
+            .mint(
+                &store,
+                &context(),
+                None,
+                &[gateway_grant(bad_budget)],
+                &operation(),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("positive finite budgetUsd"),
+            "{bad_budget:?}: {err}"
+        );
+    }
+
+    // (e) Swarm member fails closed.
+    let mut swarm_ctx = context();
+    swarm_ctx.swarm = Some(daimyo_types::swarm::SwarmIdentity {
+        id: daimyo_types::ids::SwarmId::generate(),
+        alias: "worker".to_owned(),
+    });
+    let err = broker
+        .mint(
+            &store,
+            &swarm_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("swarm"), "{err}");
+
+    // (e) Shared Daimyo budget (shared_user or model_budget_cap_usd) fails closed.
+    let mut shared_ctx = context();
+    shared_ctx.shared_user = Some(daimyo_broker::SharedUserBudget {
+        id: "daimyo-budget:org:team".to_owned(),
+        max_budget: 10.0,
+    });
+    let err = broker
+        .mint(
+            &store,
+            &shared_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shared Daimyo budgets"), "{err}");
+
+    let mut capped_ctx = context();
+    capped_ctx.model_budget_cap_usd = Some(2.0);
+    let err = broker
+        .mint(
+            &store,
+            &capped_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shared Daimyo budgets"), "{err}");
+
+    // (e) Session background jobs budget fails closed.
+    let mut bg_ctx = context();
+    let bg_session = daimyo_types::ids::SessionId::generate();
+    bg_ctx.workload = Workload::Session(bg_session.clone());
+    bg_ctx.session = Some(bg_session.clone());
+    bg_ctx.revision = parse::<RevisionId>("r-2");
+    bg_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: bg_session,
+            org: bg_ctx.org.clone(),
+            project: bg_ctx.project.clone(),
+            agent: bg_ctx.agent.clone(),
+            revision: bg_ctx.revision.clone(),
+            turn_operation: operation(),
+            owner: "user:tester".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 48 * 3600,
+            expires_at: Utc::now() + chrono::Duration::hours(48),
+        },
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        bg_ctx.org.as_str(),
+        bg_ctx.agent.as_str(),
+        bg_ctx.revision.as_str(),
+        "h-bg-gateway",
+        &json!({"configContents": {"harness": {"backgroundJobs": {"enabled": true, "budgetUsd": 5.0}}}}),
+    )
+    .await
+    .unwrap();
+    let err = broker
+        .mint(
+            &store,
+            &bg_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shared Daimyo budgets"), "{err}");
+
+    assert!(
+        litellm.received_requests().await.unwrap().is_empty(),
+        "refused mints must not call LiteLLM"
+    );
+    // Also verify missing session row fails closed rather than falling back to mint deadline.
+    let mut missing_session_ctx = context();
+    let missing_session = daimyo_types::ids::SessionId::generate();
+    missing_session_ctx.workload = Workload::Session(missing_session.clone());
+    missing_session_ctx.session = Some(missing_session);
+    missing_session_ctx.revision = parse::<RevisionId>("r-3");
+    missing_session_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+    let err = broker
+        .mint(
+            &store,
+            &missing_session_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is not stored"), "{err}");
+
+    // Stored session bound to a named Daimyo budget (`sessions.budget_id`) fails closed.
+    let mut budgeted_ctx = context();
+    let budgeted_session = daimyo_types::ids::SessionId::generate();
+    budgeted_ctx.workload = Workload::Session(budgeted_session.clone());
+    budgeted_ctx.session = Some(budgeted_session.clone());
+    budgeted_ctx.revision = parse::<RevisionId>("r-1");
+    budgeted_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: budgeted_session.clone(),
+            org: budgeted_ctx.org.clone(),
+            project: budgeted_ctx.project.clone(),
+            agent: budgeted_ctx.agent.clone(),
+            revision: budgeted_ctx.revision.clone(),
+            turn_operation: operation(),
+            owner: "user:tester".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 48 * 3600,
+            expires_at: Utc::now() + chrono::Duration::hours(48),
+        },
+    )
+    .await
+    .unwrap();
+    daimyo_store::budgets::set_session_accounting(
+        &mut conn,
+        &budgeted_session,
+        Some("named-budget"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let err = broker
+        .mint(
+            &store,
+            &budgeted_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shared Daimyo budgets"), "{err}");
+    assert!(litellm.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_gateway_grant_prevents_sibling_litellm_key_in_both_orders() {
+    let litellm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/key/generate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key": "sk-should-never-be-created",
+            "token": "tok-should-never-be-created",
+        })))
+        .mount(&litellm)
+        .await;
+    let (_db, store, _conn) = fresh_db().await;
+    let (broker, _signer) = gateway_broker(&litellm.uri(), Some(gateway_config()));
+
+    let invalid_gw = gateway_grant(Some(0.0));
+    let valid_litellm = GrantSpec {
+        name: "litellm".to_owned(),
+        model: Some(daimyo_types::crd::ModelGrant {
+            models: vec!["tier/strong".to_owned()],
+            budget_usd: Some(5.0),
+            gateway: false,
+        }),
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    };
+
+    for grants in [
+        vec![invalid_gw.clone(), valid_litellm.clone()],
+        vec![valid_litellm, invalid_gw],
+    ] {
+        let mut ctx = context();
+        ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+        let err = broker
+            .mint(&store, &ctx, None, &grants, &operation(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("positive finite budgetUsd"), "{err}");
+        assert!(
+            litellm.received_requests().await.unwrap().is_empty(),
+            "invalid gateway grant must prevent any sibling LiteLLM key request"
+        );
+    }
 }

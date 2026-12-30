@@ -35,6 +35,13 @@ spec:
                           - read
                           - write
                           type: string
+                        allowPushOptions:
+                          description: |-
+                            Whether Git push options (`push-options` capability on
+                            `git-receive-pack`) are permitted. Defaults to allowed when omitted or
+                            `true`; set to `false` to refuse pushes requesting `push-options`.
+                          nullable: true
+                          type: boolean
                         expectedOldSha:
                           description: |-
                             Optional exact old commit SHA required on compare-and-update pushes for
@@ -438,6 +445,14 @@ spec:
                           format: double
                           nullable: true
                           type: number
+                        gateway:
+                          description: |-
+                            Use the server-configured model gateway instead of LiteLLM.
+
+                            When true, the host authenticates with a Daimyo task token carrying an
+                            `allowance` claim, sends one request per logical model call without
+                            retry, fallback, cooldown or replay, and returns gateway errors unchanged.
+                          type: boolean
                         models:
                           description: Models the key may call.
                           items:
@@ -5623,6 +5638,14 @@ spec:
                     message:
                       description: Human-readable message.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        The `metadata.generation` this condition was computed from. Only
+                        conditions that name their generation carry it: on an `Agent`,
+                        `Compiled` does.
+                      format: int64
+                      nullable: true
+                      type: integer
                     reason:
                       description: Machine-readable reason, e.g. `ImageNotDigest`.
                       type: string

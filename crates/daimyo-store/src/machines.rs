@@ -132,13 +132,13 @@ pub async fn insert(conn: &mut PgConnection, new: &NewInstance) -> Result<bool> 
     .bind(&new.project)
     .bind(&new.host_kind)
     .bind(&new.host_id)
-    .bind(&new.def)
+    .bind(crate::jsonb::value(&new.def)?.as_ref())
     .bind(&new.def_hash)
     .bind(&new.revision)
-    .bind(&new.snapshot)
-    .bind(&new.state)
-    .bind(&new.ceiling)
-    .bind(&new.principal)
+    .bind(crate::jsonb::value(&new.snapshot)?.as_ref())
+    .bind(crate::jsonb::text(&new.state).as_ref())
+    .bind(crate::jsonb::value(&new.ceiling)?.as_ref())
+    .bind(crate::jsonb::value(&new.principal)?.as_ref())
     .execute(conn)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -372,7 +372,8 @@ pub async fn deliver(
             entity: "machine instance",
             id: instance_id.to_owned(),
         })?;
-    if let Some(key) = &item.dedupe_key
+    let dedupe_key = crate::jsonb::text_opt(item.dedupe_key.as_deref());
+    if let Some(key) = dedupe_key.as_deref()
         && let Some((id, seq)) = sqlx::query_as::<_, (String, i64)>(
             "SELECT id, seq FROM machine_inbox WHERE instance_id = $1 AND dedupe_key = $2",
         )
@@ -407,13 +408,13 @@ pub async fn deliver(
     .bind(org_id)
     .bind(seq)
     .bind(&item.kind)
-    .bind(&item.name)
-    .bind(&item.payload)
+    .bind(crate::jsonb::text_opt(item.name.as_deref()).as_deref())
+    .bind(crate::jsonb::value(&item.payload)?.as_ref())
     .bind(&item.author_kind)
     .bind(&item.trust)
-    .bind(&item.sender)
+    .bind(crate::jsonb::text_opt(item.sender.as_deref()).as_deref())
     .bind(item.hop)
-    .bind(&item.dedupe_key)
+    .bind(dedupe_key.as_deref())
     .execute(conn)
     .await?;
     Ok(Receipt {
@@ -429,13 +430,25 @@ pub async fn pending(
     instance_id: &str,
     limit: i64,
 ) -> Result<Vec<InboxRow>> {
+    pending_after(conn, instance_id, 0, limit).await
+}
+
+/// The pending items of an instance strictly after `after_seq`, in inbox
+/// order (bounded).
+pub async fn pending_after(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<InboxRow>> {
     sqlx::query(concat!(
         "SELECT ",
         inbox_columns!(),
-        " FROM machine_inbox WHERE instance_id = $1 AND status = 'pending' \
-         ORDER BY seq LIMIT $2"
+        " FROM machine_inbox WHERE instance_id = $1 AND status = 'pending' AND seq > $2 \
+         ORDER BY seq LIMIT $3"
     ))
     .bind(instance_id)
+    .bind(after_seq)
     .bind(limit)
     .fetch_all(conn)
     .await?
@@ -556,8 +569,8 @@ pub struct Commit {
     pub trace_dropped: i32,
     /// Whether work remains (more pending items, or a further step). A
     /// commit only raises the flag: an item an earlier decision of the same
-    /// pump delivered must not be stranded by a later commit. A pump that
-    /// finds nothing to do clears it.
+    /// pump delivered must not be stranded by a later commit. The pump
+    /// consumes its original wake before applying the decisions.
     pub needs_pump: bool,
 }
 
@@ -566,15 +579,18 @@ pub struct Commit {
 /// Returns the journal sequence written.
 pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit) -> Result<i64> {
     let seq: Option<i64> = sqlx::query_scalar(
-        "UPDATE machine_instances SET waiting_since=CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN now() ELSE waiting_since END,
-          snapshot = $3, state = $4, status = $5, version = version + 1, \
-         journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
+        "UPDATE machine_instances SET
+             waiting_since = CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN now() ELSE waiting_since END,
+             visit_queue_wait_secs = CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN 0 ELSE visit_queue_wait_secs END,
+             visit_turn_started = CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN NULL ELSE visit_turn_started END,
+             snapshot = $3, state = $4, status = $5, version = version + 1, \
+             journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
          WHERE id = $1 AND version = $2 RETURNING journal_seq",
     )
     .bind(&instance.id)
     .bind(c.expected_version)
-    .bind(&c.snapshot)
-    .bind(&c.state)
+    .bind(crate::jsonb::value(&c.snapshot)?.as_ref())
+    .bind(crate::jsonb::text(&c.state).as_ref())
     .bind(&c.status)
     .bind(c.needs_pump)
     .fetch_optional(&mut *conn)
@@ -589,11 +605,17 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
         .bind(&instance.id)
         .bind(&s.id)
         .bind(&s.status)
-        .bind(&s.reason)
+        .bind(crate::jsonb::text_opt(s.reason.as_deref()).as_deref())
         .bind(seq)
         .execute(&mut *conn)
         .await?;
     }
+    let settled = Value::Array(
+        c.settled
+            .iter()
+            .map(|s| serde_json::json!({"id": s.id, "status": s.status, "reason": s.reason}))
+            .collect(),
+    );
     sqlx::query(
         "INSERT INTO machine_journal (instance_id, seq, org_id, from_state, to_state, handler, \
          settled, effects, data, trace, trace_dropped) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
@@ -601,18 +623,13 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
     .bind(&instance.id)
     .bind(seq)
     .bind(&instance.org_id)
-    .bind(&c.from_state)
-    .bind(&c.state)
+    .bind(crate::jsonb::text(&c.from_state).as_ref())
+    .bind(crate::jsonb::text(&c.state).as_ref())
     .bind(c.handler)
-    .bind(Value::Array(
-        c.settled
-            .iter()
-            .map(|s| serde_json::json!({"id": s.id, "status": s.status, "reason": s.reason}))
-            .collect(),
-    ))
-    .bind(&c.effects)
-    .bind(&c.data)
-    .bind(&c.trace)
+    .bind(crate::jsonb::value(&settled)?.as_ref())
+    .bind(crate::jsonb::value(&c.effects)?.as_ref())
+    .bind(crate::jsonb::value(&c.data)?.as_ref())
+    .bind(crate::jsonb::value(&c.trace)?.as_ref())
     .bind(c.trace_dropped)
     .execute(&mut *conn)
     .await?;
@@ -625,7 +642,7 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
         .bind(&instance.org_id)
         .bind(seq)
         .bind(ordinal)
-        .bind(effect)
+        .bind(crate::jsonb::value(effect)?.as_ref())
         .execute(&mut *conn)
         .await?;
     }
@@ -643,18 +660,18 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
                      DO UPDATE SET kind = $4, due_at = $5, payload = $6",
                 )
                 .bind(&instance.id)
-                .bind(name)
+                .bind(crate::jsonb::text(name).as_ref())
                 .bind(&instance.org_id)
                 .bind(kind)
                 .bind(due_at)
-                .bind(payload)
+                .bind(crate::jsonb::value(payload)?.as_ref())
                 .execute(&mut *conn)
                 .await?;
             }
             TimerChange::Cancel { name } => {
                 sqlx::query("DELETE FROM machine_timers WHERE instance_id = $1 AND name = $2")
                     .bind(&instance.id)
-                    .bind(name)
+                    .bind(crate::jsonb::text(name).as_ref())
                     .execute(&mut *conn)
                     .await?;
             }
@@ -686,7 +703,7 @@ pub async fn pin_call_fence(
     Ok(())
 }
 
-/// Marks an instance's pending flag without a decision (nothing to do).
+/// Consumes the current wake under the instance lock.
 pub async fn clear_pump(conn: &mut PgConnection, id: &str) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET needs_pump = false WHERE id = $1")
         .bind(id)
@@ -705,7 +722,7 @@ pub async fn reject_pending(conn: &mut PgConnection, id: &str, reason: &str) -> 
          WHERE instance_id = $1 AND status = 'pending'",
     )
     .bind(id)
-    .bind(reason)
+    .bind(crate::jsonb::text(reason).as_ref())
     .execute(conn)
     .await?
     .rows_affected())
@@ -825,11 +842,11 @@ pub async fn repin(
          state = $6, epoch = epoch + 1, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(def)
+    .bind(crate::jsonb::value(def)?.as_ref())
     .bind(def_hash)
     .bind(revision)
-    .bind(snapshot)
-    .bind(state)
+    .bind(crate::jsonb::value(snapshot)?.as_ref())
+    .bind(crate::jsonb::text(state).as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -857,6 +874,10 @@ pub struct DueTimer {
 /// or skipped while either is locked: a pump holds the instance and then
 /// rewrites the timer, so taking the timer alone and waiting for the
 /// instance closed a lock cycle (found by the `inbox` model).
+///
+/// State `timeout` timers are held back (neither deleted nor delivered) while
+/// the instance's awaited turn waits for a lease-group place or has just left
+/// the queue without starting and its wait has not yet been applied.
 pub async fn take_due_timers(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
@@ -866,7 +887,15 @@ pub async fn take_due_timers(
         "DELETE FROM machine_timers WHERE (instance_id, name) IN \
          (SELECT t.instance_id, t.name FROM machine_timers t \
           JOIN machine_instances i ON i.id = t.instance_id \
-          WHERE t.due_at <= $1 ORDER BY t.due_at \
+          WHERE t.due_at <= $1 \
+            AND (t.kind <> 'timeout' OR i.turn_task IS NULL OR ( \
+                 NOT EXISTS (SELECT 1 FROM leases l \
+                             WHERE l.holder_task_id = i.turn_task AND l.begun_at IS NULL) \
+                 AND NOT EXISTS (SELECT 1 FROM tasks tk \
+                                 WHERE tk.id = i.turn_task AND tk.ended_at IS NOT NULL \
+                                   AND tk.queue_started = false AND NOT tk.queue_wait_applied) \
+            )) \
+          ORDER BY t.due_at \
           LIMIT $2 FOR UPDATE OF t, i SKIP LOCKED) \
          RETURNING instance_id, org_id, name, kind, payload, due_at",
     )
@@ -925,6 +954,17 @@ impl EffectRow {
     pub fn effect_key(&self) -> String {
         format!("{}:{}:{}", self.instance_id, self.journal_seq, self.ordinal)
     }
+
+    /// Whether this effect follows the given key on the same machine.
+    /// Foreign or unrecognized keys have no ordering.
+    pub fn follows(&self, key: &str) -> Option<bool> {
+        let position = key.strip_prefix(&self.instance_id)?.strip_prefix(':')?;
+        let (seq, ordinal) = position.split_once(':')?;
+        Some(
+            (seq.parse::<i64>().ok()?, ordinal.parse::<i32>().ok()?)
+                < (self.journal_seq, self.ordinal),
+        )
+    }
 }
 
 /// Claims pending effects (bounded), oldest first.
@@ -976,10 +1016,13 @@ async fn claim_effects_after(
         .collect()
 }
 
-/// Claims up to `limit` due `call` effects (INV-CALL-1) until `until`, in
-/// its own statement: the caller commits, makes the calls with no
-/// transaction open, then finishes each with [`finish_call`] or
-/// [`retry_call`]. Only replayable operations can be reclaimed after a crash.
+/// Time to prepare and settle a call outside its transport timeout.
+pub const CALL_CLAIM_MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Claims up to `limit` due calls (INV-CALL-1) for at most `lease`.
+/// A safe read needs only its own timeout plus the settlement margin.
+/// Writes and legacy calls with no recorded timeout retain the full lease.
+/// The caller commits before dispatch, then settles via [`finish_call`] or [`retry_call`].
 pub async fn claim_calls(
     conn: &mut PgConnection,
     limit: i64,
@@ -993,7 +1036,11 @@ pub async fn claim_calls(
                      (effect ? 'mutation' AND attempts >= (effect->>'attempts')::int))
                 AND claimed_until <= now() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
          )
-         UPDATE machine_effects SET claimed_until = now() + $2 * interval '1 second', \
+         UPDATE machine_effects SET claimed_until = now() + interval '1 second' *
+             CASE WHEN retry_policy='safe' AND NOT (effect ? 'mutation')
+                       AND jsonb_typeof(effect->'timeoutSecs')='number'
+                  THEN LEAST($2::float8, (effect->>'timeoutSecs')::float8 + $3::float8)
+                  ELSE $2 END, \
                 attempts = attempts + 1 \
          WHERE id IN (SELECT id FROM machine_effects \
                       WHERE status = 'pending' AND effect->>'effect' = 'call' \
@@ -1019,6 +1066,7 @@ pub async fn claim_calls(
     )
     .bind(limit)
     .bind(lease.as_secs_f64())
+    .bind(CALL_CLAIM_MARGIN.as_secs_f64())
     .fetch_all(conn)
     .await?;
     rows.into_iter()
@@ -1053,8 +1101,8 @@ pub async fn finish_call(
            AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
     )
     .bind(claim.id)
-    .bind(result)
-    .bind(error)
+    .bind(crate::jsonb::value(result)?.as_ref())
+    .bind(crate::jsonb::text_opt(error).as_deref())
     .bind(claim.attempts)
     .execute(conn)
     .await?
@@ -1108,7 +1156,7 @@ async fn release_call(
            AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
     )
     .bind(claim.id)
-    .bind(error)
+    .bind(crate::jsonb::text(error).as_ref())
     .bind(backoff.as_secs_f64())
     .bind(claim.attempts)
     .bind(park).bind(defer)
@@ -1159,7 +1207,7 @@ pub async fn finish_effect(
                  attempts = attempts + 1 WHERE id = $1",
             )
             .bind(id)
-            .bind(result)
+            .bind(crate::jsonb::value(&result)?.as_ref())
             .execute(conn)
             .await?;
         }
@@ -1169,7 +1217,7 @@ pub async fn finish_effect(
                  status = CASE WHEN attempts + 1 >= $3 THEN 'failed' ELSE 'pending' END WHERE id = $1",
             )
             .bind(id)
-            .bind(error)
+            .bind(crate::jsonb::text(&error).as_ref())
             .bind(max_attempts)
             .execute(conn)
             .await?;
@@ -1251,12 +1299,176 @@ pub async fn journal(
 
 /// Records the turn the machine now waits on (`None` once it ended).
 pub async fn set_turn_task(conn: &mut PgConnection, id: &str, task: Option<&str>) -> Result<()> {
-    sqlx::query("UPDATE machine_instances SET turn_task = $2, turn_seq=CASE WHEN $2::text IS NOT NULL THEN journal_seq END WHERE id = $1")
-        .bind(id)
+    sqlx::query(
+        "UPDATE machine_instances
+         SET turn_task = $2,
+             turn_seq = CASE WHEN $2::text IS NOT NULL THEN journal_seq END,
+             visit_turn_started = CASE
+                 WHEN $2::text IS NULL THEN visit_turn_started
+                 ELSE COALESCE(visit_turn_started, EXISTS (
+                     SELECT 1 FROM tasks t LEFT JOIN leases l ON l.holder_task_id = t.id
+                     WHERE t.id = $2 AND (t.state <> 'pending' OR l.begun_at IS NOT NULL)
+                 ))
+             END
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(task)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Queue-wait metadata captured on a turn task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskQueueInfo {
+    /// Whether the turn started after waiting (`false` if it left the queue unstarted).
+    pub started: bool,
+    /// Whole seconds the turn spent waiting in line for a place.
+    pub waited_secs: i64,
+}
+
+/// Result of applying an unstarted turn's overlapping queue wait to a state visit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedDeadline {
+    /// Active state whose deadline moved.
+    pub state: String,
+    /// Whole seconds overlapping the current visit that were excluded.
+    pub waited_secs: i64,
+    /// The updated `@timeout` due time, if the state has a timeout timer.
+    pub due_at: Option<DateTime<Utc>>,
+}
+
+/// Reads the queue wait metadata of `task`, returning `None` if it never waited for a place.
+pub async fn task_queue_info(conn: &mut PgConnection, task: &str) -> Result<Option<TaskQueueInfo>> {
+    let row: Option<(Option<bool>, Option<i64>)> =
+        sqlx::query_as("SELECT queue_started, queue_waited_secs FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_optional(conn)
+            .await?;
+    Ok(match row {
+        Some((Some(started), Some(waited_secs))) => Some(TaskQueueInfo {
+            started,
+            waited_secs,
+        }),
+        _ => None,
+    })
+}
+
+/// Applies the unstarted queue wait of `task` (overlapping the current state
+/// visit) to `instance`'s `@timeout` timer and `visit_queue_wait_secs`.
+/// Marks `tasks.queue_wait_applied = true` atomically under the caller's
+/// instance lock. Idempotent.
+pub async fn apply_unstarted_queue_wait(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    task: &str,
+) -> Result<Option<MovedDeadline>> {
+    let row: Option<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT queue_entered_at, queue_left_at
+         FROM tasks
+         WHERE id = $1 AND queue_started = false AND NOT queue_wait_applied
+           AND queue_entered_at IS NOT NULL AND queue_left_at IS NOT NULL
+         FOR UPDATE",
+    )
+    .bind(task)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((entered_at, left_at)) = row else {
+        return Ok(None);
+    };
+    let moved = crate::machine_wait::own(conn, instance_id, entered_at, left_at, false).await?;
+    sqlx::query("UPDATE tasks SET queue_wait_applied = true WHERE id = $1")
         .bind(task)
+        .execute(&mut *conn)
+        .await?;
+    Ok(Some(moved))
+}
+
+/// Facts needed to emit and deliver a state timeout event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeoutMeta {
+    /// Total place-wait seconds excluded during the current visit.
+    pub queue_wait_secs: u64,
+    /// `None` when the visit requested no turn; `Some(false)` when it requested
+    /// a turn that had not started; `Some(true)` once a turn started.
+    pub turn_started: Option<bool>,
+    /// `true` when the turn the visit currently waits on has not started.
+    pub queued: bool,
+}
+
+/// Determines whether `task` has actually started, working with or without a
+/// `lifetime: turn` lease group. An explicit `queue_started` recorded by the
+/// lease group takes precedence.
+const TASK_STARTED_SQL: &str = "SELECT CASE
+    WHEN t.queue_started IS NOT NULL THEN t.queue_started
+    ELSE (
+        t.a2a_task_id IS NOT NULL
+        OR t.resumes_used > 0
+        OR t.state IN ('admitted', 'starting', 'running', 'succeeded', 'needs_review', 'timed_out', 'lost')
+        OR (t.state = 'failed' AND COALESCE(t.failure_reason, '') IN (
+            'crash', 'lost', 'timeout', 'budget', 'schema', 'agent_error', 'limits', 'outcome'
+        ))
+        OR EXISTS (
+            SELECT 1 FROM leases l WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+        )
+        OR EXISTS (
+            SELECT 1 FROM task_events te
+            WHERE te.task_id = t.id AND te.event->'data'->>'state' = 'running'
+        )
+    )
+END
+FROM tasks t WHERE t.id = $1";
+
+/// Records on the current state visit whether `task` started, so a later
+/// timeout after the turn ends reports `turnStarted: true` even when the
+/// project has no `lifetime: turn` lease group.
+pub async fn record_visit_turn_started(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    task: &str,
+) -> Result<()> {
+    let started: Option<bool> = sqlx::query_scalar(TASK_STARTED_SQL)
+        .bind(task)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(started) = started {
+        sqlx::query(
+            "UPDATE machine_instances
+             SET visit_turn_started = COALESCE(visit_turn_started, false) OR $2
+             WHERE id = $1",
+        )
+        .bind(instance_id)
+        .bind(started)
         .execute(conn)
         .await?;
+    }
     Ok(())
+}
+
+/// Reads the timeout metadata for `instance` under the caller's lock.
+pub async fn timeout_meta(conn: &mut PgConnection, instance: &InstanceRow) -> Result<TimeoutMeta> {
+    let (wait_secs, visit_turn_started): (i64, Option<bool>) = sqlx::query_as(
+        "SELECT visit_queue_wait_secs, visit_turn_started FROM machine_instances WHERE id = $1",
+    )
+    .bind(&instance.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (turn_started, queued) = if let Some(task) = instance.turn_task.as_deref() {
+        let started: Option<bool> = sqlx::query_scalar(TASK_STARTED_SQL)
+            .bind(task)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let started = started.unwrap_or(visit_turn_started.unwrap_or(false));
+        (Some(started), !started)
+    } else {
+        (visit_turn_started, false)
+    };
+    Ok(TimeoutMeta {
+        queue_wait_secs: u64::try_from(wait_secs.max(0)).unwrap_or(0),
+        turn_started,
+        queued,
+    })
 }
 
 /// The instance waiting on `task`, if any.
@@ -1313,7 +1525,7 @@ pub async fn fail(conn: &mut PgConnection, id: &str, reason: &str) -> Result<()>
          updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(reason)
+    .bind(crate::jsonb::text(reason).as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1323,7 +1535,7 @@ pub async fn fail(conn: &mut PgConnection, id: &str, reason: &str) -> Result<()>
 pub async fn set_roles(conn: &mut PgConnection, id: &str, roles: &Value) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET roles = $2 WHERE id = $1")
         .bind(id)
-        .bind(roles)
+        .bind(crate::jsonb::value(roles)?.as_ref())
         .execute(conn)
         .await?;
     Ok(())
@@ -1337,8 +1549,8 @@ pub async fn bind_data(conn: &mut PgConnection, id: &str, key: &str, value: &Val
          version = version + 1, updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(key)
-    .bind(value)
+    .bind(crate::jsonb::text(key).as_ref())
+    .bind(crate::jsonb::value(value)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1416,20 +1628,36 @@ pub async fn deliver_swarm_event(
         dedupe_key: Some(dedupe),
     };
     if let Some((item_kind, name)) = swarm_event_item(kind, payload) {
-        let instance: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status IN ('active','faulted')",
+        let instance: Option<(String, Value)> = sqlx::query_as(
+            "SELECT id, def FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status IN ('active','faulted')",
         )
         .bind(swarm)
         .fetch_optional(&mut *conn)
         .await?;
-        if let Some(instance) = instance {
-            deliver(
-                conn,
-                &instance,
-                org,
-                &item(item_kind, name, format!("swarm-event:{seq}")),
-            )
-            .await?;
+        if let Some((instance, def)) = instance {
+            // Skip host-synthesized external lifecycle events (swarm.idle,
+            // swarm.state) when no state in the pinned definition declares a
+            // matching external handler, so they cannot accumulate unread in
+            // machine_inbox. If a state handles the event (even a state other
+            // than the current one), still deliver it.
+            let wanted = item_kind != "external"
+                || serde_json::from_value::<daimyo_types::machine::MachineDef>(def).is_ok_and(
+                    |def| {
+                        def.handles_event(
+                            daimyo_types::machine::EventKind::External,
+                            name.as_deref(),
+                        )
+                    },
+                );
+            if wanted {
+                deliver(
+                    conn,
+                    &instance,
+                    org,
+                    &item(item_kind, name, format!("swarm-event:{seq}")),
+                )
+                .await?;
+            }
         }
     }
     // Member machines hear the board items assigned to them and the
@@ -1515,7 +1743,7 @@ pub async fn push_effect(
     .bind(instance_id)
     .bind(org_id)
     .bind(journal_seq)
-    .bind(effect)
+    .bind(crate::jsonb::value(effect)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1541,13 +1769,18 @@ pub struct MemberProjection {
     pub machine_status: Option<String>,
     /// The turn its machine waits on.
     pub turn_task: Option<String>,
+    /// When the latest turn of this session that succeeded ended; `null`
+    /// until one has. A failed or unfinished turn never sets it.
+    pub last_successful_turn_at: Option<DateTime<Utc>>,
 }
 
 /// The open members of a swarm with their machine state (#11).
 pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<MemberProjection>> {
     let rows = sqlx::query(
         "SELECT s.swarm_alias, s.agent, s.id, s.state, s.last_activity_at, mi.state AS machine_state, \
-         mi.status AS machine_status, mi.turn_task FROM sessions s \
+         mi.status AS machine_status, mi.turn_task, \
+         (SELECT max(t.ended_at) FROM tasks t WHERE t.session_id = s.id AND t.turn IS NOT NULL \
+             AND t.state = 'succeeded') AS last_successful_turn_at FROM sessions s \
          LEFT JOIN machine_instances mi ON mi.host_kind = 'session' AND mi.host_id = s.id \
          WHERE s.swarm_id = $1 AND s.state <> 'closed' AND s.swarm_alias IS NOT NULL \
          ORDER BY s.swarm_alias",
@@ -1566,6 +1799,7 @@ pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<M
                 machine_state: row.try_get("machine_state")?,
                 machine_status: row.try_get("machine_status")?,
                 turn_task: row.try_get("turn_task")?,
+                last_successful_turn_at: row.try_get("last_successful_turn_at")?,
             })
         })
         .collect()
@@ -1745,7 +1979,7 @@ pub async fn pin_attempt(
 .bind(task)
 .bind(key)
 .bind(attempt as i32)
-.bind(request)
+.bind(crate::jsonb::value(request)?.as_ref())
 .bind(delay)
 .bind(reasons)
 .execute(conn)

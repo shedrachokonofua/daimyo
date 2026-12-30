@@ -258,6 +258,18 @@ async fn start_sidecar_scoped(
     refs: Option<Vec<String>>,
     expected_old_sha: Option<String>,
 ) -> Sidecar {
+    start_sidecar_scoped_with_push_options(upstream, repo, access, refs, expected_old_sha, None)
+        .await
+}
+
+async fn start_sidecar_scoped_with_push_options(
+    upstream: &str,
+    repo: &str,
+    access: GitAccess,
+    refs: Option<Vec<String>>,
+    expected_old_sha: Option<String>,
+    allow_push_options: Option<bool>,
+) -> Sidecar {
     let grants = GrantsFile::new(
         daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Git {
@@ -269,6 +281,7 @@ async fn start_sidecar_scoped(
             refs,
             expected_old_sha,
             fast_forward_only: false,
+            allow_push_options,
         }],
     );
     let config = SidecarConfig::from_grants(grants).unwrap();
@@ -747,6 +760,7 @@ async fn push_after_live_grant_revoke_is_refused() {
             refs: Some(vec!["refs/heads/cicada/action-99".into()]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }],
     );
     let initial_bytes = serde_json::to_vec(&initial).unwrap();
@@ -845,6 +859,7 @@ async fn non_revoked_reload_preserves_startup_listener_on_missing_port_grant() {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }],
     );
     let initial_bytes = serde_json::to_vec(&initial).unwrap();
@@ -1166,6 +1181,7 @@ async fn stalled_push_across_live_revocation_is_refused_before_forwarding() {
             refs: Some(vec!["refs/heads/cicada/action-stalled".into()]),
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: None,
         }],
     );
     let initial_bytes = serde_json::to_vec(&initial).unwrap();
@@ -1301,6 +1317,7 @@ async fn stalled_packfile_across_live_revocation_aborts_scoped_and_unscoped_push
                 refs,
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }],
         );
         let initial_bytes = serde_json::to_vec(&initial).unwrap();
@@ -1436,6 +1453,7 @@ async fn stalled_push_that_never_resumes_aborts_and_drains_on_grants_watch() {
                 refs,
                 expected_old_sha: None,
                 fast_forward_only: false,
+                allow_push_options: None,
             }],
         );
         let initial_bytes = serde_json::to_vec(&initial).unwrap();
@@ -1543,5 +1561,139 @@ async fn stalled_push_that_never_resumes_aborts_and_drains_on_grants_watch() {
         );
         drop(tx);
         upstream_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn allow_push_options_is_enforced_by_sidecar_receive_pack() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("push-options");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("seven30/routefit");
+    let bare = scratch.0.join("seven30/routefit.git");
+    git(&bare, &["config", "receive.advertisePushOptions", "true"]).await;
+    let upstream = spawn_backend(backend).await;
+
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let sidecar = start_sidecar_scoped_with_push_options(
+        &upstream,
+        "seven30/routefit",
+        GitAccess::Write,
+        None,
+        None,
+        Some(false),
+    )
+    .await;
+
+    git(
+        &work,
+        &[
+            "clone",
+            &format!("http://127.0.0.1:{}/seven30/routefit.git", ports::GIT),
+            ".",
+        ],
+    )
+    .await;
+    git(&work, &["config", "user.email", "agent@daimyo.test"]).await;
+    git(&work, &["config", "user.name", "daimyo agent"]).await;
+    std::fs::write(work.join("fix.txt"), "first\n").unwrap();
+    git(&work, &["add", "fix.txt"]).await;
+    git(&work, &["commit", "-m", "first"]).await;
+    let first_sha = git(&work, &["rev-parse", "HEAD"]).await;
+
+    // 1. Normal push without push-options succeeds when allowPushOptions=false.
+    git(&work, &["push", "origin", "HEAD:refs/heads/cicada/a-1"]).await;
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/cicada/a-1"]).await,
+        first_sha
+    );
+
+    // 2. Real git push with -o merge_request.create=true is refused without advancing the ref.
+    std::fs::write(work.join("fix.txt"), "second\n").unwrap();
+    git(&work, &["add", "fix.txt"]).await;
+    git(&work, &["commit", "-m", "second"]).await;
+    let denied = git_output(
+        &work,
+        &[
+            "push",
+            "-o",
+            "merge_request.create=true",
+            "origin",
+            "HEAD:refs/heads/cicada/a-1",
+        ],
+    )
+    .await;
+    assert!(
+        !denied.status.success(),
+        "push with -o must be refused when allowPushOptions=false"
+    );
+    assert_eq!(
+        git(&bare, &["rev-parse", "refs/heads/cicada/a-1"]).await,
+        first_sha
+    );
+
+    // 3. Raw git-receive-pack POST requesting push-options returns 403 with exact detail.
+    let second_sha = git(&work, &["rev-parse", "HEAD"]).await;
+    let line =
+        format!("{first_sha} {second_sha} refs/heads/cicada/a-1\0report-status push-options\n");
+    let opt = b"merge_request.create=true\n";
+    let mut raw = format!("{:04x}{line}", line.len() + 4).into_bytes();
+    raw.extend_from_slice(b"0000");
+    raw.extend_from_slice(format!("{:04x}", opt.len() + 4).as_bytes());
+    raw.extend_from_slice(opt);
+    raw.extend_from_slice(b"0000PACKdummy");
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/seven30/routefit.git/git-receive-pack",
+            ports::GIT
+        ))
+        .header("content-type", "application/x-git-receive-pack-request")
+        .body(raw)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("git push refused: push options are not allowed on this grant"),
+        "{body}"
+    );
+    drop(sidecar);
+
+    // 4. Default (None) and explicit true allow push options.
+    for allow in [None, Some(true)] {
+        let sidecar = start_sidecar_scoped_with_push_options(
+            &upstream,
+            "seven30/routefit",
+            GitAccess::Write,
+            None,
+            None,
+            allow,
+        )
+        .await;
+        let msg = if allow.is_some() { "true" } else { "default" };
+        std::fs::write(work.join("fix.txt"), format!("{msg}\n")).unwrap();
+        git(&work, &["add", "fix.txt"]).await;
+        git(&work, &["commit", "-m", msg]).await;
+        let sha = git(&work, &["rev-parse", "HEAD"]).await;
+        git(
+            &work,
+            &[
+                "push",
+                "-o",
+                "merge_request.create=true",
+                "origin",
+                "HEAD:refs/heads/cicada/a-1",
+            ],
+        )
+        .await;
+        assert_eq!(
+            git(&bare, &["rev-parse", "refs/heads/cicada/a-1"]).await,
+            sha
+        );
+        drop(sidecar);
     }
 }

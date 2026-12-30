@@ -8,6 +8,7 @@
 //! that fires it snapshots `/workspace`, finishes the pod, revokes the grants
 //! and leaves the session `cold`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +38,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
@@ -48,6 +49,18 @@ use daimyo_store::tasks::TaskPatch;
 
 /// Best-effort archives drain on shutdown, but cannot hold the engine open.
 const ARCHIVE_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+enum DriveTurnError {
+    /// The runner refused an unstarted turn with `CODE_RUNNER_DRAINING` (-32004).
+    Draining(String),
+    Other(String),
+}
+
+impl From<String> for DriveTurnError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
 
 /// How a turn reaches the pod its supervisor drives (§8.5).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,6 +256,30 @@ const START_ATTEMPTS: u32 = 10;
 /// How long a grant renewal that failed waits before it is tried again.
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 
+/// How one session supervision ended.
+#[derive(Clone, Debug)]
+enum SuperviseExit {
+    /// Went cold, closed, or stopped on shutdown.
+    Clean,
+    /// Molecule runner pool had no compatible capacity; defer without
+    /// counting against [`START_ATTEMPTS`].
+    CapacityWait(Duration),
+}
+
+/// Result of waiting for a pending turn's lease-group place before launching a pod.
+enum PlaceOutcome {
+    Ready,
+    Done,
+    CapacityWait(Duration),
+}
+
+/// Result of [`Guard::ensure_pod`].
+enum EnsurePod {
+    Ready(url::Url),
+    Done,
+    CapacityWait(Duration),
+}
+
 /// The session half of an engine replica.
 pub struct SessionEngine {
     deps: Arc<EngineDeps>,
@@ -261,16 +298,31 @@ impl SessionEngine {
     /// pushes the lease out by a backoff, after which any replica, this one
     /// included, claims and supervises it again.
     pub async fn run(self, shutdown: CancellationToken) {
-        // Run the sweep independently so a slow workspace backend never
-        // stalls unrelated session admission or lease renewal.
-        let mut recovery = JoinSet::new();
-        let deps = self.deps.clone();
-        recovery.spawn(async move {
-            loop {
-                super::rewind::recover(&deps).await;
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
-        });
+        let backstop = self
+            .deps
+            .cfg
+            .poll_interval
+            .min((self.deps.cfg.lease_ttl / 2).max(Duration::from_nanos(1)));
+        // A session wake means there's work to claim. Board leases and
+        // swarm expiry are time driven. Neither sweep may block admission.
+        tokio::select! {
+            () = self.drive_sessions(shutdown, backstop) => {}
+            () = async {
+                loop {
+                    self.sweep_expired_swarms().await;
+                    tokio::time::sleep(backstop).await;
+                }
+            } => {}
+            () = async {
+                loop {
+                    super::rewind::recover(&self.deps).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            } => {}
+        }
+    }
+
+    async fn drive_sessions(&self, shutdown: CancellationToken, backstop: Duration) {
         let mut supervisors = JoinSet::new();
         let (completed_tx, mut completed_rx) = tokio::sync::mpsc::unbounded_channel();
         // The session each live supervisor drives, by its tokio task id.
@@ -279,11 +331,6 @@ impl SessionEngine {
         let mut failures: HashMap<SessionId, u32> = HashMap::new();
         let mut deferred: HashMap<SessionId, Instant> = HashMap::new();
         let mut wake = LogWake::work(&self.deps.store, "sessions");
-        let backstop = self
-            .deps
-            .cfg
-            .poll_interval
-            .min((self.deps.cfg.lease_ttl / 2).max(Duration::from_nanos(1)));
         let mut scan = true;
         let wait = tokio::time::sleep(backstop);
         tokio::pin!(wait);
@@ -320,10 +367,6 @@ impl SessionEngine {
                 };
                 if woke_any {
                     rescan = true;
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    () = self.sweep_expired_swarms() => {}
                 }
                 scan = rescan;
                 let next = deferred_claim_deadline(&mut deferred, Instant::now(), backstop);
@@ -372,18 +415,24 @@ impl SessionEngine {
         &self,
         failures: &mut HashMap<SessionId, u32>,
         session: SessionId,
-        outcome: Result<(), String>,
+        outcome: Result<SuperviseExit, String>,
     ) -> Option<Instant> {
         match outcome {
-            Ok(()) => {
+            Ok(SuperviseExit::Clean) => {
                 failures.remove(&session);
                 None
+            }
+            Ok(SuperviseExit::CapacityWait(backoff)) => {
+                // Physical runner saturation is a bounded wait, never a broken
+                // startup: keep the generic failure streak clear.
+                failures.remove(&session);
+                warn!(%session, ?backoff, "molecule runner pool full; deferring session launch");
+                self.defer(&session, backoff).await
             }
             Err(err) => {
                 let attempt = failures.entry(session.clone()).or_default();
                 *attempt += 1;
-                let base = self.deps.cfg.poll_interval.min(Duration::from_millis(250));
-                let backoff = retry_backoff(base, *attempt);
+                let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
                 warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
                 self.defer(&session, backoff).await
             }
@@ -473,7 +522,7 @@ impl SessionEngine {
         else {
             return Vec::new();
         };
-        let Ok(rows) = sessions::claim_hot(
+        let Ok(hot) = sessions::claim_hot(
             &mut tx,
             &self.deps.cfg.replica_id,
             expires,
@@ -489,8 +538,8 @@ impl SessionEngine {
         }
         retiring
             .into_iter()
+            .chain(hot)
             .filter_map(|id| SessionId::new(id).ok())
-            .chain(rows.into_iter().filter_map(|row| row.session_id().ok()))
             .collect()
     }
 
@@ -524,9 +573,10 @@ async fn sessions_with_pending(conn: &mut sqlx::PgConnection) -> Vec<SessionId> 
         })
 }
 
-/// The wait before the `attempt`th retry: `base` doubled per earlier
-/// failure, at most [`RETRY_BACKOFF_CAP`].
-fn retry_backoff(base: Duration, attempt: u32) -> Duration {
+/// Start at the poll interval or 250 ms, whichever is shorter, then double
+/// for each earlier failure up to [`RETRY_BACKOFF_CAP`].
+fn retry_backoff(poll_interval: Duration, attempt: u32) -> Duration {
+    let base = poll_interval.min(Duration::from_millis(250));
     let doublings = attempt.saturating_sub(1).min(16);
     base.saturating_mul(1 << doublings).min(RETRY_BACKOFF_CAP)
 }
@@ -558,8 +608,8 @@ async fn supervise(
     session: SessionId,
     shutdown: CancellationToken,
     failed: u32,
-    completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<(), String>)>,
-) -> Result<(), String> {
+    completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<SuperviseExit, String>)>,
+) -> Result<SuperviseExit, String> {
     let (archive_tx, mut archive_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut guard = Guard::load(&deps, &session, archive_tx).await?;
     guard.failed = failed;
@@ -636,6 +686,13 @@ struct Guard {
     compiled: CompiledRevision,
     /// Revision loaded into `compiled` and used by the live pod.
     pod_revision: String,
+    /// Revision whose grants are currently installed on the live pod.
+    grants_revision: String,
+    /// Last candidate revision inspected for grant changes (avoids re-parsing
+    /// unchanged image/prompt-only revisions on every heartbeat).
+    grants_checked_revision: String,
+    /// Canonical SHA-256 digest of `grants_revision`'s grants.
+    grants_digest: String,
     /// The next turn resumes a workspace this supervisor just restored.
     resumed: bool,
     /// Supervisions of this session that failed in a row before this one.
@@ -685,6 +742,19 @@ struct Guard {
     /// Root session ID resolved across `forked_from` / `parent_session` for
     /// prompt-cache affinity; `None` for original root sessions.
     cache_affinity: Option<String>,
+    /// Task ID of the turn currently executing on the pod, so mid-turn grant
+    /// renewals preserve the turn's effective grant restrictions (INV-CAPS-4).
+    active_turn: Option<TaskId>,
+    /// True while the live pod holds a turn-scoped grant set narrower than the
+    /// session's grant set.
+    turn_scoped_grants: bool,
+    /// Set when [`Self::ensure_pod_inner`] defers on Molecule pool capacity.
+    capacity_wait: Option<Duration>,
+    /// Consecutive unstarted deliveries refused with `CODE_RUNNER_DRAINING`.
+    draining_handoffs: u32,
+    /// Earliest retry after a failed snapshot prevented releasing an idle
+    /// waiting Molecule runner slot.
+    slot_release_retry_after: Option<Instant>,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -710,12 +780,18 @@ impl Guard {
         let retiring_pod = sessions::retiring_pod(&mut tx, session)
             .await
             .map_err(|err| err.to_string())?;
-        let pod_revision: Option<String> =
-            sqlx::query_scalar("SELECT pod_revision FROM sessions WHERE id = $1")
-                .bind(session.as_str())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|err| err.to_string())?;
+        let (pod_revision, refreshed_revision, refreshed_digest): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT pod_revision, grants_revision, effective_grant_digest \
+             FROM sessions WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
         let mut pod_row = row.clone();
         // Resume intent clears the handle before relaunch. A hot session
         // must still recover the old bundle if that launch is retried.
@@ -733,16 +809,32 @@ impl Guard {
         )
         .await;
         drop(tx);
+        let pod_rev = if pod_row.pod_handle.is_some() && pod_revision.is_none() {
+            String::new()
+        } else {
+            pod_row.revision
+        };
+        // A live refresh outlives the supervisor that made it. A restored
+        // revision is checked once more: a server without this record may
+        // have refreshed the pod again since.
+        let (grants_revision, grants_checked_revision, grants_digest) =
+            match (refreshed_revision, refreshed_digest) {
+                (Some(revision), Some(digest)) => (revision, String::new(), digest),
+                _ => (
+                    pod_rev.clone(),
+                    pod_rev.clone(),
+                    daimyo_types::grant_scope::effective_grant_digest(&compiled.grants),
+                ),
+            };
         Ok(Self {
             deps: deps.clone(),
             row,
             compiled,
             // Unknown legacy pod revisions must cycle at the next fresh turn.
-            pod_revision: if pod_row.pod_handle.is_some() && pod_revision.is_none() {
-                String::new()
-            } else {
-                pod_row.revision
-            },
+            grants_checked_revision,
+            grants_revision,
+            grants_digest,
+            pod_revision: pod_rev,
             resumed: false,
             failed: 0,
             lost: CancellationToken::new(),
@@ -763,12 +855,17 @@ impl Guard {
             cold_resume: None,
             retiring_pod,
             cache_affinity,
+            active_turn: None,
+            turn_scoped_grants: false,
+            capacity_wait: None,
+            draining_handoffs: 0,
+            slot_release_retry_after: None,
             archive_tx,
         })
     }
 
     /// Drives the session: launch, drain turns, go cold or close.
-    async fn run(&mut self, shutdown: &CancellationToken) -> Result<(), String> {
+    async fn run(&mut self, shutdown: &CancellationToken) -> Result<SuperviseExit, String> {
         if let Some(handle) = self.retiring_pod.take() {
             let cleaned = tear_down_pod(&self.deps, &self.session()?, Some(handle)).await;
             let outcome = if cleaned {
@@ -783,24 +880,33 @@ impl Guard {
         }
         if self.row.state != SessionState::Hot {
             self.release_lease().await;
-            return Ok(());
+            return Ok(SuperviseExit::Clean);
         }
         if self.expired().await? {
-            return self.close_expired().await;
+            self.close_expired().await?;
+            return Ok(SuperviseExit::Clean);
         }
         self.recover_steers().await?;
+        match self.place_before_pod(shutdown).await? {
+            PlaceOutcome::Ready => {}
+            PlaceOutcome::Done => return Ok(SuperviseExit::Clean),
+            PlaceOutcome::CapacityWait(backoff) => {
+                return Ok(SuperviseExit::CapacityWait(backoff));
+            }
+        }
+        let mut url = match self.ensure_pod().await? {
+            EnsurePod::Ready(url) => url,
+            EnsurePod::Done => return Ok(SuperviseExit::Clean),
+            EnsurePod::CapacityWait(backoff) => {
+                return Ok(SuperviseExit::CapacityWait(backoff));
+            }
+        };
         // Subscribe before the first reload/pending-turn scan.
         let mut wake = LogWake::work(&self.deps.store, "sessions");
-        if !self.place_before_pod(&mut wake, shutdown).await? {
-            return Ok(());
-        }
-        let Some(mut url) = self.ensure_pod().await? else {
-            return Ok(());
-        };
         loop {
             if shutdown.is_cancelled() {
                 self.release_lease().await;
-                return Ok(());
+                return Ok(SuperviseExit::Clean);
             }
             self.check_lease()?;
             wake.drain();
@@ -810,10 +916,16 @@ impl Guard {
                 // takes it saves and tears down, the other leaves it alone.
                 // Trying here covers a closing replica that died first.
                 release_closed_resources(&self.deps, &self.session()?).await;
-                return Ok(());
+                return Ok(SuperviseExit::Clean);
             }
             if self.expired().await? {
-                return self.close_expired().await;
+                self.close_expired().await?;
+                return Ok(SuperviseExit::Clean);
+            }
+            if self.active_turn.is_none()
+                && let Some(adopted) = self.adopt.first()
+            {
+                self.active_turn = adopted.task_id().ok();
             }
             self.maintain_grants().await;
             let session = self.session()?;
@@ -837,14 +949,42 @@ impl Guard {
                 Some((self.adopt.remove(0), Delivery::Adopt))
             };
             match next {
-                Some((turn, delivery)) => {
+                Some((mut turn, delivery)) => {
                     if delivery == Delivery::Fresh {
+                        let mut place = LogWake::task(&self.deps.store, &turn.id);
+                        if self.cancel_pending_if_requested(&mut turn).await? {
+                            continue;
+                        }
                         match self.stand(&turn).await? {
-                            Standing::Go => {}
+                            Standing::Go => {
+                                if self.timeout_pending_if_expired(&mut turn, false).await? {
+                                    continue;
+                                }
+                            }
                             // Its deadline moved: read it again.
                             Standing::Begun { .. } => continue,
                             Standing::Wait => {
-                                self.pause(&mut wake, shutdown).await;
+                                if self.timeout_pending_if_expired(&mut turn, true).await? {
+                                    continue;
+                                }
+                                if self.release_slot_while_waiting(&turn).await? {
+                                    match self.place_before_pod(shutdown).await? {
+                                        PlaceOutcome::Ready => {}
+                                        PlaceOutcome::Done => return Ok(SuperviseExit::Clean),
+                                        PlaceOutcome::CapacityWait(backoff) => {
+                                            return Ok(SuperviseExit::CapacityWait(backoff));
+                                        }
+                                    }
+                                    url = match self.ensure_pod().await? {
+                                        EnsurePod::Ready(url) => url,
+                                        EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                        EnsurePod::CapacityWait(backoff) => {
+                                            return Ok(SuperviseExit::CapacityWait(backoff));
+                                        }
+                                    };
+                                    continue;
+                                }
+                                self.pause(&mut place, shutdown).await;
                                 continue;
                             }
                         }
@@ -860,10 +1000,13 @@ impl Guard {
                         if !self.cycle_revision().await? {
                             continue;
                         }
-                        let Some(relaunched) = self.ensure_pod().await? else {
-                            return Ok(());
+                        url = match self.ensure_pod().await? {
+                            EnsurePod::Ready(url) => url,
+                            EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                            EnsurePod::CapacityWait(backoff) => {
+                                return Ok(SuperviseExit::CapacityWait(backoff));
+                            }
                         };
-                        url = relaunched;
                     }
                     if delivery == Delivery::Fresh {
                         let turn_assignment = self.turn_assignment(&turn).await?;
@@ -894,10 +1037,13 @@ impl Guard {
                                     }
                                     self.row.pod_handle = None;
                                     self.clear_loaded_inputs();
-                                    let Some(relaunched) = self.ensure_pod().await? else {
-                                        return Ok(());
+                                    url = match self.ensure_pod().await? {
+                                        EnsurePod::Ready(url) => url,
+                                        EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                        EnsurePod::CapacityWait(backoff) => {
+                                            return Ok(SuperviseExit::CapacityWait(backoff));
+                                        }
                                     };
-                                    url = relaunched;
                                 }
                             }
                         }
@@ -906,10 +1052,11 @@ impl Guard {
                         crate::session::jobs::reconcile(&self.deps, &session, &url).await?;
                         crate::session::jobs::flush_stops(&self.deps, &session, &url).await?;
                     }
-                    match self
+                    let turn_result = self
                         .drive_turn(&url, turn.clone(), delivery, shutdown)
-                        .await
-                    {
+                        .await;
+                    self.active_turn = None;
+                    match turn_result {
                         Ok(()) => {
                             // The cold-resume span's first turn is over (§15.4): if
                             // no agent event ended it — a canceled turn, a lost pod —
@@ -917,6 +1064,19 @@ impl Guard {
                             // session never does. A delivery that found the pod gone
                             // leaves the stamp: the relaunched turn is still that resume.
                             self.cold_resume = None;
+                            self.draining_handoffs = 0;
+                        }
+                        Err(DriveTurnError::Draining(message)) => {
+                            url = match self
+                                .handle_draining_runner(&turn, &message, shutdown)
+                                .await?
+                            {
+                                EnsurePod::Ready(url) => url,
+                                EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                EnsurePod::CapacityWait(backoff) => {
+                                    return Ok(SuperviseExit::CapacityWait(backoff));
+                                }
+                            };
                         }
                         // The cached URL did not answer. A locate that finds
                         // the pod gone is the vanished-pod path, not a
@@ -924,7 +1084,7 @@ impl Guard {
                         // reached an agent, so it is queued again before the
                         // cold decision and delivered on the relaunch
                         // (§11a.2, §8.5).
-                        Err(err) if self.delivery_pod_gone(&err).await? => {
+                        Err(DriveTurnError::Other(err)) if self.delivery_pod_gone(&err).await? => {
                             warn!(
                                 session = %self.row.id,
                                 error = %err,
@@ -939,24 +1099,27 @@ impl Guard {
                             // `running` with no pod to redeliver it.
                             let resuming = self.note_pod_gone().await?;
                             if !resuming && self.go_cold_unless_queued(None).await? {
-                                return Ok(());
+                                return Ok(SuperviseExit::Clean);
                             }
-                            let Some(relaunched) = self.ensure_pod().await? else {
-                                return Ok(());
+                            url = match self.ensure_pod().await? {
+                                EnsurePod::Ready(url) => url,
+                                EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                EnsurePod::CapacityWait(backoff) => {
+                                    return Ok(SuperviseExit::CapacityWait(backoff));
+                                }
                             };
-                            url = relaunched;
                         }
-                        Err(err) => return Err(err),
+                        Err(DriveTurnError::Other(err)) => return Err(err),
                     }
                 }
                 None if self.evict_requested() && !self.jobs_pin().await? => {
                     match self.go_cold().await? {
-                        IdleExit::Cold => return Ok(()),
+                        IdleExit::Cold => return Ok(SuperviseExit::Clean),
                         IdleExit::Pod => {}
                     }
                 }
                 None if self.idle() && !self.jobs_pin().await? => match self.go_cold().await? {
-                    IdleExit::Cold => return Ok(()),
+                    IdleExit::Cold => return Ok(SuperviseExit::Clean),
                     IdleExit::Pod => {}
                 },
                 None if self.pod_vanished().await? => {
@@ -974,12 +1137,15 @@ impl Guard {
                     // next holder neither redelivers nor adopts it.
                     let resuming = self.note_pod_gone().await?;
                     if !resuming && self.go_cold_unless_queued(None).await? {
-                        return Ok(());
+                        return Ok(SuperviseExit::Clean);
                     }
-                    let Some(relaunched) = self.ensure_pod().await? else {
-                        return Ok(());
+                    url = match self.ensure_pod().await? {
+                        EnsurePod::Ready(url) => url,
+                        EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                        EnsurePod::CapacityWait(backoff) => {
+                            return Ok(SuperviseExit::CapacityWait(backoff));
+                        }
                     };
-                    url = relaunched;
                 }
                 None => {
                     let now = Utc::now();
@@ -1049,6 +1215,29 @@ impl Guard {
             .map_err(|e| e.to_string())
     }
 
+    /// Settles a pending turn immediately as `canceled` when cancellation was
+    /// already requested (for example, withdrawn on machine state exit), so it
+    /// neither waits for a lease-group place nor launches a pod.
+    async fn cancel_pending_if_requested(&self, turn: &mut tasks::TaskRow) -> Result<bool, String> {
+        let task = turn.task_id().map_err(|e| format!("{e}"))?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let canceled = tasks::cancel_requested(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if !canceled {
+            return Ok(false);
+        }
+        let events = turn_events(turn)?;
+        let admitted = self.admit_pending_input_turn(turn, &events).await?;
+        Ok(!admitted)
+    }
+
     /// Takes the place of `turn` in the project's lease group, or tells where
     /// it stands (INV-LEASE-11).
     async fn stand(&self, turn: &tasks::TaskRow) -> Result<Standing, String> {
@@ -1070,7 +1259,8 @@ impl Guard {
         Ok(standing)
     }
 
-    /// Waits for news of the session, of its lease or of a place.
+    /// A grant or cancellation wakes this turn. Subscribe before checking both
+    /// so an unrelated session never sends the whole queue back to Postgres.
     async fn pause(&self, wake: &mut LogWake, shutdown: &CancellationToken) {
         tokio::select! {
             _ = shutdown.cancelled() => {}
@@ -1080,14 +1270,290 @@ impl Guard {
         }
     }
 
+    async fn clear_capacity_wait_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session: &SessionId,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE sessions
+             SET capacity_wait_until = NULL,
+                 capacity_wait_since = NULL,
+                 capacity_attempts = 0
+             WHERE id = $1
+               AND (capacity_wait_until IS NOT NULL
+                    OR capacity_wait_since IS NOT NULL
+                    OR capacity_attempts <> 0)",
+        )
+        .bind(session.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Honors a persisted Molecule capacity backoff across replica handoffs.
+    ///
+    /// Returns `Some(remaining)` while `capacity_wait_until` is still in the
+    /// future. Once elapsed, clears `capacity_wait_until` (preserving
+    /// `capacity_wait_since` and `capacity_attempts` until a start succeeds)
+    /// and wakes the lease-group filler so released turns can re-enter line.
+    async fn check_capacity_wait(&self) -> Result<Option<Duration>, String> {
+        if self.row.runtime != "molecule" {
+            return Ok(None);
+        }
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> =
+            sqlx::query_as("SELECT capacity_wait_until, now() FROM sessions WHERE id = $1")
+                .bind(session.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some((Some(until), db_now)) = row else {
+            return Ok(None);
+        };
+        if until > db_now {
+            let remaining = (until - db_now)
+                .to_std()
+                .unwrap_or(Duration::from_millis(50))
+                .max(Duration::from_millis(10));
+            return Ok(Some(remaining));
+        }
+        sqlx::query("UPDATE sessions SET capacity_wait_until = NULL WHERE id = $1")
+            .bind(session.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        daimyo_store::log_wake::notify_work(&mut tx, lease_groups::WAKE_TOPIC)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(None)
+    }
+
+    async fn has_capacity_wait_since(&self) -> Result<bool, String> {
+        if self.row.runtime != "molecule" {
+            return Ok(false);
+        }
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let waiting: Option<bool> = sqlx::query_scalar(
+            "SELECT capacity_wait_since IS NOT NULL FROM sessions WHERE id = $1",
+        )
+        .bind(&self.row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(waiting == Some(true))
+    }
+
+    /// Persists a bounded Molecule capacity wait, releases any unusable held
+    /// turn lease back to `'waiting'` without losing rank or seniority, and
+    /// leaves pending turns queued past [`START_ATTEMPTS`].
+    async fn defer_molecule_capacity(&mut self, error: &str) -> Result<Option<Duration>, String> {
+        self.tear_down().await;
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let row: Option<(i32, Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT capacity_attempts, capacity_wait_since, now()
+             FROM sessions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(session.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((attempts, since, db_now)) = row else {
+            return Ok(None);
+        };
+        let since = since.unwrap_or(db_now);
+        let elapsed = (db_now - since).num_seconds().max(0);
+        if elapsed >= lease_groups::MIN_NO_PLACE_SECS {
+            drop(tx);
+            let message = format!(
+                "waiting for a compatible molecule runner timed out after {elapsed}s: {error}"
+            );
+            self.fail_start_with_reason(&message, Some(FailureReason::NoPlace))
+                .await?;
+            return Ok(None);
+        }
+        let next_attempt = attempts.saturating_add(1);
+        let backoff = retry_backoff(self.deps.cfg.poll_interval, next_attempt.max(1) as u32);
+        let retry_at = db_now + chrono_duration(backoff);
+        sqlx::query(
+            "UPDATE sessions
+             SET capacity_wait_until = $2,
+                 capacity_wait_since = COALESCE(capacity_wait_since, $3),
+                 capacity_attempts = $4,
+                 updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .bind(retry_at)
+        .bind(db_now)
+        .bind(next_attempt)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let released = lease_groups::release_unusable_turn_places(&mut tx, session.as_str())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        warn!(
+            %session,
+            attempt = next_attempt,
+            released_places = released,
+            ?backoff,
+            %error,
+            "molecule runner pool saturated; waiting with durable backoff"
+        );
+        Ok(Some(backoff))
+    }
+
+    /// Settles a pending turn as `timed_out` when its hard bound or started
+    /// post-grant deadline has already passed before launch/delivery.
+    async fn timeout_pending_if_expired(
+        &self,
+        turn: &mut tasks::TaskRow,
+        waiting_for_place: bool,
+    ) -> Result<bool, String> {
+        let task = turn.task_id().map_err(|e| format!("{e}"))?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &self.session()?)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(current) = tasks::get_for_update(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        if current.state != TaskState::Pending {
+            return Ok(false);
+        }
+        if tasks::cancel_requested(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            // Let explicit cancellation win over deadline settlement.
+            return Ok(false);
+        }
+        let expired = if waiting_for_place {
+            lease_groups::parent_deadline_passed(&mut tx, &task)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            lease_groups::session_turn_expired_before_start(&mut tx, &task)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let Some(effective_deadline) = expired else {
+            return Ok(false);
+        };
+        let events = turn_events(&current)?;
+        self.timeout_locked_pending_turn(
+            tx,
+            turn,
+            &task,
+            &events,
+            effective_deadline,
+            "the task's deadline passed before the turn could start",
+        )
+        .await
+    }
+
+    async fn timeout_locked_pending_turn(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        turn: &mut tasks::TaskRow,
+        task: &TaskId,
+        events: &TaskEvents,
+        effective_deadline: DateTime<Utc>,
+        message: &str,
+    ) -> Result<bool, String> {
+        sqlx::query(
+            "UPDATE tasks
+             SET deadline = LEAST(deadline, $2),
+                 queue_started = COALESCE(queue_started, false),
+                 updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(task.as_str())
+        .bind(effective_deadline)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut state = TaskState::Pending;
+        let mut admitted_calls = Vec::new();
+        for input in [TaskInput::Admit, TaskInput::Cancel { deadline: true }] {
+            self.check_lease()?;
+            let (to, reason) = next_state(state, input).map_err(|e| e.to_string())?;
+            let mut event = events.state(to, reason);
+            if to.is_terminal() {
+                event.data["message"] = json!(message);
+            }
+            let transitioned = match tasks::transition(
+                &mut tx,
+                task,
+                state,
+                to,
+                reason,
+                TaskPatch {
+                    ended: to.is_terminal(),
+                    failure_reason: reason,
+                    failure_message: to.is_terminal().then(|| message.to_owned()),
+                    ..TaskPatch::default()
+                },
+                event,
+                &events.state_subject(),
+            )
+            .await
+            {
+                Ok(transitioned) => transitioned,
+                Err(daimyo_store::StoreError::StaleState) => return Ok(false),
+                Err(e) => return Err(e.to_string()),
+            };
+            admitted_calls.extend(transitioned.admitted_calls);
+            state = to;
+        }
+        self.check_lease()?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        crate::completion::settle_admitted_calls(&self.deps, &admitted_calls).await;
+        turn.state = state;
+        turn.deadline = turn.deadline.min(effective_deadline);
+        self.settle_terminal(task).await;
+        Ok(true)
+    }
+
     /// Waits, while the session has no pod, until the turn that would start
-    /// one has its place. `false`: this supervisor is done.
+    /// one has its place.
     async fn place_before_pod(
         &mut self,
-        wake: &mut LogWake,
         shutdown: &CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<PlaceOutcome, String> {
+        let mut settled_any = false;
         while self.row.pod_handle.is_none() && self.in_flight_turns().await?.is_empty() {
+            if let Some(remaining) = self.check_capacity_wait().await? {
+                return Ok(PlaceOutcome::CapacityWait(remaining));
+            }
             let session = self.session()?;
             let mut tx = self
                 .deps
@@ -1099,38 +1565,75 @@ impl Guard {
                 .await
                 .map_err(|e| e.to_string())?;
             drop(tx);
-            let Some(turn) = next else { break };
-            if self.stand(&turn).await? != Standing::Wait {
+            let Some(mut turn) = next else {
+                // If all queued turns were canceled or expired while waiting
+                // for runner capacity or a lease place, go cold instead of
+                // launching an idle pod.
+                if (settled_any || self.has_capacity_wait_since().await?)
+                    && self.go_cold_unless_queued(None).await?
+                {
+                    return Ok(PlaceOutcome::Done);
+                }
                 break;
+            };
+            let mut place = LogWake::task(&self.deps.store, &turn.id);
+            if self.cancel_pending_if_requested(&mut turn).await? {
+                settled_any = true;
+                continue;
             }
-            self.pause(wake, shutdown).await;
+            match self.stand(&turn).await? {
+                Standing::Go => {
+                    if self.timeout_pending_if_expired(&mut turn, false).await? {
+                        settled_any = true;
+                        continue;
+                    }
+                    break;
+                }
+                Standing::Begun { .. } => continue,
+                Standing::Wait => {
+                    if self.timeout_pending_if_expired(&mut turn, true).await? {
+                        settled_any = true;
+                        continue;
+                    }
+                }
+            }
+            self.pause(&mut place, shutdown).await;
             if shutdown.is_cancelled() {
                 self.release_lease().await;
-                return Ok(false);
+                return Ok(PlaceOutcome::Done);
             }
             self.check_lease()?;
-            wake.drain();
             self.reload().await?;
             match self.row.state {
                 SessionState::Hot => {}
                 SessionState::Closed => {
                     release_closed_resources(&self.deps, &session).await;
-                    return Ok(false);
+                    return Ok(PlaceOutcome::Done);
                 }
                 _ => {
                     self.release_lease().await;
-                    return Ok(false);
+                    return Ok(PlaceOutcome::Done);
                 }
             }
         }
-        Ok(true)
+        Ok(PlaceOutcome::Ready)
     }
 
     /// Starts the pod when the session has none, restoring a saved workspace.
-    ///
-    /// `None` when the pod could not start: the session is cold then (see
-    /// [`Self::fail_start`]) and this supervisor is done.
-    async fn ensure_pod(&mut self) -> Result<Option<url::Url>, String> {
+    async fn ensure_pod(&mut self) -> Result<EnsurePod, String> {
+        self.capacity_wait = None;
+        match self.ensure_pod_inner().await? {
+            Some(url) => Ok(EnsurePod::Ready(url)),
+            None => match self.capacity_wait.take() {
+                Some(backoff) => Ok(EnsurePod::CapacityWait(backoff)),
+                None => Ok(EnsurePod::Done),
+            },
+        }
+    }
+
+    /// Inner body of [`Self::ensure_pod`]: `None` means either the session
+    /// ended or [`Self::capacity_wait`] was armed.
+    async fn ensure_pod_inner(&mut self) -> Result<Option<url::Url>, String> {
         super::rewind::finish_restore(&self.deps, &self.row.id)
             .await
             .map_err(|e| format!("workspace restoring: {e:?}"))?;
@@ -1145,7 +1648,9 @@ impl Guard {
                     // A pod that outlived the supervisor which drove its turns
                     // still holds them: they finish here instead (§8.5).
                     self.adopt = self.in_flight_turns().await?;
+                    self.active_turn = self.adopt.first().and_then(|turn| turn.task_id().ok());
                     self.restore_live_inputs_state().await?;
+                    debug!(session = %self.row.id, in_flight = self.adopt.len(), "adopted the live session pod");
                     return Ok(Some(url));
                 }
                 Ok(None) => {
@@ -1155,6 +1660,7 @@ impl Guard {
                         self.fallback_steers(&turn.id, None).await?;
                     }
                     let resuming = self.prepare_resume().await?;
+                    debug!(session = %self.row.id, resuming, "the session pod is gone");
                     let cold = if resuming {
                         false
                     } else {
@@ -1193,7 +1699,15 @@ impl Guard {
                 .await
                 .map_err(|e| e.to_string())?;
             self.compiled = load_compiled(&mut tx, &self.row).await?;
+            drop(tx);
             self.pod_revision = self.row.revision.clone();
+        }
+        // The new pod starts from its own revision's grants: whatever a live
+        // refresh put into an earlier pod went with that pod.
+        self.sync_grants_to_compiled();
+        if let Some(remaining) = self.check_capacity_wait().await? {
+            self.capacity_wait = Some(remaining);
+            return Ok(None);
         }
         // Where this launch spends its time (§15.4): `prepare` runs from here
         // to the backend call, `total` to the pod being ready.
@@ -1529,10 +2043,11 @@ impl Guard {
             }
             Ok(false) => {}
         }
-        let full_grants_if_scoped = spec
-            .grants
-            .has_scoped_git_write()
-            .then(|| spec.grants.clone());
+        // A pod's sidecar is probed before it gets scoped Git write grants; the
+        // molecule backend proves its runner before it sends a launch.
+        let full_grants_if_scoped = (spec.runtime == daimyo_launcher::Runtime::Pod
+            && spec.grants.has_scoped_git_write())
+        .then(|| spec.grants.clone());
         if full_grants_if_scoped.is_some() {
             spec.grants = spec.grants.without_scoped_git_writes();
         }
@@ -1616,6 +2131,10 @@ impl Guard {
                 .await?;
                 return Ok(None);
             }
+            Err(err) if self.row.runtime == "molecule" && err.is_capacity() => {
+                self.capacity_wait = self.defer_molecule_capacity(&err.to_string()).await?;
+                return Ok(None);
+            }
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
                 // Usually transient (a full ResourceQuota, a node short of
                 // memory): hand the grants back and let the run loop retry
@@ -1653,30 +2172,30 @@ impl Guard {
                 .await?;
             return Ok(None);
         }
-        if let Some(full_grants) = full_grants_if_scoped {
-            let supported = self
-                .deps
-                .backend
-                .sidecar_supports_scoped_git(&handle)
-                .await
-                .unwrap_or(false);
-            if !supported {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.fail_start("sidecar does not advertise scoped-git-writes capability")
-                    .await?;
-                return Ok(None);
-            }
-            if let Err(err) = self
-                .deps
-                .backend
-                .replace_grants(&handle, &full_grants)
-                .await
+        if let Some(full_grants) = full_grants_if_scoped
+            && let Err(err) = self.deps.install_scoped_grants(&handle, &full_grants).await
+        {
+            // Only a failed probe or read is known to be pre-install.
+            // An uncertain delivery must never enter this retry path.
+            if self.failed + 1 < START_ATTEMPTS
+                && (err.is_transport()
+                    || matches!(
+                        err,
+                        daimyo_launcher::LaunchError::ExecTimeout(_)
+                            | daimyo_launcher::LaunchError::PodVanished(_)
+                    ))
             {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.fail_start(&format!("installing scoped git grants failed: {err}"))
-                    .await?;
-                return Ok(None);
+                self.row.pod_handle = Some(handle.0.clone());
+                if self.tear_down().await {
+                    return Err(format!("checking scoped git grants before launch: {err}"));
+                }
             }
+            // fail_start tears down the pod, including a second attempt if
+            // we could not confirm it stopped. Never relaunch on that path.
+            self.row.pod_handle = Some(handle.0);
+            self.fail_start(&format!("installing scoped git grants failed: {err}"))
+                .await?;
+            return Ok(None);
         }
         // The backend reported its own stages; these two bracket them, as
         // the task supervisor's do. A failed attempt records nothing, so
@@ -1721,15 +2240,23 @@ impl Guard {
             }
             return Err("session lost its hot lease during pod launch".to_owned());
         }
+        debug!(%session, revision = %self.pod_revision, "the session pod started");
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE sessions SET pod_revision = $2 WHERE id = $1")
-            .bind(session.as_str())
-            .bind(&self.pod_revision)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE sessions
+             SET pod_revision = $2,
+                 capacity_wait_until = NULL,
+                 capacity_wait_since = NULL,
+                 capacity_attempts = 0
+             WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .bind(&self.pod_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
             .map_err(|e| e.to_string())?;
@@ -1783,6 +2310,7 @@ impl Guard {
         self.adopt.extend(self.resume_turn.take());
         // The pod read its grants at start: whatever an earlier pod of this
         // session held is superseded now.
+        self.sync_grants_to_compiled();
         self.grants_set = Some(set.id);
         self.revoke_superseded().await;
         // The resumed pod is ready: `launch` ends here for either trigger.
@@ -1855,7 +2383,7 @@ impl Guard {
         mut turn: tasks::TaskRow,
         delivery: Delivery,
         shutdown: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), DriveTurnError> {
         if !self.compiled.requirements.is_empty() {
             let mut conn = self
                 .deps
@@ -1901,7 +2429,10 @@ impl Guard {
         let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone())
             .with_traceparent(trace.traceparent());
         if delivery == Delivery::Adopt && turn.state == TaskState::Canceling {
-            return self.finish_cancel(&client, &task, &mut turn, &events).await;
+            return self
+                .finish_cancel(&client, &task, &mut turn, &events)
+                .await
+                .map_err(DriveTurnError::Other);
         }
         // A live pod may refuse resubscription forever; cancellation and the
         // deadline must still settle its turn before any network reattach.
@@ -1911,7 +2442,8 @@ impl Guard {
             if canceled || deadline {
                 return self
                     .cancel_turn(&client, &task, &mut turn, &events, !canceled && deadline)
-                    .await;
+                    .await
+                    .map_err(DriveTurnError::Other);
             }
         }
         if delivery == Delivery::Fresh && !self.admit_pending_input_turn(&mut turn, &events).await?
@@ -1927,7 +2459,7 @@ impl Guard {
             // The spend could not be read (the model gateway restarting, say):
             // supervision retries the admitted turn after its backoff rather
             // than fail it as over budget.
-            return Err(format!("the session spend could not be read yet: {error}"));
+            return Err(format!("the session spend could not be read yet: {error}").into());
         }
         if let Some((message, reason)) = gate.refusal() {
             // Both a turn admitted from `pending` and one adopted in
@@ -1959,7 +2491,8 @@ impl Guard {
                     },
                 )
                 .await
-                .map(|_| ());
+                .map(|_| ())
+                .map_err(DriveTurnError::Other);
         }
         if turn.state == TaskState::Admitted {
             self.transition_turn(
@@ -1984,37 +2517,52 @@ impl Guard {
         }
         let mut resumed = std::mem::take(&mut self.resumed);
         let mut reattach = delivery == Delivery::Adopt;
-        // An outcome retry (§6.4) keeps the turn running on the same pod:
-        // the feedback is now the turn's input, and the next message
-        // carries it.
-        loop {
+        // Track the active turn while it runs so mid-turn grant renewals never
+        // restore gateway authority removed by the turn's scope (INV-CAPS-4).
+        // An outcome retry (§6.4) keeps the turn running on the same pod: the
+        // feedback is now the turn's input, and the next message carries it.
+        self.active_turn = Some(task.clone());
+        let loop_res = loop {
             let turn_resumed = std::mem::take(&mut resumed);
             let adopted = std::mem::take(&mut reattach);
             let stream = match turn.a2a_task_id.clone() {
                 Some(a2a_task_id) if adopted => {
-                    self.reattach(&client, &mut turn, &a2a_task_id).await?
+                    match self.reattach(&client, &mut turn, &a2a_task_id).await {
+                        Ok(s) => s,
+                        Err(e) => break Err(e.into()),
+                    }
                 }
-                _ => self.send(&client, &turn, turn_resumed).await?,
+                _ => match self.send(&client, &turn, turn_resumed).await {
+                    Ok(s) => s,
+                    Err(e) => break Err(e),
+                },
             };
-            let flow = self
+            let flow = match self
                 .consume(&client, stream, &task, &mut turn, &events, shutdown)
-                .await?;
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => break Err(e.into()),
+            };
             if flow == TurnFlow::Ended {
-                break;
+                break Ok(());
             }
             self.maintain_grants().await;
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
-            turn = tasks::get(&mut tx, &task)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("turn {task} disappeared"))?;
-            tx.commit().await.map_err(|e| e.to_string())?;
-        }
+            let mut tx = match self.deps.store.engine_tx().await {
+                Ok(tx) => tx,
+                Err(e) => break Err(e.to_string().into()),
+            };
+            turn = match tasks::get(&mut tx, &task).await {
+                Ok(Some(t)) => t,
+                Ok(None) => break Err(format!("turn {task} disappeared").into()),
+                Err(e) => break Err(e.to_string().into()),
+            };
+            if let Err(e) = tx.commit().await {
+                break Err(e.to_string().into());
+            }
+        };
+        self.active_turn = None;
+        loop_res?;
         // The turn's last memory writes reach the store before the next turn
         // starts (§11c.3). Best effort and metered.
         self.sync_memory().await;
@@ -2109,7 +2657,7 @@ impl Guard {
         client: &A2aClient,
         turn: &tasks::TaskRow,
         resumed: bool,
-    ) -> Result<A2aStream, String> {
+    ) -> Result<A2aStream, DriveTurnError> {
         // A new stream replays nothing, so no replayed event is left to skip.
         self.replay_skip = 0;
         let saved = turn
@@ -2127,12 +2675,15 @@ impl Guard {
             None => self.turn_message(turn, resumed).await?,
         };
         self.resume = None;
-        let context = serde_json::to_value(SessionDelivery {
+        let context = daimyo_store::jsonb::encode(&SessionDelivery {
             resumed,
-            message: Some(message.clone()),
+            message: Some(message),
             durable_resume_pending,
         })
         .map_err(|e| e.to_string())?;
+        // Send what is stored, so a resend of this delivery id is identical.
+        let message: TaskMessage =
+            serde_json::from_value(context["message"].clone()).map_err(|e| e.to_string())?;
         let mut tx = self
             .deps
             .store
@@ -2147,19 +2698,32 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         self.install_turn_budget_grants(turn).await?;
+        debug!(task_id = %turn.id, resumed, "grants in place; delivering the turn");
         client
             .message_stream_as(&delivery_id(turn)?, &message)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| match err {
+                daimyo_a2a::A2aError::Rpc {
+                    code: daimyo_a2a::CODE_RUNNER_DRAINING,
+                    message,
+                } => DriveTurnError::Draining(message),
+                other => DriveTurnError::Other(other.to_string()),
+            })
     }
 
     /// For a turn bound to a `Budget` resource, mints a distinct per-turn
     /// LiteLLM virtual key attached to the budget's shared user, records it in
     /// `task_budget_keys`, and pushes the grants file to the live sidecar via
     /// `replace_grants` before delivering the turn input (§8.5).
-    async fn install_turn_budget_grants(&self, turn: &tasks::TaskRow) -> Result<(), String> {
+    ///
+    /// For an unbudgeted turn whose effective grant set differs from the
+    /// session ceiling when gateway model grants are present (or when
+    /// restoring after a prior turn-scoped install), replaces the sidecar's
+    /// grants with the turn's effective set before delivery (INV-CAPS-4).
+    async fn install_turn_budget_grants(&mut self, turn: &tasks::TaskRow) -> Result<(), String> {
         let task_id = turn.task_id().map_err(|e| e.to_string())?;
-        let (acct, turn_gs) = {
+        let session = self.session()?;
+        let (acct, turn_gs, session_gs) = {
             let mut conn = self
                 .deps
                 .store
@@ -2172,10 +2736,10 @@ impl Guard {
             let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            (acct, gs)
-        };
-        let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
-            return Ok(());
+            let sgs = daimyo_store::grant_state::get_session(&mut conn, &session)
+                .await
+                .map_err(|e| e.to_string())?;
+            (acct, gs, sgs)
         };
         if turn_gs
             .as_ref()
@@ -2183,10 +2747,159 @@ impl Guard {
         {
             return Err("turn grants have been revoked; refusing delivery".to_owned());
         }
-        let effective_grants = turn_gs.and_then(|s| s.effective_grants);
-        let grants = effective_grants
-            .as_deref()
-            .unwrap_or(self.compiled.grants.as_slice());
+        let (revision, live_compiled) = self.live_grants_revision().await?;
+        let session_grants = session_gs
+            .as_ref()
+            .and_then(|s| s.effective_grants.as_deref())
+            .unwrap_or(live_compiled.grants.as_slice());
+        let effective_grants = turn_gs
+            .and_then(|s| s.effective_grants)
+            .map(|grants| self.turn_grants_on(&live_compiled, grants));
+        let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
+            let turn_grants = effective_grants.as_deref().unwrap_or(session_grants);
+            let gateway_involved =
+                has_gateway_model(session_grants) || has_gateway_model(turn_grants);
+            if !self.turn_scoped_grants && !gateway_involved {
+                return Ok(());
+            }
+            let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+                return Ok(());
+            };
+            let turn_digest = daimyo_types::grant_scope::effective_grant_digest(turn_grants);
+            let narrowed =
+                turn_digest != daimyo_types::grant_scope::effective_grant_digest(session_grants);
+            let live = self
+                .deps
+                .backend
+                .read_grants(&handle)
+                .await
+                .map_err(|e| format!("reading live grants before turn install failed: {e}"))?;
+            if live.revoked {
+                return Err("session grants are revoked; refusing turn delivery".to_owned());
+            }
+            let live_mismatch = gateway_involved
+                && live.effective_grant_digest.as_deref() != Some(turn_digest.as_str());
+            if !self.turn_scoped_grants && !narrowed && !live_mismatch {
+                return Ok(());
+            }
+            let expires = grant_expiry(self.row.expires_at, Utc::now());
+            let ctx = self.grant_context_for(expires, revision, &live_compiled)?;
+            let operation = self.operation()?;
+            let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
+            let mut set = if turn_grants.iter().any(|grant| grant.kubernetes.is_some()) {
+                let binding = self
+                    .deps
+                    .backend
+                    .grant_binding(&handle)
+                    .await
+                    .map_err(|err| format!("binding the grants Secret: {err}"))?;
+                self.deps
+                    .broker
+                    .mint_set_for_secret(
+                        &self.deps.store,
+                        &ctx,
+                        Some(self.row.owner.as_str()),
+                        turn_grants,
+                        &operation,
+                        Some(act),
+                        &binding,
+                    )
+                    .await
+            } else {
+                self.deps
+                    .broker
+                    .mint_set(
+                        &self.deps.store,
+                        &ctx,
+                        Some(self.row.owner.as_str()),
+                        turn_grants,
+                        &operation,
+                        Some(act),
+                    )
+                    .await
+            }
+            .map_err(|e| format!("minting turn-scoped grants failed: {e}"))?;
+            set.file.journal = live.journal;
+            set.file.memory = live.memory;
+            if gateway_involved {
+                set.file.effective_grant_digest = Some(turn_digest);
+            }
+            let session_workload = Workload::Session(session.clone());
+            let revoked_before = {
+                let mut conn = self
+                    .deps
+                    .store
+                    .engine_conn()
+                    .await
+                    .map_err(|e| format!("DB unavailable for session grant check: {e}"))?;
+                daimyo_store::grant_state::get_session(&mut conn, &session)
+                    .await
+                    .map_err(|e| format!("session grant_state read failed: {e}"))?
+                    .is_none_or(|s| s.grant_revoked_epoch.is_some())
+            };
+            if revoked_before {
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(&mut conn, &session_workload, &set.id)
+                        .await;
+                }
+                return Err(
+                    "session grants were revoked before installing turn-scoped grants".to_owned(),
+                );
+            }
+            self.deps
+                .backend
+                .replace_grants(&handle, &set.file)
+                .await
+                .map_err(|e| format!("installing turn-scoped grants failed: {e}"))?;
+            let revoked_after = {
+                let mut tx = self
+                    .deps
+                    .store
+                    .engine_tx()
+                    .await
+                    .map_err(|e| format!("DB unavailable after turn grant install: {e}"))?;
+                let revoked = daimyo_store::grant_state::get_session_for_update(&mut tx, &session)
+                    .await
+                    .map_err(|e| format!("session grant_state post-check failed: {e}"))?
+                    .is_none_or(|s| s.grant_revoked_epoch.is_some());
+                if !revoked {
+                    let _ = daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &session)
+                        .await;
+                }
+                let _ = tx.commit().await;
+                revoked
+            };
+            if revoked_after {
+                let empty = daimyo_types::grants::GrantsFile::revoked(session_workload.clone());
+                let fence_res = self.deps.backend.replace_grants(&handle, &empty).await;
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(&mut conn, &session_workload, &set.id)
+                        .await;
+                    if matches!(
+                        fence_res,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    ) {
+                        let _ =
+                            daimyo_store::grant_state::mark_session_drained(&mut conn, &session)
+                                .await;
+                    }
+                }
+                return Err(
+                    "session grants were revoked during turn-scoped grant install".to_owned(),
+                );
+            }
+            self.grants_set = Some(set.id);
+            self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
+            self.turn_scoped_grants = narrowed;
+            return Ok(());
+        };
+        let grants = effective_grants.as_deref().unwrap_or(session_grants);
         if !grants.iter().any(|g| g.model.is_some()) {
             return Ok(());
         }
@@ -2208,7 +2921,7 @@ impl Guard {
                         .unwrap_or_else(|| "bound budget unavailable".to_owned())
                 })?
         };
-        let mut ctx = self.grant_context(turn.deadline)?;
+        let mut ctx = self.grant_context_for(turn.deadline, revision, &live_compiled)?;
         ctx.workload = Workload::Task(task_id.clone());
         ctx.shared_user = Some(crate::budgets::shared_user_for_mint(&info));
         ctx.model_budget_cap_usd = Some(daimyo_types::budget::microusd_to_usd_f64(
@@ -2352,7 +3065,10 @@ impl Guard {
             .await
             .map_err(|err| err.to_string())?;
         let opening = match stream.next().await {
-            Some(Ok(StreamItem::Started { task_id })) if task_id == a2a_task_id => {
+            Some(Ok(StreamItem::Started { task_id }))
+                if daimyo_store::jsonb::text(&task_id)
+                    == daimyo_store::jsonb::text(a2a_task_id) =>
+            {
                 StreamItem::Started { task_id }
             }
             Some(Ok(_)) => {
@@ -2635,6 +3351,7 @@ impl Guard {
         events: &TaskEvents,
         terminal: Terminal,
     ) -> Result<TurnFlow, String> {
+        debug!(task_id = %task, "settling the turn");
         let mut effective_turn_budget = self.turn_budget();
         if self.row.swarm_id.is_some()
             && let Ok(mut conn) = self.deps.store.engine_conn().await
@@ -3222,11 +3939,12 @@ impl Guard {
              updated_at = now() WHERE id = $1",
         )
         .bind(task.as_str())
-        .bind(a2a_task_id)
+        .bind(&*daimyo_store::jsonb::text(a2a_task_id))
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        debug!(task_id = %task, a2a_task_id, "the agent accepted the turn");
         Ok(())
     }
 
@@ -3562,7 +4280,7 @@ impl Guard {
             crate::session::context::Policy::Compact => {
                 let seen = self.history().await?;
                 Some(
-                    serde_json::to_value(crate::session::context::digest(&seen, number))
+                    daimyo_store::jsonb::encode(&crate::session::context::digest(&seen, number))
                         .map_err(|e| e.to_string())?,
                 )
             }
@@ -3861,6 +4579,431 @@ impl Guard {
         }
     }
 
+    /// Hands an unstarted turn off from a draining runner (`CODE_RUNNER_DRAINING`,
+    /// -32004) to a non-draining runner without burning retry backoff on the
+    /// draining handle or losing task ID, execution budget, or lease seniority.
+    async fn handle_draining_runner(
+        &mut self,
+        turn: &tasks::TaskRow,
+        message: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<EnsurePod, String> {
+        let session = self.session()?;
+        let task = turn.task_id().map_err(|e| e.to_string())?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let current = tasks::get_for_update(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("turn {task} disappeared during draining handoff"))?;
+        if current.a2a_task_id.is_some() {
+            return Err(format!(
+                "runner returned draining ({message}) after turn {task} recorded a2a_task_id"
+            ));
+        }
+        let is_durable_resume = current.state == TaskState::Running && resume_pending(&current);
+        if !is_durable_resume {
+            if !matches!(
+                current.state,
+                TaskState::Pending | TaskState::Admitted | TaskState::Starting
+            ) {
+                return Err(format!(
+                    "runner returned draining ({message}) for turn {task} in state {}",
+                    current.state
+                ));
+            }
+            // Return the unstarted turn to `pending` while leaving its lease
+            // row (`created_at`, `since`, `priority`, `fairness_key`,
+            // `order_key`, `status = 'held'`, `begun_at`), `execution_budget_secs`,
+            // `deadline`, `queue_started`, and `queue_credited_at` intact.
+            sqlx::query(
+                "UPDATE tasks SET state = 'pending', a2a_task_id = NULL, \
+                 backend_handle = NULL, updated_at = now() \
+                 WHERE id = $1 AND state = $2 AND a2a_task_id IS NULL",
+            )
+            .bind(&current.id)
+            .bind(current.state.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        warn!(
+            session = %self.row.id,
+            task_id = %task,
+            durable_resume = is_durable_resume,
+            error = %message,
+            "session runner is draining; handing unstarted turn off to another runner"
+        );
+        if !is_durable_resume
+            && let Some(handle) = self.row.pod_handle.clone().map(Handle)
+            && let Err(snap_err) = self.snapshot().await
+        {
+            match self.deps.backend.locate(&handle).await {
+                Ok(None) => {
+                    warn!(
+                        session = %self.row.id,
+                        error = %snap_err,
+                        "draining runner vanished before snapshot; taking lost-pod path"
+                    );
+                    let resuming = self.note_pod_gone().await?;
+                    if !resuming && self.go_cold_unless_queued(None).await? {
+                        return Ok(EnsurePod::Done);
+                    }
+                    self.clear_loaded_inputs();
+                    return self.ensure_pod().await;
+                }
+                _ => {
+                    return Err(format!(
+                        "snapshotting draining session before handoff failed: {snap_err}"
+                    ));
+                }
+            }
+        }
+        self.tear_down().await;
+        self.clear_loaded_inputs();
+        self.draining_handoffs = self.draining_handoffs.saturating_add(1);
+        if self.draining_handoffs >= 3 && self.row.runtime == "molecule" {
+            return match self
+                .defer_molecule_capacity("molecule runners kept draining on turn delivery")
+                .await?
+            {
+                Some(backoff) => Ok(EnsurePod::CapacityWait(backoff)),
+                None => Ok(EnsurePod::Done),
+            };
+        }
+        if self.draining_handoffs >= 2 {
+            let lost = self.lost.clone();
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(EnsurePod::Done);
+                }
+                _ = lost.cancelled() => {
+                    self.check_lease()?;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+        self.ensure_pod().await
+    }
+
+    /// Releases an idle Molecule session's runner slot while its next turn
+    /// waits in `Standing::Wait`, keeping the session `hot` with
+    /// `pod_handle = NULL` (so `count_hot_by_org_runtime` frees the slot and
+    /// `place_before_pod` / `ensure_pod` restore with `resumed = true` once a
+    /// lease place opens).
+    ///
+    /// Never gates on `sessions.checkpoint`: Molecule stores exact binary
+    /// state in `/work/.daimyo/molecule/turns/<turn>.bin`, so whenever any
+    /// completed agent turn exists in the lineage, durable release requires
+    /// either a PVC-backed workspace or a successful `save_workspace` snapshot.
+    async fn release_slot_while_waiting(&mut self, turn: &tasks::TaskRow) -> Result<bool, String> {
+        if self.row.runtime != "molecule" || !self.idle() || self.row.pod_handle.is_none() {
+            return Ok(false);
+        }
+        if !self.adopt.is_empty() || self.resume_turn.is_some() {
+            return Ok(false);
+        }
+        if self
+            .slot_release_retry_after
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return Ok(false);
+        }
+        let session = self.session()?;
+        let turn_id = turn.task_id().map_err(|e| e.to_string())?;
+        let decided_activity = self.row.last_activity_at;
+        let expected_pod_handle = self
+            .row
+            .pod_handle
+            .clone()
+            .expect("checked pod_handle.is_some()");
+
+        // Read-only pre-check before running any snapshot I/O.
+        let (eligible, has_completed_agent_turn) = {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            let res = self
+                .waiting_slot_release_eligible(
+                    &mut tx,
+                    &session,
+                    &turn_id,
+                    decided_activity,
+                    &expected_pod_handle,
+                    None,
+                    false,
+                )
+                .await?;
+            tx.rollback().await.ok();
+            res
+        };
+        if !eligible {
+            return Ok(false);
+        }
+
+        let durable_snapshot_saved = match self.snapshot_for_slot_release().await {
+            Ok(saved) => saved,
+            Err(err) => {
+                warn!(
+                    %session,
+                    task_id = %turn_id,
+                    error = %err,
+                    "snapshotting idle waiting molecule session failed; keeping runner slot pinned"
+                );
+                self.slot_release_retry_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+                return Ok(false);
+            }
+        };
+        if has_completed_agent_turn && !durable_snapshot_saved {
+            warn!(
+                %session,
+                task_id = %turn_id,
+                "no durable workspace snapshot backend available for waiting molecule session with completed turns; keeping runner slot pinned"
+            );
+            self.slot_release_retry_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+            return Ok(false);
+        }
+
+        // Fenced re-check and retirement under global lock order:
+        // session -> task -> lease.
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (still_eligible, _) = self
+            .waiting_slot_release_eligible(
+                &mut tx,
+                &session,
+                &turn_id,
+                decided_activity,
+                &expected_pod_handle,
+                Some(durable_snapshot_saved),
+                true,
+            )
+            .await?;
+        if !still_eligible {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        sessions::retire_pod(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let detached_at = self.row.workspace_pvc.is_some().then(Utc::now);
+        if let Some(at) = detached_at {
+            sessions::mark_workspace_pvc_detached(&mut tx, &session, at)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        self.slot_release_retry_after = None;
+        self.clear_loaded_inputs();
+        if let Some(at) = detached_at {
+            self.row.workspace_pvc_detached_at = Some(at);
+        }
+        if !self.tear_down().await {
+            return Err(format!(
+                "session {session} retiring waiting molecule runner cleanup failed"
+            ));
+        }
+        if let Err(err) = self.clear_retiring_pod().await {
+            warn!(%session, error = %err, "completing retiring waiting molecule runner cleanup failed");
+        }
+        Ok(true)
+    }
+
+    /// Saves the workspace and reports whether durable state is guaranteed
+    /// (`true` for PVC-backed workspaces or an uploaded snapshot object).
+    async fn snapshot_for_slot_release(&mut self) -> Result<bool, String> {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(false);
+        };
+        if self.row.workspace_pvc.is_some() {
+            self.sync_memory().await;
+            return Ok(true);
+        }
+        match save_workspace(&self.deps, &self.row, &handle).await? {
+            Some((key, seq)) => {
+                self.row.workspace_ref = Some(key);
+                self.row.snapshot_seq = seq;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Checks every invariant required to release an idle Molecule runner slot
+    /// while `turn_id` waits for its lease place. Returns
+    /// `(eligible, has_completed_agent_turn)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn waiting_slot_release_eligible(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session: &SessionId,
+        turn_id: &TaskId,
+        decided_activity: DateTime<Utc>,
+        expected_pod_handle: &Value,
+        durable_snapshot_saved: Option<bool>,
+        lock_rows: bool,
+    ) -> Result<(bool, bool), String> {
+        type SessionSlotRow = (
+            String,
+            Option<String>,
+            String,
+            i64,
+            DateTime<Utc>,
+            Option<Value>,
+            DateTime<Utc>,
+        );
+        let session_row: Option<SessionSlotRow> = sqlx::query_as(
+            "SELECT state, lease_owner, runtime, idle_ttl_s, last_activity_at, pod_handle, now()
+             FROM sessions WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((state, lease_owner, runtime, idle_ttl_s, last_activity_at, pod_handle, db_now)) =
+            session_row
+        else {
+            return Ok((false, false));
+        };
+        if state != SessionState::Hot.as_str()
+            || lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
+            || runtime != "molecule"
+            || idle_ttl_s <= 0
+            || last_activity_at > decided_activity
+            || last_activity_at + chrono::Duration::seconds(idle_ttl_s) >= db_now
+            || pod_handle.as_ref() != Some(expected_pod_handle)
+        {
+            return Ok((false, false));
+        }
+        let waiting_sql = if lock_rows {
+            "SELECT t.id
+             FROM tasks t
+             JOIN leases l ON l.holder_task_id = t.id
+             WHERE t.id = $1
+               AND t.session_id = $2
+               AND t.state = 'pending'
+               AND t.ended_at IS NULL
+               AND t.a2a_task_id IS NULL
+               AND (
+                   t.backend_handle IS NULL
+                   OR (
+                       COALESCE((t.backend_handle->>'durable_resume_pending')::boolean, false) = false
+                       AND (
+                           NOT (t.backend_handle ? 'message')
+                           OR jsonb_typeof(t.backend_handle->'message') = 'null'
+                       )
+                   )
+               )
+               AND l.scope_kind = 'group'
+               AND l.status = 'waiting'
+               AND l.begun_at IS NULL
+             FOR UPDATE OF t, l"
+        } else {
+            "SELECT t.id
+             FROM tasks t
+             JOIN leases l ON l.holder_task_id = t.id
+             WHERE t.id = $1
+               AND t.session_id = $2
+               AND t.state = 'pending'
+               AND t.ended_at IS NULL
+               AND t.a2a_task_id IS NULL
+               AND (
+                   t.backend_handle IS NULL
+                   OR (
+                       COALESCE((t.backend_handle->>'durable_resume_pending')::boolean, false) = false
+                       AND (
+                           NOT (t.backend_handle ? 'message')
+                           OR jsonb_typeof(t.backend_handle->'message') = 'null'
+                       )
+                   )
+               )
+               AND l.scope_kind = 'group'
+               AND l.status = 'waiting'
+               AND l.begun_at IS NULL"
+        };
+        let waiting: Option<String> = sqlx::query_scalar(waiting_sql)
+            .bind(turn_id.as_str())
+            .bind(session.as_str())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if waiting.is_none() {
+            return Ok((false, false));
+        }
+        let has_active_or_resume: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM tasks
+                 WHERE session_id = $1
+                   AND (
+                       state IN ('admitted', 'starting', 'running', 'canceling')
+                       OR COALESCE((backend_handle->>'durable_resume_pending')::boolean, false) = true
+                   )
+             )",
+        )
+        .bind(session.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if has_active_or_resume || crate::session::jobs::pins_hot(&mut *tx, session).await? {
+            return Ok((false, false));
+        }
+        // Matches `history()`'s lineage query: any completed agent turn means
+        // Molecule wrote `/work/.daimyo/molecule/turns/<turn>.bin`, which must
+        // be durably saved before releasing the runner slot.
+        let has_completed_agent_turn: bool = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, forked_from, forked_at_turn,
+                        NULL::integer AS child_at_turn, 0 AS depth
+                 FROM sessions WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.forked_from, parent.forked_at_turn,
+                        lineage.forked_at_turn, lineage.depth + 1
+                 FROM sessions parent
+                 JOIN lineage ON parent.id = lineage.forked_from
+             )
+             SELECT EXISTS (
+                 SELECT 1
+                 FROM lineage
+                 JOIN tasks ON tasks.session_id = lineage.id
+                 WHERE tasks.superseded_at IS NULL
+                   AND tasks.state IN ('succeeded', 'needs_review')
+                   AND (lineage.child_at_turn IS NULL
+                        OR tasks.turn <= lineage.child_at_turn)
+             )",
+        )
+        .bind(session.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(saved) = durable_snapshot_saved
+            && has_completed_agent_turn
+            && !saved
+        {
+            return Ok((false, has_completed_agent_turn));
+        }
+        Ok((true, has_completed_agent_turn))
+    }
+
     /// Packs `/workspace` through the sidecar and records the new object (§11a.2).
     async fn snapshot(&mut self) -> Result<(), String> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
@@ -3913,6 +5056,7 @@ impl Guard {
         // Every set of the session is revoked now; none is left to supersede.
         self.grants_set = None;
         self.revoke_superseded_at = None;
+        self.sync_grants_to_compiled();
         cleaned
     }
 
@@ -4092,6 +5236,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         for turn in turns {
+            debug!(task_id = %turn.id, state = %turn.state, "queueing a turn the pod never accepted again");
             sqlx::query(
                 "UPDATE tasks SET state = 'pending', a2a_task_id = NULL, \
                  backend_handle = NULL, updated_at = now() \
@@ -4176,6 +5321,7 @@ impl Guard {
             self.fallback_steers(&turn.id, None).await?;
         }
         let resuming = self.prepare_resume().await?;
+        debug!(session = %self.row.id, resuming, "the session pod is gone");
         if !resuming {
             self.lose_inflight().await?;
         }
@@ -4260,6 +5406,7 @@ impl Guard {
         sessions::clear_eviction(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?;
+        Self::clear_capacity_wait_tx(&mut tx, &session).await?;
         // Hide the dying pod from live workspace requests after a warm;
         // the guard retains its private handle until teardown completes.
         if has_pod {
@@ -4414,6 +5561,7 @@ impl Guard {
             sessions::clear_eviction(&mut tx, &session)
                 .await
                 .map_err(|e| e.to_string())?;
+            Self::clear_capacity_wait_tx(&mut tx, &session).await?;
             if self.row.workspace_pvc.is_some() {
                 sessions::mark_workspace_pvc_detached(&mut tx, &session, Utc::now())
                     .await
@@ -4502,6 +5650,7 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         // A close that committed first ends the turns and logs the event.
         let ended = if moved {
+            Self::clear_capacity_wait_tx(&mut tx, &session).await?;
             // The closed event follows the turns it ends in the session log.
             let ended = end_open_turns(&mut tx, &session).await?;
             for job in crate::session::jobs::end_live(
@@ -4550,8 +5699,88 @@ impl Guard {
     /// lifetime and 8 h (X5). Nothing is persisted here: the caller records
     /// the expiry once the pod holds the set.
     async fn mint_set(&self) -> Result<(MintedSet, DateTime<Utc>), String> {
+        self.mint_set_for(None).await
+    }
+
+    /// The revision whose grants the live pod holds, with its bundle. It is
+    /// the pod revision until a live refresh installs a newer one.
+    async fn live_grants_revision(
+        &self,
+    ) -> Result<(RevisionId, Cow<'_, CompiledRevision>), String> {
+        if self.grants_revision == self.pod_revision {
+            return Ok((self.revision()?, Cow::Borrowed(&self.compiled)));
+        }
+        let mut conn = self
+            .deps
+            .store
+            .engine_conn()
+            .await
+            .map_err(|e| format!("opening connection to read live grant revision: {e}"))?;
+        let stored = revisions::get(
+            &mut conn,
+            &self.row.org_id,
+            &self.row.agent,
+            &self.grants_revision,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|rev| rev.ready && rev.retired_at.is_none())
+        .ok_or_else(|| {
+            format!(
+                "live grant revision {} of {} is not ready",
+                self.grants_revision, self.row.agent
+            )
+        })?;
+        let compiled: CompiledRevision =
+            serde_json::from_value(stored.compiled).map_err(|e| e.to_string())?;
+        if compiled.trust != self.compiled.trust {
+            return Err(format!(
+                "live grant revision {} changed agent trust class",
+                self.grants_revision
+            ));
+        }
+        if daimyo_types::grant_scope::effective_grant_digest(&compiled.grants) != self.grants_digest
+        {
+            return Err(format!(
+                "the pod's grants are newer than revision {}; waiting for a grant refresh",
+                self.grants_revision
+            ));
+        }
+        let revision = self
+            .grants_revision
+            .parse::<RevisionId>()
+            .map_err(|e| e.to_string())?;
+        Ok((revision, Cow::Owned(compiled)))
+    }
+
+    /// A turn's stored grants, held to what `live` grants. They were cut at
+    /// admission from the pod revision, which a live refresh leaves behind.
+    fn turn_grants_on(
+        &self,
+        live: &CompiledRevision,
+        turn: Vec<daimyo_types::crd::GrantSpec>,
+    ) -> Vec<daimyo_types::crd::GrantSpec> {
+        daimyo_types::grant_scope::rebase_grants(&self.compiled.grants, &live.grants, turn)
+    }
+
+    async fn mint_set_for(
+        &self,
+        refresh: Option<&GrantRefresh>,
+    ) -> Result<(MintedSet, DateTime<Utc>), String> {
         let expires = grant_expiry(self.row.expires_at, Utc::now());
-        let mut context = self.grant_context(expires)?;
+        let (target_revision, target_compiled) = match refresh {
+            Some(refresh) => (
+                refresh
+                    .revision
+                    .parse::<RevisionId>()
+                    .map_err(|e| e.to_string())?,
+                Cow::Borrowed(&refresh.compiled),
+            ),
+            None => self.live_grants_revision().await?,
+        };
+        let target_compiled: &CompiledRevision = &target_compiled;
+        let mut context =
+            self.grant_context_for(expires, target_revision.clone(), target_compiled)?;
         if let Some(swarm_id_str) = self.row.swarm_id.as_deref()
             && let Ok(swarm_id) = daimyo_types::ids::SwarmId::new(swarm_id_str)
             && let Ok(mut conn) = self.deps.store.engine_conn().await
@@ -4588,24 +5817,32 @@ impl Guard {
         // chain names them: the file read rule (§11c.2) walks it to the
         // caller the session was opened by.
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
-        let grant_state =
-            {
-                let mut conn =
-                    self.deps.store.engine_conn().await.map_err(|e| {
-                        format!("opening connection to read session grant state: {e}")
-                    })?;
-                daimyo_config::egress::check_placement(
-                    &mut conn,
-                    &self.row.org_id,
-                    &self.row.agent,
-                    &self.row.revision,
-                    &self.compiled,
-                )
-                .await?;
-                daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+        let (grant_state, turn_grant_state) = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| format!("opening connection to read session grant state: {e}"))?;
+            daimyo_config::egress::check_placement(
+                &mut conn,
+                &self.row.org_id,
+                &self.row.agent,
+                target_revision.as_str(),
+                target_compiled,
+            )
+            .await?;
+            let session_gs = daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+                .await
+                .map_err(|e| format!("reading session grant state: {e}"))?;
+            let turn_gs = match self.active_turn.as_ref() {
+                Some(task_id) => daimyo_store::grant_state::get_task(&mut conn, task_id)
                     .await
-                    .map_err(|e| format!("reading session grant state: {e}"))?
+                    .map_err(|e| format!("reading active turn grant state: {e}"))?,
+                None => None,
             };
+            (session_gs, turn_gs)
+        };
         if grant_state
             .as_ref()
             .is_some_and(|state| state.grant_revoked_epoch.is_some())
@@ -4615,13 +5852,39 @@ impl Guard {
                     .to_owned(),
             );
         }
-        let effective_grants = grant_state.and_then(|state| state.effective_grants);
-        let grants = effective_grants
+        if turn_grant_state
+            .as_ref()
+            .is_some_and(|state| state.grant_revoked_epoch.is_some())
+        {
+            return Err(
+                "active turn grants have been revoked; refusing to renew credentials".to_owned(),
+            );
+        }
+        let session_effective = grant_state.and_then(|state| state.effective_grants);
+        if refresh.is_some() && session_effective.is_some() {
+            return Err(
+                "session grants are narrowed; refusing to refresh from a newer revision".to_owned(),
+            );
+        }
+        let session_grants = session_effective
             .as_deref()
-            .unwrap_or(self.compiled.grants.as_slice());
+            .unwrap_or(target_compiled.grants.as_slice());
+        let turn_effective = turn_grant_state
+            .and_then(|state| state.effective_grants)
+            .map(|grants| self.turn_grants_on(target_compiled, grants));
+        let grants = match turn_effective.as_deref() {
+            Some(turn_grants)
+                if self.turn_scoped_grants
+                    || has_gateway_model(session_grants)
+                    || has_gateway_model(turn_grants) =>
+            {
+                turn_grants
+            }
+            _ => session_grants,
+        };
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
-        let set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
+        let mut set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
             // A renewal must only read the live Secret; reserving a replacement
             // would invalidate the current bound token before minting succeeds.
             let binding = if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
@@ -4659,49 +5922,163 @@ impl Guard {
                 .await
         }
         .map_err(|e| e.to_string())?;
+        if has_gateway_model(session_grants) || has_gateway_model(grants) {
+            set.file.effective_grant_digest =
+                Some(daimyo_types::grant_scope::effective_grant_digest(grants));
+        }
         Ok((set, expires))
     }
 
+    fn sync_grants_to_compiled(&mut self) {
+        self.grants_revision = self.pod_revision.clone();
+        self.grants_checked_revision = self.pod_revision.clone();
+        self.grants_digest =
+            daimyo_types::grant_scope::effective_grant_digest(&self.compiled.grants);
+    }
+
+    /// Checks whether the Agent CR's current ready revision (or an upgraded
+    /// `self.row.revision`) carries a different grant set than the live pod.
+    /// Never widens explicitly narrowed (`effective_grants.is_some()`) or
+    /// revoked sessions, never downgrades canary sessions to `stable`, and
+    /// never crosses a trust-class boundary.
+    async fn grant_refresh_target(&mut self) -> Result<Option<GrantRefresh>, String> {
+        if self.row.pod_handle.is_none() {
+            return Ok(None);
+        }
+        let sess_id = self.session()?;
+        let mut conn = self
+            .deps
+            .store
+            .engine_conn()
+            .await
+            .map_err(|e| format!("DB unavailable while checking updated agent grants: {e}"))?;
+        let Some(state) = daimyo_store::grant_state::get_session(&mut conn, &sess_id)
+            .await
+            .map_err(|e| format!("reading session grant_state while checking updates: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if state.grant_revoked_epoch.is_some() || state.effective_grants.is_some() {
+            return Ok(None);
+        }
+        let stable = if self.row.revision != self.pod_revision {
+            None
+        } else {
+            daimyo_store::endpoints::get(&mut conn, &self.row.org_id, &self.row.agent, "stable")
+                .await
+                .map_err(|e| format!("reading stable endpoint for grant refresh: {e}"))?
+        };
+        let stable_ref = stable
+            .as_ref()
+            .map(|row| (row.revision.as_str(), row.canary_revision.as_deref()));
+        let Some(candidate) =
+            grant_candidate_revision(&self.row.revision, &self.pod_revision, stable_ref)
+        else {
+            return Ok(None);
+        };
+        if candidate == self.grants_checked_revision {
+            return Ok(None);
+        }
+        let Some(stored) = revisions::get(&mut conn, &self.row.org_id, &self.row.agent, &candidate)
+            .await
+            .map_err(|e| format!("reading revision {candidate} for grant refresh: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if !stored.ready || stored.retired_at.is_some() {
+            return Ok(None);
+        }
+        let compiled: CompiledRevision = serde_json::from_value(stored.compiled)
+            .map_err(|e| format!("parsing revision {candidate} for grant refresh: {e}"))?;
+        if compiled.trust != self.compiled.trust {
+            warn!(
+                session = %self.row.id,
+                revision = %candidate,
+                "skipping live grant refresh across agent trust class change"
+            );
+            self.grants_checked_revision = candidate;
+            return Ok(None);
+        }
+        let digest = daimyo_types::grant_scope::effective_grant_digest(&compiled.grants);
+        if digest == self.grants_digest {
+            self.grants_revision.clone_from(&candidate);
+            self.grants_checked_revision = candidate;
+            return Ok(None);
+        }
+        Ok(Some(GrantRefresh {
+            revision: candidate,
+            compiled,
+            digest,
+        }))
+    }
+
     /// Applies mirrored Org policies to idle sessions and active turns alike.
-    async fn refresh_tool_policies(&mut self) {
-        if !self
-            .policy_refresh_after
-            .is_some_and(|at| Instant::now() < at)
-            && let Some(handle) = self.row.pod_handle.clone().map(Handle)
-        {
-            self.policy_refresh_after = Some(Instant::now() + self.deps.cfg.lease_renew);
-            match self.grant_context(self.row.expires_at) {
-                Ok(context) => {
-                    if let Err(err) = self.deps.refresh_tool_policies(&handle, &context).await {
-                        warn!(session = %self.row.id, error = %err, "refreshing the session's tool policies failed");
-                    }
+    async fn refresh_tool_policies_now(&mut self) {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return;
+        };
+        let context = self
+            .live_grants_revision()
+            .await
+            .and_then(|(revision, live)| {
+                self.grant_context_for(self.row.expires_at, revision, &live)
+            });
+        match context {
+            Ok(context) => {
+                if let Err(err) = self.deps.refresh_tool_policies(&handle, &context).await {
+                    warn!(session = %self.row.id, error = %err, "refreshing the session's tool policies failed");
                 }
-                Err(err) => {
-                    warn!(session = %self.row.id, error = %err, "building the session's policy context failed")
-                }
+            }
+            Err(err) => {
+                warn!(session = %self.row.id, error = %err, "building the session's policy context failed")
             }
         }
     }
 
-    /// Keeps the pod's grants current (X5): refreshes mirrored Org policies,
-    /// revokes the sets a renewal replaced once their handoff has passed, and
-    /// renews when [`renewal_due`] says so. Runs for idle sessions and active
-    /// turns alike; a failed renewal waits [`RENEW_RETRY`] without aborting a
-    /// running turn.
+    /// Keeps the pod's grants current (X5): refreshes mirrored Org policies
+    /// and updated Agent CR grant sets on the lease heartbeat, revokes the
+    /// sets a renewal replaced once their handoff has passed, and renews when
+    /// [`renewal_due`] says so. Runs for idle sessions and active turns alike;
+    /// a failed renewal waits [`RENEW_RETRY`] without aborting a running turn.
     async fn maintain_grants(&mut self) {
-        self.refresh_tool_policies().await;
+        let check_updates = !self
+            .policy_refresh_after
+            .is_some_and(|at| Instant::now() < at)
+            && self.row.pod_handle.is_some();
+        if check_updates {
+            self.policy_refresh_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+        }
         if self
             .revoke_superseded_at
             .is_some_and(|at| Instant::now() >= at)
         {
             self.revoke_superseded().await;
         }
-        if !renewal_due(self.row.grants_expires_at, self.row.expires_at, Utc::now())
-            || self.renew_after.is_some_and(|at| Instant::now() < at)
-        {
+        let mut backoff = self.renew_after.is_some_and(|at| Instant::now() < at);
+        let refresh = if check_updates && !backoff {
+            match self.grant_refresh_target().await {
+                Ok(target) => target,
+                Err(err) => {
+                    warn!(session = %self.row.id, error = %err, "checking for updated agent grants failed");
+                    self.renew_after = Some(Instant::now() + RENEW_RETRY);
+                    backoff = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if check_updates && refresh.is_none() {
+            self.refresh_tool_policies_now().await;
+        }
+        if backoff {
             return;
         }
-        match self.renew_grants().await {
+        let due = renewal_due(self.row.grants_expires_at, self.row.expires_at, Utc::now());
+        if refresh.is_none() && !due {
+            return;
+        }
+        match self.renew_grants(refresh).await {
             Ok(()) => self.renew_after = None,
             Err(err) => {
                 warn!(session = %self.row.id, error = %err, "renewing the session's grants failed");
@@ -4772,13 +6149,13 @@ impl Guard {
         res
     }
 
-    async fn renew_grants(&mut self) -> Result<(), String> {
+    async fn renew_grants(&mut self, refresh: Option<GrantRefresh>) -> Result<(), String> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(());
         };
         let workload = self.grants_workload()?;
         let sess_id = self.session()?;
-        let revoked_now = {
+        let pre_state = {
             let mut conn = self
                 .deps
                 .store
@@ -4788,9 +6165,18 @@ impl Guard {
             daimyo_store::grant_state::get_session(&mut conn, &sess_id)
                 .await
                 .map_err(|e| format!("reading session grant_state before renewal failed: {e}"))?
-                .is_none_or(|s| s.grant_revoked_epoch.is_some())
         };
-        if revoked_now {
+        if pre_state
+            .as_ref()
+            .is_none_or(|s| s.grant_revoked_epoch.is_some())
+        {
+            return Ok(());
+        }
+        if refresh.is_some()
+            && pre_state
+                .as_ref()
+                .is_some_and(|s| s.effective_grants.is_some())
+        {
             return Ok(());
         }
         let live = self
@@ -4802,7 +6188,7 @@ impl Guard {
         if live.revoked {
             return Ok(());
         }
-        let (mut set, expires) = self.mint_set().await?;
+        let (mut set, expires) = self.mint_set_for(refresh.as_ref()).await?;
         set.file.journal = live.journal;
         set.file.memory = live.memory;
         if let Err(err) = self.deps.backend.replace_grants(&handle, &set.file).await {
@@ -4830,19 +6216,40 @@ impl Guard {
             ));
         }
         // Post-install check under transaction-scoped `FOR UPDATE` row lock (R3 G2).
-        let revoked_after = {
+        let (revoked_after, narrowed_after) = {
             let mut tx = self
                 .deps
                 .store
                 .engine_tx()
                 .await
                 .map_err(|e| format!("DB unavailable after grant renewal: {e}"))?;
-            let r = daimyo_store::grant_state::get_session_for_update(&mut tx, &sess_id)
+            let state = daimyo_store::grant_state::get_session_for_update(&mut tx, &sess_id)
                 .await
-                .map_err(|e| format!("session grant_state post-renewal check failed: {e}"))?
+                .map_err(|e| format!("session grant_state post-renewal check failed: {e}"))?;
+            let revoked = state
+                .as_ref()
                 .is_none_or(|s| s.grant_revoked_epoch.is_some());
-            let _ = tx.commit().await;
-            r
+            let narrowed =
+                refresh.is_some() && state.as_ref().is_some_and(|s| s.effective_grants.is_some());
+            if !revoked && !narrowed {
+                sessions::set_grants_expires_at(&mut tx, &sess_id, Some(expires))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ =
+                    daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &sess_id).await;
+                if let Some(ref r) = refresh {
+                    daimyo_store::grant_state::set_session_live_grants(
+                        &mut tx,
+                        &sess_id,
+                        &r.revision,
+                        &r.digest,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+            (revoked, narrowed)
         };
         if revoked_after {
             let empty = daimyo_types::grants::GrantsFile::revoked(workload.clone());
@@ -4863,21 +6270,27 @@ impl Guard {
             }
             return Ok(());
         }
+        if narrowed_after {
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ = self
+                    .deps
+                    .broker
+                    .revoke_set(&mut conn, &workload, &set.id)
+                    .await;
+            }
+            return Err("session grants were narrowed during refresh".to_owned());
+        }
         self.grants_set = Some(set.id);
         self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let sess_id = self.session()?;
-        sessions::set_grants_expires_at(&mut tx, &sess_id, Some(expires))
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &sess_id).await;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        if self.active_turn.is_none() {
+            self.turn_scoped_grants = false;
+        }
         self.row.grants_expires_at = Some(expires);
+        if let Some(r) = refresh {
+            self.grants_revision = r.revision.clone();
+            self.grants_checked_revision = r.revision;
+            self.grants_digest = r.digest;
+        }
         Ok(())
     }
 
@@ -5077,6 +6490,18 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|error| error.to_string())?;
+        // Serialize admission with :upgrade, taking the session before the task
+        // as close and interrupt do. The loop's snapshot predates turn selection.
+        let can_admit: bool = sqlx::query_scalar(
+            "SELECT state = 'hot' AND lease_owner IS NOT DISTINCT FROM $2 AND revision = $3 \
+             FROM sessions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(&self.row.id)
+        .bind(&self.deps.cfg.replica_id)
+        .bind(&self.pod_revision)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
         let Some(current) = tasks::get_for_update(&mut tx, &task)
             .await
             .map_err(|error| error.to_string())?
@@ -5088,40 +6513,103 @@ impl Guard {
         }
         self.check_lease()?;
         // A parent's cascade can commit before its post-commit settlement.
-        // Decide cancellation under the turn lock before admitting/delivering it.
+        // Decide cancellation and hard-deadline expiry under the turn lock
+        // before admitting/delivering it.
         let canceled = tasks::cancel_requested(&mut tx, &task)
             .await
             .map_err(|error| error.to_string())?;
-        let input = if canceled {
-            TaskInput::Cancel { deadline: false }
-        } else {
-            TaskInput::Admit
-        };
-        let message = if canceled {
-            tasks::cancel_message(&mut tx, &task)
+        if canceled {
+            let message = tasks::cancel_message(&mut tx, &task)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (to, reason) =
+                next_state(TaskState::Pending, TaskInput::Cancel { deadline: false })
+                    .map_err(|error| error.to_string())?;
+            let mut event = events.state(to, reason);
+            if let Some(message) = &message {
+                event.data["message"] = json!(message);
+            }
+            let transitioned = match tasks::transition(
+                &mut tx,
+                &task,
+                TaskState::Pending,
+                to,
+                reason,
+                TaskPatch {
+                    ended: true,
+                    failure_reason: reason,
+                    failure_message: message,
+                    ..TaskPatch::default()
+                },
+                event,
+                &events.state_subject(),
+            )
+            .await
+            {
+                Ok(transitioned) => transitioned,
+                Err(daimyo_store::StoreError::StaleState) => return Ok(false),
+                Err(error) => return Err(error.to_string()),
+            };
+            self.check_lease()?;
+            tx.commit().await.map_err(|error| error.to_string())?;
+            crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls)
+                .await;
+            turn.state = to;
+            self.settle_terminal(&task).await;
+            return Ok(false);
+        }
+        if let Some(expired_deadline) =
+            lease_groups::session_turn_expired_before_start(&mut tx, &task)
                 .await
                 .map_err(|error| error.to_string())?
-        } else {
-            None
-        };
-        let (to, reason) =
-            next_state(TaskState::Pending, input).map_err(|error| error.to_string())?;
-        let mut event = events.state(to, reason);
-        if let Some(message) = &message {
-            event.data["message"] = json!(message);
+        {
+            return self
+                .timeout_locked_pending_turn(
+                    tx,
+                    turn,
+                    &task,
+                    events,
+                    expired_deadline,
+                    "the task's deadline passed before the turn could start",
+                )
+                .await
+                .map(|_| false);
         }
+        if !can_admit {
+            // Leave it pending. The next pass reloads the session and cycles
+            // a stale pod. Cancellation and expiry settle even before pod launch.
+            return Ok(false);
+        }
+        let Some((effective_deadline, db_now)) =
+            lease_groups::start_session_turn_clock(&mut tx, &task)
+                .await
+                .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        if effective_deadline <= db_now {
+            return self
+                .timeout_locked_pending_turn(
+                    tx,
+                    turn,
+                    &task,
+                    events,
+                    effective_deadline,
+                    "the task's deadline passed before the turn could start",
+                )
+                .await
+                .map(|_| false);
+        }
+        let (to, reason) =
+            next_state(TaskState::Pending, TaskInput::Admit).map_err(|error| error.to_string())?;
+        let event = events.state(to, reason);
         let transitioned = match tasks::transition(
             &mut tx,
             &task,
             TaskState::Pending,
             to,
             reason,
-            TaskPatch {
-                ended: canceled,
-                failure_reason: reason,
-                failure_message: message,
-                ..TaskPatch::default()
-            },
+            TaskPatch::default(),
             event,
             &events.state_subject(),
         )
@@ -5135,10 +6623,8 @@ impl Guard {
         tx.commit().await.map_err(|error| error.to_string())?;
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
-        if canceled {
-            self.settle_terminal(&task).await;
-        }
-        Ok(!canceled)
+        turn.deadline = effective_deadline;
+        Ok(true)
     }
 
     /// All failure edges commit together: adoption must never see a half-failed turn.
@@ -5589,11 +7075,12 @@ impl Guard {
             || self.row.swarm_id.is_some()
     }
 
-    /// The mint identity naming the session, which is what the grants are
-    /// minted for. The pod serves the session rather than one turn, so the
-    /// workload is the session itself and its `<self>` is the session's
-    /// `sessions/<id>/` too (§11c.2).
-    fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<MintContext, String> {
+    fn grant_context_for(
+        &self,
+        deadline: chrono::DateTime<Utc>,
+        revision: RevisionId,
+        compiled: &CompiledRevision,
+    ) -> Result<MintContext, String> {
         let session = self.session()?;
         let swarm = match (&self.row.swarm_id, &self.row.swarm_alias) {
             (Some(id), Some(alias)) => daimyo_types::ids::SwarmId::new(id).ok().map(|id| {
@@ -5610,7 +7097,7 @@ impl Guard {
             org: self.org()?,
             project: self.project()?,
             agent: self.agent()?,
-            revision: self.revision()?,
+            revision,
             deadline,
             trigger: daimyo_types::task::TriggerInfo::new(
                 daimyo_types::task::TriggerKind::Api,
@@ -5619,7 +7106,7 @@ impl Guard {
             session: Some(session),
             effective_model: None,
             narrowed_models: None,
-            model_fallbacks: self.compiled.harness_model_fallbacks(None, None),
+            model_fallbacks: compiled.harness_model_fallbacks(None, None),
             swarm,
             model_budget_cap_usd: self.row.swarm_turn_budget_usd,
             shared_user: None,
@@ -5666,7 +7153,9 @@ impl Guard {
         }
         if row.revision != self.pod_revision && self.row.pod_handle.is_none() {
             self.compiled = load_compiled(&mut tx, &row).await?;
+            drop(tx);
             self.pod_revision = row.revision.clone();
+            self.sync_grants_to_compiled();
         }
         self.row = row;
         Ok(())
@@ -5765,6 +7254,38 @@ impl Guard {
             .parse()
             .map_err(|e: daimyo_types::ids::IdError| e.to_string())
     }
+}
+
+/// A newer ready revision whose grants should be pushed to the live session.
+struct GrantRefresh {
+    revision: String,
+    compiled: CompiledRevision,
+    digest: String,
+}
+
+/// Selects which revision (if any) a live session should inspect for updated
+/// grants. An explicit session upgrade (`row_revision != pod_revision`)
+/// always wins; otherwise follow the agent's `stable` endpoint unless the
+/// session is running on a distinct canary revision.
+fn grant_candidate_revision(
+    row_revision: &str,
+    pod_revision: &str,
+    stable_endpoint: Option<(&str, Option<&str>)>,
+) -> Option<String> {
+    if row_revision != pod_revision {
+        return Some(row_revision.to_owned());
+    }
+    let (stable, canary) = stable_endpoint?;
+    if canary == Some(row_revision) && stable != row_revision {
+        return None;
+    }
+    Some(stable.to_owned())
+}
+
+fn has_gateway_model(grants: &[daimyo_types::crd::GrantSpec]) -> bool {
+    grants
+        .iter()
+        .any(|g| g.model.as_ref().is_some_and(|m| m.gateway))
 }
 
 /// The grant expiry: the session's lifetime, but never more than 8 h out (X5).
@@ -6327,7 +7848,12 @@ async fn record_workspace(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let watermark = position.map(|position| json!({"workspace": key, "position": position}));
+    let watermark = position
+        .map(|position| {
+            daimyo_store::jsonb::encode(&json!({"workspace": key, "position": position}))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
     sqlx::query("UPDATE sessions SET workspace_journal_position = $2 WHERE id = $1")
         .bind(session.as_str())
         .bind(watermark)
@@ -6750,12 +8276,15 @@ mod tests {
 
     #[test]
     fn the_retry_backoff_doubles_up_to_its_cap() {
-        let base = Duration::from_secs(1);
-        assert_eq!(retry_backoff(base, 1), base);
-        assert_eq!(retry_backoff(base, 2), Duration::from_secs(2));
-        assert_eq!(retry_backoff(base, 4), Duration::from_secs(8));
-        assert_eq!(retry_backoff(base, 30), RETRY_BACKOFF_CAP);
-        assert_eq!(retry_backoff(base, u32::MAX), RETRY_BACKOFF_CAP);
+        let short = Duration::from_millis(20);
+        assert_eq!(retry_backoff(short, 1), short);
+        assert_eq!(retry_backoff(short, 2), short * 2);
+        let slow = Duration::from_secs(60);
+        assert_eq!(retry_backoff(slow, 1), Duration::from_millis(250));
+        assert_eq!(retry_backoff(slow, 2), Duration::from_millis(500));
+        assert_eq!(retry_backoff(slow, 4), Duration::from_secs(2));
+        assert_eq!(retry_backoff(slow, 30), RETRY_BACKOFF_CAP);
+        assert_eq!(retry_backoff(slow, u32::MAX), RETRY_BACKOFF_CAP);
     }
 
     #[test]
@@ -6835,6 +8364,27 @@ mod tests {
     fn a_session_without_grants_has_nothing_to_renew() {
         let now = Utc::now();
         assert!(!renewal_due(None, now + Span::hours(1), now));
+    }
+
+    #[test]
+    fn grant_candidate_revision_prefers_upgrade_and_skips_canary_downgrade() {
+        // Explicit session upgrade wins over stable endpoint.
+        assert_eq!(
+            super::grant_candidate_revision("r-3", "r-1", Some(("r-2", None))).as_deref(),
+            Some("r-3")
+        );
+        // Live session on stable picks up Agent CR update moving stable to r-2.
+        assert_eq!(
+            super::grant_candidate_revision("r-1", "r-1", Some(("r-2", None))).as_deref(),
+            Some("r-2")
+        );
+        // Session on a distinct canary revision is not downgraded to stable.
+        assert_eq!(
+            super::grant_candidate_revision("r-2", "r-2", Some(("r-1", Some("r-2")))),
+            None
+        );
+        // Missing stable endpoint leaves the session untouched.
+        assert_eq!(super::grant_candidate_revision("r-1", "r-1", None), None);
     }
 
     #[test]

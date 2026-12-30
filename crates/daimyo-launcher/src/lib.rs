@@ -28,7 +28,7 @@ pub use kata::{
 pub use manifest::{BOOTSTRAP_CONTAINER, INSTALL_NIX_CONTAINER, SIDECAR_BIN, max_storage_quantity};
 pub use molecule::{
     ExecOutput, MOLECULE_RUNTIME, MoleculeBackend, MoleculeHandle, MoleculeRunners, RunInfo,
-    RunnerEntry, RunnerEntryKind, RunnerError, RunnerHealth,
+    RunnerEntry, RunnerEntryKind, RunnerError, RunnerHealth, SCOPED_GIT_WRITES_CAPABILITY,
 };
 pub use routed::RoutedBackend;
 pub use spec::{

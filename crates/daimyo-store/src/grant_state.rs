@@ -10,6 +10,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// Durable revocation/drain state of a workload's grants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +70,7 @@ pub async fn set_task_grants(
     effective_grants: Option<&[GrantSpec]>,
     effective_digest: &str,
 ) -> Result<()> {
-    let grants_json =
-        effective_grants.map(|g| serde_json::to_value(g).expect("GrantSpec serializes"));
+    let grants_json = effective_grants.map(jsonb::encode).transpose()?;
     sqlx::query(
         r#"
         UPDATE tasks
@@ -93,8 +93,7 @@ pub async fn set_session_grants(
     effective_grants: Option<&[GrantSpec]>,
     effective_digest: &str,
 ) -> Result<()> {
-    let grants_json =
-        effective_grants.map(|g| serde_json::to_value(g).expect("GrantSpec serializes"));
+    let grants_json = effective_grants.map(jsonb::encode).transpose()?;
     sqlx::query(
         r#"
         UPDATE sessions
@@ -105,6 +104,29 @@ pub async fn set_session_grants(
     .bind(session_id.as_str())
     .bind(grants_json)
     .bind(effective_digest)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records a live refresh: the session's pod now holds the whole grant set of
+/// `revision`. The database forgets the revision when the pod changes.
+pub async fn set_session_live_grants(
+    conn: &mut PgConnection,
+    session_id: &SessionId,
+    revision: &str,
+    digest: &str,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE sessions
+        SET grants_revision = $2, effective_grant_digest = $3
+        WHERE id = $1 AND effective_grants IS NULL
+        "#,
+    )
+    .bind(session_id.as_str())
+    .bind(revision)
+    .bind(digest)
     .execute(conn)
     .await?;
     Ok(())

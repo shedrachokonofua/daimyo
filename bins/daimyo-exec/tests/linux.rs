@@ -693,3 +693,51 @@ mod target_ops {
         assert_eq!(fs::read_to_string(work.join("app/a")).unwrap(), "x");
     }
 }
+
+#[test]
+fn marker_precedes_all_slot_access_and_is_not_member_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join(".daimyo-slot");
+    let work = dir.path().join("work");
+    let run = |mode: &str| {
+        let mut cmd = Command::new(BIN);
+        cmd.arg(mode)
+            .arg(&marker)
+            .arg(r#"{"sandbox":"x","slot":0,"binding":7}"#);
+        cmd
+    };
+    for value in [None, Some(r#"{"sandbox":"x","slot":0,"binding":8}"#)] {
+        if let Some(v) = value {
+            fs::write(&marker, v).unwrap();
+        }
+        for op in [
+            "shell",
+            "op",
+            "target",
+            "start-job",
+            "read-job",
+            "stop-job",
+            "archive",
+        ] {
+            assert_eq!(
+                run("check-slot")
+                    .args([op, "--work"])
+                    .arg(&work)
+                    .status()
+                    .unwrap()
+                    .code(),
+                Some(daimyo_exec::marker::LOST)
+            );
+            assert!(!work.exists());
+        }
+    }
+    assert!(run("mark-slot").status().unwrap().success());
+    assert!(run("check-slot").status().unwrap().success());
+    if daimyo_exec::landlock_abi().is_none() {
+        eprintln!("no Landlock");
+        return;
+    }
+    let status=run("check-slot").args(["shell","--work"]).arg(&work).args(["--", "touch mine || exit 1; echo bad > ../.daimyo-slot && exit 2; mv mine ../.daimyo-slot && exit 3; rm ../.daimyo-slot && exit 4; exit 0"]).status().unwrap();
+    assert!(status.success());
+    assert!(run("check-slot").status().unwrap().success());
+}

@@ -6,6 +6,8 @@
 //! hosts, so a decision or a journal is the same whichever runtime made it.
 #![warn(missing_docs)]
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 pub mod agents;
 pub mod answer;
 pub mod approval;
@@ -90,4 +92,14 @@ mod tunnel_tests;
 /// early initializer already installed it.
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// Up to `max` of jitter, from the clock: enough to spread retries.
+fn jitter(max: Duration) -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let max_nanos = max.as_nanos().max(1);
+    Duration::from_nanos((u128::from(nanos) % max_nanos) as u64)
 }

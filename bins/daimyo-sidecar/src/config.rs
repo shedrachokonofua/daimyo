@@ -128,6 +128,9 @@ pub enum PathRule {
         expected_old_sha: Option<String>,
         /// Require fast-forward updates on the scoped ref.
         fast_forward_only: bool,
+        /// Whether Git push options (`push-options` capability on
+        /// `git-receive-pack`) are allowed.
+        allow_push_options: bool,
     },
     /// Only `/<grant-name>/<prefix>…`, forwarded with the `/<grant-name>` stripped.
     Http {
@@ -160,6 +163,7 @@ impl PartialEq for PathRule {
                     refs,
                     expected_old_sha,
                     fast_forward_only,
+                    allow_push_options,
                 },
                 Self::Git {
                     pattern: other_pattern,
@@ -167,6 +171,7 @@ impl PartialEq for PathRule {
                     refs: other_refs,
                     expected_old_sha: other_expected_old_sha,
                     fast_forward_only: other_ff,
+                    allow_push_options: other_allow_push_options,
                 },
             ) => {
                 pattern == other_pattern
@@ -174,6 +179,7 @@ impl PartialEq for PathRule {
                     && refs == other_refs
                     && expected_old_sha == other_expected_old_sha
                     && fast_forward_only == other_ff
+                    && allow_push_options == other_allow_push_options
             }
             (
                 Self::Http { name, prefixes },
@@ -332,6 +338,11 @@ pub struct ProxyRoute {
     pub files: Vec<McpFileRule>,
     /// Ordered fallback aliases per requested model alias for the model proxy.
     pub fallbacks: std::collections::BTreeMap<String, Vec<String>>,
+    /// The upstream is a model gateway: make one request per logical model call,
+    /// skip local fallback and cooldown, and fail interrupted SSE streams.
+    pub gateway: bool,
+    /// Effective model allowlist enforced on gateway POST requests.
+    pub models: Vec<String>,
 }
 
 /// One loopback listener and the grants it serves.
@@ -430,6 +441,28 @@ impl SidecarConfig {
 
     /// Builds the routes of `grants`, recording the file they came from.
     fn plan(path: Option<PathBuf>, grants: GrantsFile) -> Result<Self, Error> {
+        let mut model_grants = 0usize;
+        let mut any_gateway_model = false;
+        for grant in &grants.grants {
+            if let IssuedGrant::Model { gateway, .. } = grant {
+                model_grants += 1;
+                any_gateway_model |= *gateway;
+            }
+        }
+        if model_grants > 1 && any_gateway_model {
+            let names: Vec<&str> = grants
+                .grants
+                .iter()
+                .filter_map(|grant| match grant {
+                    IssuedGrant::Model { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            return Err(Error::AmbiguousModelGrants(format!(
+                "cannot combine multiple model grants when any uses gateway mode ({})",
+                names.join(", ")
+            )));
+        }
         let mut routes: Vec<ProxyRoute> = Vec::with_capacity(grants.grants.len());
         for grant in &grants.grants {
             let route = match grant {
@@ -438,6 +471,8 @@ impl SidecarConfig {
                     upstream,
                     token,
                     fallbacks,
+                    gateway,
+                    models,
                 } => {
                     let mut route = route(
                         ports::MODEL,
@@ -448,6 +483,8 @@ impl SidecarConfig {
                         None,
                     )?;
                     route.fallbacks = fallbacks.clone();
+                    route.gateway = *gateway;
+                    route.models = models.clone();
                     route
                 }
                 IssuedGrant::DaimyoApi {
@@ -486,6 +523,7 @@ impl SidecarConfig {
                     refs,
                     expected_old_sha,
                     fast_forward_only,
+                    allow_push_options,
                 } => {
                     // Compile and admission validate the grant; a grants file
                     // that still carries a bad one serves no route.
@@ -495,6 +533,7 @@ impl SidecarConfig {
                         refs.as_deref(),
                         expected_old_sha.as_deref(),
                         *fast_forward_only,
+                        *allow_push_options,
                     ) {
                         Ok(rule) => rule,
                         Err(reason) => {
@@ -518,6 +557,7 @@ impl SidecarConfig {
                             refs: rule.refs,
                             expected_old_sha: rule.expected_old_sha,
                             fast_forward_only: rule.fast_forward_only,
+                            allow_push_options: rule.allow_push_options,
                         },
                         None,
                     )?
@@ -693,6 +733,8 @@ fn route(
         tools,
         files: Vec::new(),
         fallbacks: std::collections::BTreeMap::new(),
+        gateway: false,
+        models: Vec::new(),
     })
 }
 
@@ -760,6 +802,7 @@ mod tests {
             refs: None,
             expected_old_sha: None,
             fast_forward_only: false,
+            allow_push_options: true,
         }
     }
 
@@ -799,6 +842,8 @@ mod tests {
             upstream: "http://second.internal".parse().unwrap(),
             token: SecretString::new("other"),
             fallbacks: Default::default(),
+            gateway: false,
+            models: Vec::new(),
         });
         let config = SidecarConfig::from_grants(file).unwrap();
         assert_eq!(config.routes().count(), 1);
@@ -806,6 +851,44 @@ mod tests {
             route_on(&config, ports::MODEL).upstream,
             "http://second.internal/"
         );
+    }
+
+    #[test]
+    fn mixed_model_grants_with_gateway_are_rejected_in_both_orders() {
+        use daimyo_types::workload::Workload;
+
+        let litellm = |name: &str| IssuedGrant::Model {
+            name: name.into(),
+            upstream: "http://litellm.internal".parse().unwrap(),
+            token: SecretString::new("litellm-tok"),
+            fallbacks: Default::default(),
+            gateway: false,
+            models: Vec::new(),
+        };
+        let gateway = |name: &str| IssuedGrant::Model {
+            name: name.into(),
+            upstream: "http://gateway.internal/v1".parse().unwrap(),
+            token: SecretString::new("gw-tok"),
+            fallbacks: Default::default(),
+            gateway: true,
+            models: vec!["tier/strong".into()],
+        };
+        let cases = [
+            vec![gateway("gw"), litellm("legacy")],
+            vec![litellm("legacy"), gateway("gw")],
+            vec![gateway("gw-a"), gateway("gw-b")],
+        ];
+        for list in cases {
+            let file = GrantsFile::new(
+                Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+                list,
+            );
+            let err = SidecarConfig::from_grants(file).unwrap_err();
+            assert!(
+                matches!(err, Error::AmbiguousModelGrants(_)),
+                "expected AmbiguousModelGrants, got {err:?}"
+            );
+        }
     }
 
     /// A grants file with memory and, when `storage` is set, its credential.
@@ -1200,6 +1283,8 @@ mod tests {
             upstream: url::Url::parse("http://relative").unwrap(),
             token: SecretString::new("sekrit"),
             fallbacks: Default::default(),
+            gateway: false,
+            models: Vec::new(),
         };
         // `http://relative` is absolute; a scheme-relative URL cannot be a `url::Url`.
         assert!(SidecarConfig::from_grants(file).is_ok());

@@ -26,6 +26,13 @@ verify() {
     CI_COMMIT_BRANCH=$1 CI_COMMIT_TAG=$2 sh scripts/build-native-images.sh
     [ "$(wc -l < "$fixture/log")" -eq "$3" ]
     grep -F 'target=native-binaries' "$fixture/log" | grep -F 'DAIMYO_COOK=native' | grep -F "DAIMYO_GIT_SHA=$CI_COMMIT_SHA" | grep -Fq 'type=local,dest='
+    if [ "${CARGO_BUILD_JOBS+x}" ]; then
+        [ "$(grep -c 'build-arg:CARGO_BUILD_JOBS=' "$fixture/log")" -eq 1 ]
+        grep -F 'target=native-binaries' "$fixture/log" | grep -Fq -- "--opt build-arg:CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS "
+    elif grep -Fq 'build-arg:CARGO_BUILD_JOBS=' "$fixture/log"; then
+        echo 'unexpected job limit without a runner budget' >&2
+        exit 1
+    fi
     for pair in server:daimyo-server ctl:daimyoctl sidecar:daimyo-sidecar; do
         if [ "$3" -eq 3 ] && [ "$pair" = sidecar:daimyo-sidecar ]; then continue; fi
         target=${pair%:*}
@@ -37,8 +44,10 @@ verify() {
     done
 }
 
+unset CARGO_BUILD_JOBS
 verify main '' 4 main
-verify '' v1.0 4 v1.0
+CARGO_BUILD_JOBS=3 verify '' v1.0 4 v1.0
+export CARGO_BUILD_JOBS=1
 verify feature '' 3 ''
 : > "$fixture/log"
 if CI_COMMIT_BRANCH=main CI_COMMIT_TAG='' FAIL_TARGET=native-binaries sh scripts/build-native-images.sh; then

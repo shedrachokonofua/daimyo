@@ -43,6 +43,7 @@ pub use controller::{
     reconcile_agent, refresh_agent_schedules, remove_deleted, remove_deleted_with_uid,
     resync_deleted, waits_on_dependency, watcher_config,
 };
+pub use controller::{MoleculeGitSupport, NoMoleculeRunners};
 pub use forms::resolve_workflow_forms;
 pub use harness::{BUNDLE_FILES_KEY, HarnessImages, render_harness_offline};
 pub use platform::{

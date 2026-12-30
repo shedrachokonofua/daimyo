@@ -120,7 +120,7 @@ pub async fn insert(conn: &mut PgConnection, new: &NewStore<'_>) -> Result<bool>
     .bind(new.scope_kind)
     .bind(new.scope_id)
     .bind(new.owner)
-    .bind(new.spec)
+    .bind(crate::jsonb::value(new.spec)?.as_ref())
     .execute(conn)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -300,7 +300,7 @@ pub async fn attach(
     .bind(workload_id)
     .bind(store)
     .bind(access)
-    .bind(fields)
+    .bind(fields.map(crate::jsonb::texts).as_deref())
     .bind(upkeep)
     .bind(by)
     .execute(conn)
@@ -831,7 +831,8 @@ pub async fn write(
         .await?
         .filter(|s| s.state == "active")
         .ok_or(WriteError::Unavailable)?;
-    if let Some(request) = w.request_id {
+    let request_id = crate::jsonb::text_opt(w.request_id);
+    if let Some(request) = request_id.as_deref() {
         let receipt = sqlx::query(
             "SELECT digest, collection, id, version, event_id FROM state_receipts \
              WHERE org_id = $1 AND store = $2 AND principal = $3 AND request_id = $4",
@@ -995,6 +996,17 @@ pub async fn write(
             }
         }
     };
+    // Size the form the row stores: the next write's `prior_bytes` reads it back.
+    let data = match data {
+        Some(data) => {
+            let replaced = match crate::jsonb::value(&data)? {
+                std::borrow::Cow::Owned(replaced) => Some(replaced),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
+            Some(replaced.unwrap_or(data))
+        }
+        None => None,
+    };
     let bytes = match &data {
         Some(d) if store.kind == "state" => check_document(d)? as i64,
         Some(d) => check_value(d)? as i64,
@@ -1074,7 +1086,7 @@ pub async fn write(
     .bind(op_name)
     .bind(w.actor)
     .bind(w.task)
-    .bind(w.reason)
+    .bind(crate::jsonb::text_opt(w.reason).as_deref())
     .execute(&mut *conn)
     .await?;
     sqlx::query(
@@ -1088,7 +1100,7 @@ pub async fn write(
     .execute(&mut *conn)
     .await?;
     let event_id = ulid::Ulid::generate().to_string();
-    if let Some(request) = w.request_id {
+    if let Some(request) = request_id.as_deref() {
         sqlx::query(
             "INSERT INTO state_receipts (org_id, store, principal, request_id, digest, collection, id, \
              version, event_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -1322,9 +1334,17 @@ pub async fn query(
     after: Option<(&Value, &str)>,
     limit: i64,
 ) -> Result<Vec<Record>> {
-    let paths: Vec<String> = filters.iter().map(|f| f.path.clone()).collect();
+    // Compared with stored data, so in its stored form.
+    let paths: Vec<String> = filters
+        .iter()
+        .map(|f| crate::jsonb::text(&f.path).into_owned())
+        .collect();
     let ops: Vec<String> = filters.iter().map(|f| f.op.clone()).collect();
-    let values: Vec<Value> = filters.iter().map(|f| f.value.clone()).collect();
+    let values = filters
+        .iter()
+        .map(|f| crate::jsonb::value(&f.value).map(std::borrow::Cow::into_owned))
+        .collect::<Result<Vec<Value>>>()?;
+    let after_key = crate::jsonb::value_opt(after.map(|(v, _)| v))?;
     macro_rules! base {
         () => {
             "SELECT collection, id, version, owner, data, updated_at, expires_at, deleted_at, \
@@ -1365,8 +1385,8 @@ pub async fn query(
         .bind(&paths)
         .bind(&ops)
         .bind(&values)
-        .bind(sort)
-        .bind(after.map(|(v, _)| v.clone()))
+        .bind(crate::jsonb::text_opt(sort).as_deref())
+        .bind(after_key.as_deref())
         .bind(after.map(|(_, id)| id.to_owned()))
         .bind(limit)
         .fetch_all(conn)

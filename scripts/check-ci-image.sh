@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Match the path/NUL/digest/NUL content key in so/ci-templates/ci-image@1.
+# Match the input_paths and path/NUL/digest/NUL hash used by the CI image.
 set -euo pipefail
 key=$(
-    find deploy/ci -type f ! -path deploy/ci/image-lock | LC_ALL=C sort -u |
+    find deploy/ci rust-toolchain.toml -type f ! -path deploy/ci/image-lock | LC_ALL=C sort -u |
         while IFS= read -r file; do
             printf '%s\0' "$file"
             sha256sum "$file" | awk '{printf "%s", $1}'

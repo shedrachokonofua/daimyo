@@ -321,6 +321,11 @@ pub(crate) async fn close_host(
             }
         }
     }
+    // Any item still pending (for example an unhandled external/closing) will
+    // never be evaluated once the host closes.
+    machines::reject_pending(conn, &instance.id, "host closing")
+        .await
+        .map_err(unavailable)?;
     let mut extra = Outbox {
         seq: instance.journal_seq,
     };

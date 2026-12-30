@@ -37,7 +37,12 @@ image) still fails the start.
   minutes is given up, so it holds neither its place nor quota.
 - **Restart.** A start belongs to its database row. The replica running it
   marks `seen_at`; when that is 90 seconds old, the sweeper adopts the start
-  and goes on with the same pod.
+  and goes on with the same pod, creating it again if it is missing.
+- **Lost.** Only a recorded start decides that its own pod is lost, so the
+  loss check skips it, whatever it waits for. When the start has created the
+  pod and a later read finds it missing, the sandbox fails at once as
+  `the sandbox pod was lost (pod not found)`, and the next call may start
+  again. A node wait whose pending pod goes away creates it again.
 - **Lost wakes** cost at most one backstop interval.
 
 ## 2. A workspace is held for a turn

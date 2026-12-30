@@ -172,6 +172,12 @@ struct ScriptedInner {
     tasks: HashMap<String, (TaskState, Value)>,
     by_key: HashMap<String, String>,
     starts: Vec<String>,
+    /// Operations whose next start yields a failed task.
+    fail_next: Vec<String>,
+    /// Operations whose tasks stay running until the test ends them.
+    held: Vec<String>,
+    /// The failure reason a failed task recorded, by task id.
+    failures: HashMap<String, String>,
 }
 
 impl ScriptedLauncher {
@@ -185,8 +191,35 @@ impl ScriptedLauncher {
                 tasks: HashMap::new(),
                 by_key: HashMap::new(),
                 starts: Vec::new(),
+                fail_next: Vec::new(),
+                held: Vec::new(),
+                failures: HashMap::new(),
             }),
         })
+    }
+
+    /// The next start of `operation` yields a failed task.
+    fn fail_next(&self, operation: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.fail_next.push(operation.to_owned());
+    }
+
+    fn hold(&self, operation: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.held.push(operation.to_owned());
+    }
+
+    fn set_output(&self, operation: &str, output: Value) {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.outputs.insert(operation.to_owned(), output);
+    }
+
+    fn fail_with(&self, task: &str, message: &str) {
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.0 = TaskState::Failed;
+        }
+        inner.failures.insert(task.to_owned(), message.to_owned());
     }
 
     fn starts(self: &Arc<Self>) -> Vec<String> {
@@ -210,9 +243,15 @@ impl daimyo_workflow::TaskLauncher for ScriptedLauncher {
         let id = TaskId::generate();
         let key = format!("{}/{}", req.agent, req.operation);
         let output = inner.outputs.get(&key).cloned().unwrap_or(Value::Null);
-        inner
-            .tasks
-            .insert(id.to_string(), (TaskState::Succeeded, output));
+        let state = if let Some(at) = inner.fail_next.iter().position(|op| *op == key) {
+            inner.fail_next.remove(at);
+            TaskState::Failed
+        } else if inner.held.contains(&key) {
+            TaskState::Running
+        } else {
+            TaskState::Succeeded
+        };
+        inner.tasks.insert(id.to_string(), (state, output));
         inner
             .by_key
             .insert(req.idempotency_key.clone(), id.to_string());
@@ -231,7 +270,7 @@ impl daimyo_workflow::TaskLauncher for ScriptedLauncher {
         Ok(daimyo_workflow::TaskSnapshot {
             state: existing.0,
             value: Some(existing.1.clone()),
-            failure_message: None,
+            failure_message: inner.failures.get(task.as_str()).cloned(),
         })
     }
 
@@ -1414,4 +1453,243 @@ async fn a_plain_user_starts_and_cancels_only_its_own_run() {
         "a plain user runs an ad-hoc script, got {}",
         script.status()
     );
+}
+
+impl Fixture {
+    async fn mirror(&self, name: &str, mut spec: Value) {
+        spec["project"] = json!(PROJECT);
+        spec["input"] = json!({"schema": {"type": "object"}});
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        daimyo_store::workflows::upsert(&mut tx, self.org.as_str(), PROJECT, name, &spec, 1)
+            .await
+            .expect("the workflow is written");
+        tx.commit().await.expect("commit");
+    }
+
+    async fn start(&self, name: &str, input: Value) -> String {
+        let run = daimyo_workflow::WorkflowAdmission::new(
+            self.deps.clone(),
+            Arc::new(StoreAuthz::new(self.store.share())),
+        )
+        .start(
+            &Principal::User {
+                org: self.org.clone(),
+                id: "amir".to_owned(),
+                groups: Vec::new(),
+            },
+            daimyo_workflow::StartWorkflow {
+                org: self.org.clone(),
+                project: PROJECT.parse().unwrap(),
+                workflow: name.to_owned(),
+                input,
+                idempotency_key: None,
+                trigger: daimyo_types::task::TriggerInfo::new(
+                    daimyo_types::task::TriggerKind::Api,
+                    "user:amir",
+                ),
+            },
+        )
+        .await
+        .expect("the run starts");
+        run.id
+    }
+
+    /// The data of every queued step event of `run` at `path` in `state`, as
+    /// the engine queued them.
+    async fn step_events(&self, run: &str, path: &str, state: &str) -> Vec<Value> {
+        let mut tx = self.store.engine_tx().await.expect("tx");
+        daimyo_store::outbox::fetch_unpublished(&mut tx, 100)
+            .await
+            .expect("outbox")
+            .into_iter()
+            .map(|row| row.event["data"].clone())
+            .filter(|data| {
+                data["workflowRunId"] == run && data["stepPath"] == path && data["state"] == state
+            })
+            .collect()
+    }
+
+    /// Reads a relative API path as a run reader.
+    async fn read(&self, path: &str) -> Value {
+        let token = self.token("amir", &[]);
+        let response = self.call(request("GET", path, Some(&token), None)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.expect("body");
+        serde_json::from_slice(&body.to_bytes()).expect("the body is JSON")
+    }
+}
+
+/// The path an event's `outputRef` names.
+fn reference(event: &Value) -> &str {
+    event["outputRef"]["path"].as_str().expect("a reference")
+}
+
+#[tokio::test]
+async fn event_references_return_the_value_of_their_own_attempt() {
+    const STEP: &str = "fetch #1?&=%+";
+    let path = format!("steps.{STEP}");
+    let fixture = Fixture::new().await;
+    let big = json!({"complete": "\u{e9}\"\n".repeat(300_000)});
+    fixture.launcher.set_output("siege/big", big.clone());
+    fixture.launcher.fail_next("siege/big");
+    fixture
+        .mirror(
+            "attempts",
+            json!({"steps": [{
+                "id": STEP,
+                "agent": {"agent": "siege", "operation": "big", "input": "{}"},
+                "retry": {"maxAttempts": 2, "backoff": {"initial": "1s", "max": "1s"}}
+            }]}),
+        )
+        .await;
+    let run = fixture.start("attempts", json!({})).await;
+    fixture.advance(&run).await;
+    let failed = fixture.step_events(&run, &path, "failed").await;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["attempt"], 1);
+    let encoded: String = url::form_urlencoded::byte_serialize(path.as_bytes()).collect();
+    let first = format!("/v1/workflow-runs/{run}/steps/output?stepPath={encoded}&attempt=1");
+    let before = fixture.read(&first).await;
+    assert!(before["output"].is_null() && before["error"].is_string());
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(fixture.settle(&run).await, "succeeded");
+    let succeeded = fixture.step_events(&run, &path, "succeeded").await;
+    assert_eq!(succeeded.len(), 1);
+    assert_eq!(succeeded[0]["attempt"], 2);
+    assert!(succeeded[0]["output"].is_null());
+    let second = reference(&succeeded[0]);
+    assert!(second == first.replace("attempt=1", "attempt=2"));
+    let read = fixture.read(second).await;
+    assert!(read["output"] == big && read["error"].is_null());
+    assert!(fixture.read(&first).await == before);
+    let anonymous = fixture.call(request("GET", second, None, None)).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// The visit a referenced machine event names, selected by the event alone.
+async fn resolve_visit(fixture: &Fixture, event: &Value) -> Value {
+    let run = fixture.read(reference(event)).await;
+    let steps: Vec<&Value> = run["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter(|step| step["path"] == event["stepPath"] && step["attempt"] == event["attempt"])
+        .collect();
+    assert_eq!(steps.len(), 1);
+    let visits: Vec<&Value> = steps[0]["input"]["visits"]
+        .as_array()
+        .expect("visits")
+        .iter()
+        .filter(|visit| visit["state"]["visit"] == event["outputRef"]["visit"])
+        .collect();
+    assert_eq!(visits.len(), 1);
+    visits[0].clone()
+}
+
+#[tokio::test]
+async fn event_references_select_one_machine_visit_of_one_attempt() {
+    let fixture = Fixture::new().await;
+    fixture
+        .mirror(
+            "visits",
+            json!({"steps": [{"id": "machine", "machine": {
+                "initial": "'s0'", "input": "'0'", "maxTransitions": 4,
+                "states": {
+                    "s0": {"transitions": [{"to": "s1", "with": "input.a"}]},
+                    "s1": {"transitions": [{"to": "s2", "with": "input.b"}]},
+                    "s2": {"transitions": [{"to": "end"}]},
+                    "end": {"return": "'done'"}
+                }
+            }}]}),
+        )
+        .await;
+    let run = fixture
+        .start(
+            "visits",
+            // A CEL result is capped at 1 MiB, so a visit's input stays under it.
+            json!({"a": "a".repeat(1_000_000), "b": "b".repeat(1_000_000)}),
+        )
+        .await;
+    assert_eq!(fixture.settle(&run).await, "succeeded");
+    let events = fixture.step_events(&run, "steps.machine", "running").await;
+    let referenced: Vec<&Value> = events
+        .iter()
+        .filter(|event| event.get("outputRef").is_some())
+        .collect();
+    // The third transition carries the second input on, so it is large too.
+    assert_eq!(referenced.len(), 3);
+    let (one, two) = (referenced[0], referenced[1]);
+    assert!(one["outputRef"]["bytes"] == two["outputRef"]["bytes"]);
+    assert!(one["outputRef"]["visit"] != two["outputRef"]["visit"]);
+
+    // Another attempt that reuses visit 1 for a different value.
+    let mut tx = fixture.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO workflow_steps \
+           (workflow_run_id, org_id, step_path, step_id, step_type, state, attempt, input) \
+         SELECT workflow_run_id, org_id, step_path, step_id, step_type, state, 2, \
+                '{\"visits\":[{\"state\":{\"visit\":1}}]}'::jsonb \
+         FROM workflow_steps WHERE workflow_run_id = $1",
+    )
+    .bind(&run)
+    .execute(&mut *tx)
+    .await
+    .expect("the control attempt is written");
+    tx.commit().await.expect("commit");
+
+    let second = resolve_visit(&fixture, two).await;
+    let first = resolve_visit(&fixture, one).await;
+    // Exactly the visits the engine stored, found by their own numbers.
+    let mut tx = fixture.store.engine_tx().await.expect("tx");
+    let stored = daimyo_store::workflow_steps::get(&mut tx, &run, "steps.machine", 1)
+        .await
+        .expect("step")
+        .and_then(|row| row.input)
+        .expect("visits");
+    drop(tx);
+    assert!(first == stored["visits"][1] && second == stored["visits"][2]);
+    assert!(first["state"]["input"] == json!("a".repeat(1_000_000)));
+    assert!(second["state"]["input"] == json!("b".repeat(1_000_000)));
+    assert!(first != second);
+    assert!(resolve_visit(&fixture, two).await == second);
+}
+
+#[tokio::test]
+async fn the_output_route_returns_the_whole_error_that_an_event_cut() {
+    let fixture = Fixture::new().await;
+    fixture.launcher.hold("workflow-runner/job");
+    fixture
+        .mirror(
+            "broken",
+            json!({"script": {"source": {"code": "fail('no')"}}}),
+        )
+        .await;
+    let run = fixture.start("broken", json!({})).await;
+    fixture.advance(&run).await;
+    let task: String = {
+        let mut tx = fixture.store.engine_tx().await.expect("tx");
+        daimyo_store::workflow_steps::list_by_run(&mut tx, &run)
+            .await
+            .expect("steps")
+            .into_iter()
+            .find_map(|row| row.task_id)
+            .expect("the runner task")
+    };
+    let error = "\u{e9}\"\\\n".repeat(300_000);
+    fixture.launcher.fail_with(&task, &error);
+    assert_eq!(fixture.settle(&run).await, "failed");
+    let events = fixture.step_events(&run, "script", "failed").await;
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]["error"]
+            .as_str()
+            .is_some_and(|cut| cut.len() <= 8192)
+    );
+    let read = fixture
+        .read(&format!(
+            "/v1/workflow-runs/{run}/steps/output?stepPath=script&attempt=1"
+        ))
+        .await;
+    assert!(read["error"] == json!(error));
 }

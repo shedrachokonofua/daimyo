@@ -94,14 +94,14 @@ pub async fn open(conn: &mut PgConnection, new: &NewMachineApproval) -> Result<O
     .bind(&new.id)
     .bind(&new.org)
     .bind(&new.project)
-    .bind(&new.title)
-    .bind(&new.description)
-    .bind(&new.assignees)
-    .bind(&new.form)
-    .bind(&new.decisions)
+    .bind(crate::jsonb::text(&new.title).as_ref())
+    .bind(crate::jsonb::text_opt(new.description.as_deref()).as_deref())
+    .bind(crate::jsonb::texts(&new.assignees).as_ref())
+    .bind(crate::jsonb::value(&new.form)?.as_ref())
+    .bind(crate::jsonb::texts(&new.decisions).as_ref())
     .bind(new.expires_at)
     .bind(&new.instance_id)
-    .bind(&new.key)
+    .bind(crate::jsonb::text(&new.key).as_ref())
     .bind(&new.effect)
     .bind(&new.swarm_id)
     .fetch_optional(&mut *conn)
@@ -130,7 +130,44 @@ async fn existing(conn: &mut PgConnection, new: &NewMachineApproval) -> Result<O
     )
     .bind(&new.instance_id)
     .bind(&new.effect)
-    .bind(&new.key)
+    .bind(crate::jsonb::text(&new.key).as_ref())
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Could an earlier outbox effect still open this request?
+pub async fn request_pending(
+    conn: &mut PgConnection,
+    effect: &machines::EffectRow,
+    key: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM machine_effects
+         WHERE instance_id = $1 AND (journal_seq, ordinal) < ($2, $3)
+           AND status = 'pending' AND effect->>'effect' = 'requestApproval' AND effect->>'key' = $4)",
+    )
+    .bind(&effect.instance_id)
+    .bind(effect.journal_seq)
+    .bind(effect.ordinal)
+    .bind(key)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Open request for this instance and key, with the outbox position that
+/// created it. The caller holds the instance lock and must still use
+/// [`claim`] before writing, so an owner holding the row lock can finish.
+pub async fn open_request(
+    conn: &mut PgConnection,
+    instance: &str,
+    key: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, machine_effect FROM approvals \
+         WHERE kind = 'machine' AND state = 'open' AND machine_instance_id = $1 AND machine_key = $2",
+    )
+    .bind(instance)
+    .bind(key)
     .fetch_optional(conn)
     .await?)
 }

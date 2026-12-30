@@ -3,6 +3,8 @@
 //! A grade belongs to the caller's task, the one the API returned. The rows of
 //! one task are append-only and ordered by iteration.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use daimyo_types::ids::{OrgName, TaskId};
 use daimyo_types::outcome::{Criterion, Grade};
@@ -10,6 +12,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// One stored grade.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +66,7 @@ pub async fn insert(
         task.as_str(),
         i32::try_from(grade.iteration).unwrap_or(i32::MAX),
         grade.passed,
-        serde_json::to_value(&grade.criteria).expect("criteria serialize"),
+        jsonb::encode(&grade.criteria)?,
         &grade.grader_task
     )
     .execute(conn)
@@ -73,25 +76,40 @@ pub async fn insert(
 
 /// Every grade of `task`, oldest attempt first.
 pub async fn list(conn: &mut PgConnection, task: &TaskId) -> Result<Vec<GradeRow>> {
+    Ok(by_task(conn, &[task.to_string()])
+        .await?
+        .remove(task.as_str())
+        .unwrap_or_default())
+}
+
+/// Group grades by task, oldest attempt first within each task.
+pub async fn by_task(
+    conn: &mut PgConnection,
+    tasks: &[String],
+) -> Result<HashMap<String, Vec<GradeRow>>> {
+    let mut grades = HashMap::<_, Vec<_>>::new();
+    if tasks.is_empty() {
+        return Ok(grades);
+    }
     let rows = sqlx::query!(
         r#"
-        SELECT iteration, passed, criteria, grader_task, created_at
+        SELECT task_id, iteration, passed, criteria, grader_task, created_at
         FROM task_grades
-        WHERE task_id = $1
-        ORDER BY iteration
+        WHERE task_id = ANY($1)
+        ORDER BY task_id, iteration
         "#,
-        task.as_str()
+        tasks,
     )
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| GradeRow {
+    for row in rows {
+        grades.entry(row.task_id).or_default().push(GradeRow {
             iteration: row.iteration,
             passed: row.passed,
             criteria: row.criteria,
             grader_task: row.grader_task,
             created_at: row.created_at,
-        })
-        .collect())
+        });
+    }
+    Ok(grades)
 }

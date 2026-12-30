@@ -16,6 +16,7 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crd::GitAccess;
+use crate::git_route::GitRestriction;
 use crate::tool_files::McpFileRule;
 use crate::tool_policy::{McpTool, ToolPolicies};
 use crate::workload::Workload;
@@ -85,6 +86,11 @@ pub struct GrantsFile {
     /// preserves startup listeners unless grants were explicitly revoked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
+    /// Digest of the effective `GrantSpec` list installed into the live pod
+    /// for gateway-enabled sessions, so supervisor reloads detect turn-scoped
+    /// grants and restore session grants on the next full-scope turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
 }
 
 impl GrantsFile {
@@ -106,6 +112,7 @@ impl GrantsFile {
             sandboxes: Vec::new(),
             data_stores: Vec::new(),
             revoked: false,
+            effective_grant_digest: None,
         }
     }
 
@@ -117,21 +124,18 @@ impl GrantsFile {
         file
     }
 
+    /// The restrictions the Git write grants set.
+    pub fn git_restrictions(&self) -> std::collections::BTreeSet<GitRestriction> {
+        self.grants
+            .iter()
+            .flat_map(IssuedGrant::git_restrictions)
+            .collect()
+    }
+
     /// Whether this grants file carries any ref-scoped Git write grant that
     /// requires a sidecar advertising `scoped-git-writes` (§8.6, 1.5).
     pub fn has_scoped_git_write(&self) -> bool {
-        self.grants.iter().any(|g| {
-            matches!(
-                g,
-                IssuedGrant::Git {
-                    access: GitAccess::Write,
-                    refs,
-                    expected_old_sha,
-                    fast_forward_only,
-                    ..
-                } if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only
-            )
-        })
+        self.grants.iter().any(IssuedGrant::is_scoped_git_write)
     }
 
     /// Returns a copy of this grants file with every scoped Git write grant
@@ -139,18 +143,7 @@ impl GrantsFile {
     /// credentials at pod startup (§8.6, 1.5).
     pub fn without_scoped_git_writes(&self) -> Self {
         let mut copy = self.clone();
-        copy.grants.retain(|g| {
-            !matches!(
-                g,
-                IssuedGrant::Git {
-                    access: GitAccess::Write,
-                    refs,
-                    expected_old_sha,
-                    fast_forward_only,
-                    ..
-                } if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only
-            )
-        });
+        copy.grants.retain(|g| !g.is_scoped_git_write());
         copy
     }
 
@@ -302,18 +295,27 @@ pub struct SecretBinding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssuedGrant {
-    /// A LiteLLM virtual key, proxied on port 15001.
+    /// A model credential, proxied on port 15001.
     Model {
         /// Grant name from the agent spec.
         name: String,
         /// Upstream base URL of the model gateway.
         upstream: url::Url,
-        /// The virtual key.
+        /// The virtual key or gateway task token.
         token: SecretString,
         /// Optional ordered fallback aliases per requested model alias; tried
         /// transparently by the sidecar model proxy on retryable upstream errors.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         fallbacks: std::collections::BTreeMap<String, Vec<String>>,
+        /// Whether the upstream is a model gateway that owns retries, failover,
+        /// cooldowns and replay. Molecule and the sidecar make one request per
+        /// logical model call and surface its typed error unchanged.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gateway: bool,
+        /// Effective model allowlist enforced by the sidecar for gateway grants.
+        /// Empty on LiteLLM grants so existing serialized files stay unchanged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
     },
     /// A task token for the Daimyo API, proxied on port 15003.
     DaimyoApi {
@@ -353,6 +355,14 @@ pub enum IssuedGrant {
             skip_serializing_if = "std::ops::Not::not"
         )]
         fast_forward_only: bool,
+        /// Whether Git push options (`push-options` capability on
+        /// `git-receive-pack`) are allowed. Defaults to allowed when omitted.
+        #[serde(
+            default,
+            rename = "allowPushOptions",
+            skip_serializing_if = "Option::is_none"
+        )]
+        allow_push_options: Option<bool>,
     },
     /// An HTTP API credential, proxied on port 15004.
     Http {
@@ -475,6 +485,42 @@ impl fmt::Display for SecretString {
     }
 }
 
+impl IssuedGrant {
+    /// The restrictions this grant sets on a Git write; empty for every other
+    /// grant.
+    pub fn git_restrictions(&self) -> std::collections::BTreeSet<GitRestriction> {
+        let Self::Git {
+            access: GitAccess::Write,
+            refs,
+            expected_old_sha,
+            fast_forward_only,
+            allow_push_options,
+            ..
+        } = self
+        else {
+            return Default::default();
+        };
+        [
+            (refs.is_some(), GitRestriction::Refs),
+            (expected_old_sha.is_some(), GitRestriction::ExpectedOldSha),
+            (*fast_forward_only, GitRestriction::FastForwardOnly),
+            (
+                *allow_push_options == Some(false),
+                GitRestriction::PushOptions,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(set, restriction)| set.then_some(restriction))
+        .collect()
+    }
+
+    /// Whether this grant is a scoped Git write grant requiring proxy-side
+    /// `git-receive-pack` validation (`scoped-git-writes`, §8.6, 1.5).
+    pub fn is_scoped_git_write(&self) -> bool {
+        !self.git_restrictions().is_empty()
+    }
+}
+
 impl Serialize for SecretString {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
@@ -581,6 +627,7 @@ mod tests {
                     refs: Some(vec!["refs/heads/cicada/action-1".into()]),
                     expected_old_sha: None,
                     fast_forward_only: false,
+                    allow_push_options: Some(false),
                 },
                 IssuedGrant::Http {
                     name: "gitlab-issues".into(),
@@ -595,8 +642,11 @@ mod tests {
             ],
         );
         let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("\"allowPushOptions\":false"), "{json}");
         let back: GrantsFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, file);
+        assert!(back.has_scoped_git_write());
+        assert_eq!(back.without_scoped_git_writes().grants.len(), 1);
         let debug = format!("{file:?}");
         assert!(!debug.contains("glpat-secret"), "Debug must mask: {debug}");
         assert!(!debug.contains("glpat-issues"), "Debug must mask: {debug}");

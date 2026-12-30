@@ -91,6 +91,9 @@ pub struct SandboxLaunchRequest<'a> {
     pub nix: bool,
     /// `SandboxClassSpec.runtimeClassName`; the server's when absent.
     pub runtime_class: Option<&'a str>,
+    /// Whether the sandbox or swarm holds a remote browser grant, enabling
+    /// [`manifest::REMOTE_BROWSER_ENV`] defaults unless overridden by `env`.
+    pub remote_browser: bool,
     /// A swarm's swarm pod instead of a single-container sandbox.
     pub swarm_pod: Option<manifest::SwarmPodLayout<'a>>,
 }
@@ -165,6 +168,7 @@ impl SandboxBackend for KataPodSandboxBackend {
                 env: req.env,
                 nix: req.nix,
                 runtime_class: req.runtime_class,
+                remote_browser: req.remote_browser,
                 swarm_pod: req.swarm_pod,
             },
             &self.cfg,
@@ -242,11 +246,13 @@ impl AgentSandboxBackend {
 
     /// Resolves the configured warm pool for `req`, returning `None` when the
     /// request must fall back to direct Pod creation (custom `image`, a Nix
-    /// class while Nix is configured, a swarm pod, a class naming its own
-    /// runtime class, or an unmapped class).
+    /// class while Nix is configured, a remote browser grant needing default
+    /// env injection, a swarm pod, a class naming its own runtime class, or an
+    /// unmapped class).
     pub fn match_warm_pool(&self, req: &SandboxLaunchRequest<'_>) -> Option<&WarmPoolSpec> {
         if req.custom_image
             || (req.nix && self.nix_configured)
+            || req.remote_browser
             || req.swarm_pod.is_some()
             || req.runtime_class.is_some()
         {

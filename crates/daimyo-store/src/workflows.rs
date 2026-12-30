@@ -9,6 +9,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 use crate::mirror::Origin;
 
 /// A mirrored `Workflow` row.
@@ -54,6 +55,8 @@ pub async fn upsert_with_readiness(
     generation: i64,
     not_ready_reason: Option<&str>,
 ) -> Result<bool> {
+    let spec = jsonb::value(spec)?;
+    let not_ready_reason = jsonb::text_opt(not_ready_reason);
     let done = sqlx::query!(
         r#"
         INSERT INTO workflows (org_id, project, name, spec, generation, not_ready_reason, updated_at, origin)
@@ -70,9 +73,9 @@ pub async fn upsert_with_readiness(
         org_id,
         project,
         name,
-        spec,
+        spec.as_ref(),
         generation,
-        not_ready_reason,
+        not_ready_reason.as_deref(),
         Origin::Crd.as_str()
     )
     .execute(conn)
@@ -92,6 +95,7 @@ pub async fn insert_new(
     spec: &Value,
     generation: i64,
 ) -> Result<bool> {
+    let spec = jsonb::value(spec)?;
     let done = sqlx::query!(
         r#"
         INSERT INTO workflows (org_id, project, name, spec, generation, updated_at, origin)
@@ -101,7 +105,7 @@ pub async fn insert_new(
         org_id,
         project,
         name,
-        spec,
+        spec.as_ref(),
         generation,
         Origin::Api.as_str()
     )

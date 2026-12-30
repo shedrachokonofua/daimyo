@@ -370,7 +370,12 @@ describe("persistent session lifecycle", () => {
     });
     const outcome = await run(agent, { prompt: "Continue" });
     expect(outcome.state).toBe("failed");
-    expect(outcome.terminal).toEqual({ message: "Required MCP server unavailable: web" });
+    const terminal = outcome.terminal as { message?: string };
+    expect(terminal.message).toContain("Required MCP server unavailable: web");
+    expect(terminal.message).toContain("stage=connect");
+    expect(terminal.message).toContain("operation=initialize");
+    expect(terminal.message).toContain("cause=connection_refused");
+    expect(terminal.message).toContain("attempts=3");
     expect(existsSync(record)).toBe(false);
   });
 

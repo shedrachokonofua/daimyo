@@ -166,6 +166,7 @@ fn _model_grant_shape() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["echo".into()],
             budget_usd: None,
+            gateway: false,
         }),
         git: None,
         http: None,
@@ -834,6 +835,15 @@ async fn sweep_keeps_live_session_grants_and_revokes_closed_orphan_and_terminal_
     let mut tx = harness.store.engine_tx().await.unwrap();
     insert_task(&mut tx, &terminal, TaskState::Succeeded, None).await;
     tx.commit().await.unwrap();
+    // A handoff can outlive the old grant. Expiring that grant must not
+    // revoke its replacement, even though they share a name and session.
+    mint_owned(&harness.store, &hot, "key-expired").await;
+    let mut tx = harness.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE grants_issued SET expires_at = now() WHERE external_ref = 'key-expired'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     mint_owned(&harness.store, &hot, "key-hot").await;
     mint_owned(&harness.store, &cold, "key-cold").await;
     mint_owned(&harness.store, &closed, "key-closed").await;
@@ -853,6 +863,7 @@ async fn sweep_keeps_live_session_grants_and_revokes_closed_orphan_and_terminal_
         deleted,
         vec![
             "key-closed".to_owned(),
+            "key-expired".to_owned(),
             "key-orphan".to_owned(),
             "key-terminal".to_owned()
         ]

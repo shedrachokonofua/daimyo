@@ -39,6 +39,18 @@ pub enum ArchiveError {
     #[error(transparent)]
     Audit(#[from] StoreError),
 
+    /// A day's compressed audit archive passed the exporter's memory bound.
+    /// Nothing was uploaded and the day stays unexported.
+    #[error("audit export of {org} on {day} exceeds {limit} compressed bytes")]
+    AuditTooLarge {
+        /// Org whose day did not fit.
+        org: String,
+        /// The UTC day.
+        day: NaiveDate,
+        /// The maximum compressed size.
+        limit: usize,
+    },
+
     /// Unlinked audit rows still exist on or before the UTC day being exported.
     #[error("audit export deferred for {org} on {day}: {unlinked} unlinked record(s) pending")]
     AuditUnlinked {
