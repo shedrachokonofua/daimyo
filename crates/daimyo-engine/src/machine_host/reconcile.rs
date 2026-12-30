@@ -278,6 +278,7 @@ fn public_result(kind: &str, value: &Value) -> Value {
         "settleBoard" => &["item", "status", "already", "acceptedBy"],
         "cancelBoard" => &["item", "mode", "already"],
         "requestApproval" => &["approval", "created"],
+        "withdrawApproval" => &["approval", "withdrawn", "reason"],
         "recruit" => &["recruited"],
         "retire" => &["retired", "already"],
         _ => return Value::Null,
@@ -511,6 +512,7 @@ pub(super) async fn apply_outboxed(
         }
         // INV-APPROVAL-1: opened under the instance lock, once per effect.
         "requestApproval" => Ok(apply_request(conn, effect).await?),
+        "withdrawApproval" => Ok(apply_withdrawal(conn, effect).await?),
         "runTurn" | "steer" | "interrupt" => {
             Err(format!("{kind}: a {} has no turns", instance.host_kind).into())
         }

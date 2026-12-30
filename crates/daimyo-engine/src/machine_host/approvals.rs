@@ -8,6 +8,7 @@
 //! swarm's `approvers` or else the machine's owner when that is a user.
 //! People resolve it through the ordinary approval API and MCP tool
 //! (`daimyo-workflow` `Approvals::resolve`), which delivers its end.
+//! [`apply_withdrawal`] retracts a single open request without deciding it.
 //! [`cancel_for`] cancels a stopping machine's open approvals, and
 //! [`sweep`] expires overdue ones and cancels any a stopped machine left.
 
@@ -73,7 +74,7 @@ pub(super) async fn apply_request(
             project: instance.project.clone(),
             instance_id: instance.id.clone(),
             key: key.to_owned(),
-            effect: format!("{}:{}:{}", instance.id, effect.journal_seq, effect.ordinal),
+            effect: effect.effect_key(),
             title: body["title"].as_str().unwrap_or(key).to_owned(),
             description: body["message"].as_str().map(str::to_owned),
             assignees,
@@ -106,6 +107,87 @@ pub(super) async fn apply_request(
             .map_err(|e| e.to_string())?;
     }
     Ok(json!({"approval": opened.id, "created": opened.created}))
+}
+
+/// A withdrawal is an engine cancellation. It confers no authority. Take
+/// the same locks as expiry, and deliver the single winning terminal event.
+/// Replaying this effect must never touch a later reuse of the same key.
+pub(super) async fn apply_withdrawal(
+    conn: &mut PgConnection,
+    effect: &EffectRow,
+) -> Result<Value, String> {
+    let key = effect.effect["key"]
+        .as_str()
+        .ok_or("withdrawApproval without key")?;
+    let instance = machines::lock(conn, &effect.instance_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("machine instance is gone")?;
+    if !approval::keeps_open(&instance.status) {
+        return Ok(json!({"withdrawn": false, "reason": "stopped"}));
+    }
+    // Different workers can claim the two effects out of order. Never
+    // report a completed withdrawal while its request can still open.
+    if store::request_pending(conn, effect, key)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("earlier approval request is still pending".into());
+    }
+    let Some((id, opened)) = store::open_request(conn, &instance.id, key)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(json!({"withdrawn": false, "reason": "not_open"}));
+    };
+    if !effect
+        .follows(&opened)
+        .ok_or("unrecognized approval effect identity")?
+    {
+        return Ok(json!({"withdrawn": false, "reason": "newer_request"}));
+    }
+    let Some(row) = store::claim(conn, &id).await.map_err(|e| e.to_string())? else {
+        // A resolver already holds the approval lock. Do not invert the
+        // lock order or claim its outcome before the transaction commits.
+        return Err("approval is being resolved".into());
+    };
+    let expired = approval::overdue(
+        row.expires_at.map(|t| t.timestamp()),
+        Utc::now().timestamp(),
+    );
+    let (event, cause) = if expired {
+        (approval::Event::Expire, "expired")
+    } else {
+        (approval::Event::Cancel, "withdrawn")
+    };
+    if !end_unanswered(conn, &id, event, cause)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("claimed approval did not transition".into());
+    }
+    Ok(json!({"approval": id, "withdrawn": !expired, "reason": cause}))
+}
+
+/// Finish a claimed approval and record its sole terminal event in this transaction.
+async fn end_unanswered(
+    conn: &mut PgConnection,
+    id: &str,
+    event: approval::Event,
+    cause: &str,
+) -> daimyo_store::Result<bool> {
+    let Some(to) = approval::step(State::Open, event) else {
+        return Ok(false);
+    };
+    let moved = match to {
+        State::Expired => daimyo_store::approvals::expire(conn, id).await?,
+        State::Canceled => daimyo_store::approvals::cancel(conn, id).await?,
+        _ => return Ok(false),
+    };
+    if moved {
+        store::announce(conn, id, to, &Ender::engine(), cause).await?;
+    }
+    Ok(moved)
 }
 
 /// The swarm a machine's approvals belong to: the swarm itself, or a
@@ -207,19 +289,9 @@ pub(super) async fn sweep(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
         } else {
             continue;
         };
-        let Some(to) = approval::step(State::Open, event) else {
-            continue;
-        };
-        let moved = match to {
-            State::Expired => daimyo_store::approvals::expire(&mut tx, &id).await,
-            _ => daimyo_store::approvals::cancel(&mut tx, &id).await,
-        }
-        .map_err(unavailable)?;
-        if moved {
-            store::announce(&mut tx, &id, to, &Ender::engine(), cause)
-                .await
-                .map_err(unavailable)?;
-        }
+        let moved = end_unanswered(&mut tx, &id, event, cause)
+            .await
+            .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         worked |= moved;
     }

@@ -660,6 +660,36 @@ fn gated(request: Value) -> MachineDef {
     .unwrap()
 }
 
+#[test]
+fn withdraw_approval_has_only_a_scoped_request_key() {
+    let make = |key: &str| -> MachineDef {
+        serde_json::from_value(json!({"initial":"checking","states":{
+            "checking":{"enter":[{"withdrawApproval":{"key":key, "name":"receipt"}}]}
+        }}))
+        .unwrap()
+    };
+    let def = make("='deploy:' + input.env");
+    let h = Harness::start(def, json!({"env":"prod"})).unwrap();
+    assert!(h.effects.iter().any(|e| matches!(e,
+        Effect::WithdrawApproval { key, .. } if key == "deploy:prod")));
+    for bad in ["", "bad key", "=input."] {
+        let issues = validate(&make(bad), &Environment::default());
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == Severity::Error && i.path.contains("withdrawApproval.key")),
+            "{bad}: {issues:?}"
+        );
+    }
+    assert!(Harness::start(make("=input.key"), json!({"key":"bad key"})).is_err());
+    assert!(
+        serde_json::from_value::<daimyo_types::machine::Action>(json!({
+            "withdrawApproval":{"key":"deploy","instance":"someone-else"}
+        }))
+        .is_err()
+    );
+}
+
 // INV-APPROVAL-1: `requestApproval` is decided whole (key, title and message
 // evaluated; decisions defaulted; deadline fixed from the clock), and its
 // end arrives as `approvalResolved` named by the key.

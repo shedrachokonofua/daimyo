@@ -719,7 +719,7 @@ pub(super) async fn apply_decision(
                     .await
                     .map_err(unavailable)?;
                 }
-                settle_turn(conn, instance, row, &key, turn, out).await?;
+                settle_turn(conn, instance, row, *arrival, &key, turn, out).await?;
             }
             Effect::Steer { input } | Effect::Interrupt { input } => {
                 let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
@@ -761,7 +761,7 @@ pub(super) async fn apply_decision(
                     ContextPolicy::Carry,
                 )
                 .await;
-                settle_turn(conn, instance, row, &key, turn, out).await?;
+                settle_turn(conn, instance, row, arrival, &key, turn, out).await?;
             }
             Effect::Signal {
                 to,

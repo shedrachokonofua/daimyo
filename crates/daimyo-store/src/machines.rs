@@ -954,6 +954,17 @@ impl EffectRow {
     pub fn effect_key(&self) -> String {
         format!("{}:{}:{}", self.instance_id, self.journal_seq, self.ordinal)
     }
+
+    /// Whether this effect follows the given key on the same machine.
+    /// Foreign or unrecognized keys have no ordering.
+    pub fn follows(&self, key: &str) -> Option<bool> {
+        let position = key.strip_prefix(&self.instance_id)?.strip_prefix(':')?;
+        let (seq, ordinal) = position.split_once(':')?;
+        Some(
+            (seq.parse::<i64>().ok()?, ordinal.parse::<i32>().ok()?)
+                < (self.journal_seq, self.ordinal),
+        )
+    }
 }
 
 /// Claims pending effects (bounded), oldest first.

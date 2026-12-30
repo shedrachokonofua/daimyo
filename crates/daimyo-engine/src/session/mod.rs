@@ -2378,7 +2378,12 @@ pub(crate) async fn admit_steer(
     let revision = parse::<RevisionId>("revision", &running.revision)?;
     let compiled = placement_revision(conn, &org, &agent, &revision).await?;
     let spec = require_operation(&compiled, &operation, &revision)?;
-    validate_turn_input(&msg.input, msg.trigger, &spec.input_schema, &operation)?;
+    // Plain-text mid-turn steers (e.g. `daimyoctl chat`) append guidance to the
+    // running turn rather than starting a new operation; fallback admission still
+    // enforces `spec.input_schema` if the turn ends before delivery.
+    if daimyo_types::session::plain_text_steer(&msg.input).is_none() {
+        validate_turn_input(&msg.input, msg.trigger, &spec.input_schema, &operation)?;
+    }
     let message_id = TaskId::generate().to_string();
     session_steers::admit(
         conn,
