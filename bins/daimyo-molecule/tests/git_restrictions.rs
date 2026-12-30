@@ -522,6 +522,7 @@ mod guest {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 metrics_addr: None,
                 token_file: token,
+                name: "test-runner".to_owned(),
                 components,
                 runs: dir.path().join("runs"),
                 max_runs: 4,

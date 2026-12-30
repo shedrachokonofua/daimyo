@@ -12,6 +12,8 @@ import time
 
 MIGRATIONS = Path("crates/daimyo-store/migrations")
 ENGINE = "daimyo-engine"
+MOLECULE = "daimyo-molecule"
+MOLECULE_AGENT_TARGET = "wasm32-wasip2"
 # The log reader shows the last 262,144 bytes of a job. This bounds the repeated
 # output, and leaves room for the line per binary and the runner's timestamps.
 RECAP_LIMIT = 100 * 1024
@@ -134,6 +136,28 @@ def command(lane, packages):
     if "daimyo-sandbox" in chosen and "daimyo-exec" not in chosen:
         chosen.append("daimyo-exec")
     return args + [arg for name in chosen for arg in ("-p", name)] if chosen else []
+
+
+def needs_molecule_agent(lane, packages):
+    return lane in {"workspace", "combined"} and (packages is None or MOLECULE in packages)
+
+
+def build_molecule_agent(env, cwd=None):
+    installed = run("rustup", "target", "list", "--installed").splitlines()
+    if MOLECULE_AGENT_TARGET not in installed:
+        subprocess.run(["rustup", "target", "add", MOLECULE_AGENT_TARGET], check=True)
+    # Unset CI's workspace target dir and Linux mold linker flag so the guest
+    # wasm32-wasip2 build uses Molecule's own target dir and default wasm linker.
+    guest_env = {k: v for k, v in env.items() if k not in {"CARGO_TARGET_DIR", "RUSTFLAGS"}}
+    subprocess.run(
+        ["bash", ".daimyo-sources/molecule/agents/molecule-agent/build.sh"],
+        env=guest_env,
+        cwd=cwd,
+        check=True,
+    )
+    root = Path(cwd) if cwd is not None else Path.cwd()
+    env["MOLECULE_COMPONENTS"] = str(root / ".daimyo-sources/molecule/target/components")
+    env["MOLECULE_REQUIRE_COMPONENTS"] = "1"
 
 
 class TestBinary:
@@ -290,13 +314,18 @@ def main():
     print(json.dumps(plan, sort_keys=True), flush=True)
     if action == "plan":
         return
+    # Avoid verbose panic backtraces obscuring concise test failure diagnostics in CI logs.
+    os.environ.setdefault("RUST_BACKTRACE", "0")
     # A bins-only MR has no separate engine job. Include any affected engine
     # consumers here and also cover them in the full fallback.
     combined = action == "workspace" and os.environ.get("DAIMYO_BIN_TESTS") == "1"
-    args = command("combined" if combined else action, packages)
+    lane = "combined" if combined else action
+    args = command(lane, packages)
     if not args:
         print(f"No affected packages in the {action} group")
         return
+    if needs_molecule_agent(lane, packages):
+        build_molecule_agent(os.environ)
     sys.exit(run_tests(args, os.environ))
 
 

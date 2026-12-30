@@ -2972,6 +2972,7 @@ impl Supervisor {
     /// so a later real loss of the replacement spends a resume (§8.7).
     async fn set_a2a_task_id(&mut self, a2a_task_id: &str) -> Result<(), StepError> {
         let task = self.task_id()?;
+        let a2a_task_id = daimyo_store::jsonb::text(a2a_task_id);
         let mut tx = self.claimed_tx().await?;
         let updated_handle: Option<Value> = sqlx::query_scalar(
             "UPDATE tasks \
@@ -2982,14 +2983,14 @@ impl Supervisor {
              RETURNING backend_handle",
         )
         .bind(task.as_str())
-        .bind(a2a_task_id)
+        .bind(a2a_task_id.as_ref())
         .fetch_one(&mut *tx)
         .await
         .map_err(|err| StepError::Failed(err.to_string()))?;
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
-        self.row.a2a_task_id = Some(a2a_task_id.to_owned());
+        self.row.a2a_task_id = Some(a2a_task_id.into_owned());
         self.row.backend_handle = updated_handle;
         Ok(())
     }

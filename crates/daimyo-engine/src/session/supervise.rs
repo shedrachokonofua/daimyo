@@ -1501,12 +1501,15 @@ impl Guard {
                             self.adopt.clear();
                             let resuming = self.note_pod_gone().await?;
                             if !resuming && self.go_cold_unless_queued(None).await? {
-                                return Ok(());
+                                return Ok(SuperviseExit::Clean);
                             }
-                            let Some(relaunched) = self.ensure_pod().await? else {
-                                return Ok(());
+                            url = match self.ensure_pod().await? {
+                                EnsurePod::Ready(url) => url,
+                                EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                EnsurePod::CapacityWait(backoff) => {
+                                    return Ok(SuperviseExit::CapacityWait(backoff));
+                                }
                             };
-                            url = relaunched;
                         }
                         Ok(()) => {
                             // The cold-resume span's first turn is over (§15.4): if

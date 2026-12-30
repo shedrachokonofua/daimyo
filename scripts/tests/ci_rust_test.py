@@ -136,6 +136,35 @@ class Selection(unittest.TestCase):
                 self.assertEqual(args, cargo + ["-p", helper, "-p", sandbox])
         self.assertEqual(ci.command("engine", [sandbox]), [])
         self.assertEqual(ci.command("engine", [sandbox, ci.ENGINE]), cargo + ["-p", ci.ENGINE])
+    def test_molecule_agent_build_selection_and_env(self):
+        self.assertTrue(ci.needs_molecule_agent("workspace", None))
+        self.assertTrue(ci.needs_molecule_agent("combined", None))
+        self.assertTrue(ci.needs_molecule_agent("workspace", [ci.MOLECULE]))
+        self.assertTrue(ci.needs_molecule_agent("combined", [ci.MOLECULE, ci.ENGINE]))
+        self.assertFalse(ci.needs_molecule_agent("engine", None))
+        self.assertFalse(ci.needs_molecule_agent("engine", [ci.MOLECULE]))
+        self.assertFalse(ci.needs_molecule_agent("workspace", ["app"]))
+
+        env = {"PATH": "/usr/bin", "CARGO_TARGET_DIR": "/tmp/target", "RUSTFLAGS": "-Clink-arg=-fuse-ld=mold"}
+        with patch.object(ci, "run", return_value="x86_64-unknown-linux-gnu\n") as run, \
+             patch.object(ci.subprocess, "run") as sub_run:
+            ci.build_molecule_agent(env, cwd="/repo")
+            run.assert_called_once_with("rustup", "target", "list", "--installed")
+            self.assertEqual(sub_run.call_count, 2)
+            self.assertEqual(sub_run.call_args_list[0].args, (["rustup", "target", "add", "wasm32-wasip2"],))
+            build_call = sub_run.call_args_list[1]
+            self.assertEqual(build_call.args, (["bash", ".daimyo-sources/molecule/agents/molecule-agent/build.sh"],))
+            self.assertNotIn("CARGO_TARGET_DIR", build_call.kwargs["env"])
+            self.assertNotIn("RUSTFLAGS", build_call.kwargs["env"])
+            self.assertEqual(build_call.kwargs["cwd"], "/repo")
+            self.assertEqual(env["MOLECULE_COMPONENTS"], "/repo/.daimyo-sources/molecule/target/components")
+            self.assertEqual(env["MOLECULE_REQUIRE_COMPONENTS"], "1")
+
+        env_ready = {"PATH": "/usr/bin"}
+        with patch.object(ci, "run", return_value="wasm32-wasip2\n"), \
+             patch.object(ci.subprocess, "run") as sub_run:
+            ci.build_molecule_agent(env_ready, cwd="/repo")
+            self.assertEqual(sub_run.call_count, 1)
 
 
 # Stands in for cargo as a real child process. `test` runs the Python in
@@ -188,6 +217,10 @@ class Recap(unittest.TestCase):
         cargo = bin_dir / "cargo"
         cargo.write_text(FAKE_CARGO.format(python=sys.executable))
         cargo.chmod(0o755)
+        # The workspace lane builds the Molecule guest before it runs cargo.
+        rustup = bin_dir / "rustup"
+        rustup.write_text(f"#!/bin/sh\necho {ci.MOLECULE_AGENT_TARGET}\n")
+        rustup.chmod(0o755)
         # A clean environment: the CI_* variables of this job must not leak in.
         self.env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HOME": temp.name}
         self.root.mkdir()
@@ -196,6 +229,9 @@ class Recap(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("old\n")
+        guest = self.root / ".daimyo-sources/molecule/agents/molecule-agent/build.sh"
+        guest.parent.mkdir(parents=True)
+        guest.write_text("echo guest built\n")
         base = self.commit()
         (self.root / "crates/a/tests/changed.rs").write_text("new\n")
         (self.root / "bins/b/tests/changed.rs").write_text("new\n")
@@ -223,6 +259,7 @@ class Recap(unittest.TestCase):
     def test_repeats_changed_files_and_lists_every_binary(self):
         status, log, recap = self.ci(TWO_PACKAGES)
         self.assertEqual(status, 101)
+        self.assertLess(log.index("guest built"), log.index("tests/changed.rs"))
         # Both streams reach the log unchanged, in the order they were written.
         self.assertIn("\x1b[0m tests/changed.rs", log)
         self.assertLess(log.index("changed: from stderr"), log.index("memory: 123 bytes"))
