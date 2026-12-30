@@ -434,7 +434,10 @@ config:
     # -- Signing region.
     region: us-east-1
   auditExport:
-    # -- Earliest day each pass reconciles. Empty uses the last seven days.
+    # -- Turns audit export recovery on: a pass at start and at 00:15 UTC
+    # covers this day (YYYY-MM-DD) through yesterday, and never less than the
+    # last seven days. Empty leaves recovery off: only the previous day is
+    # exported, at 00:15 UTC.
     reconcileFrom: ""
   # -- OpenTelemetry OTLP/HTTP export (§15.4); null stays local-only.
   otel:

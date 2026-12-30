@@ -4,7 +4,7 @@
 use std::io::{self, Write as _};
 
 use bytes::Bytes;
-use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
+use chrono::NaiveDate;
 use daimyo_store::audit::{self, AuditRow, ChainBreak, ChainVerifier, ExportClaim, LinkedDay};
 use daimyo_store::{Store, StoreError};
 use daimyo_types::ids::OrgName;
@@ -24,25 +24,6 @@ const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 /// The size of each buffer the compressed archive is held and uploaded in.
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
-
-/// Days before today that every pass reconciles, whatever the configuration.
-const RECENT_DAYS: u64 = 7;
-
-/// How long after midnight UTC the previous day becomes eligible.
-const SETTLE: TimeDelta = TimeDelta::minutes(15);
-
-/// The days a pass at `now` reconciles, oldest first: from the earlier of
-/// `reconcile_from` and a week ago, through yesterday, or through the day
-/// before until 00:15 UTC.
-pub fn reconcile_days(
-    now: DateTime<Utc>,
-    reconcile_from: Option<NaiveDate>,
-) -> impl Iterator<Item = NaiveDate> {
-    let week_ago = now.date_naive() - Days::new(RECENT_DAYS);
-    let first = reconcile_from.map_or(week_ago, |from| from.min(week_ago));
-    let last = (now - SETTLE).date_naive() - Days::new(1);
-    first.iter_days().take_while(move |&day| day <= last)
-}
 
 /// What a pass found or did about a day's archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +107,7 @@ impl DayReport {
                 tracing::$level!(
                     %org,
                     %day,
-                    source_count = self.source_count,
+                    source_count = self.source_count.map_or(-1, i128::from),
                     archive_result = self.archive.as_str(),
                     completion_result = self.completion.as_str(),
                     broken = self.broken.as_ref().map(tracing::field::display),
@@ -501,34 +482,6 @@ impl io::Write for Chunks {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_window_reaches_back_a_week_or_to_the_configured_day() {
-        let at = |time: &str| time.parse::<DateTime<Utc>>().expect("time");
-        let date = |day: &str| day.parse::<NaiveDate>().expect("date");
-        let window = |now: &str, from: Option<&str>| {
-            let days: Vec<NaiveDate> = reconcile_days(at(now), from.map(date)).collect();
-            (days[0], days[days.len() - 1], days.len())
-        };
-        assert_eq!(
-            window("2027-01-10T00:15:00Z", None),
-            (date("2027-01-03"), date("2027-01-09"), 7)
-        );
-        // Yesterday waits for 00:15.
-        assert_eq!(
-            window("2027-01-10T00:14:59Z", None),
-            (date("2027-01-03"), date("2027-01-08"), 6)
-        );
-        assert_eq!(
-            window("2027-01-10T12:00:00Z", Some("2026-12-24")),
-            (date("2026-12-24"), date("2027-01-09"), 17)
-        );
-        // A later configured day never narrows the week.
-        assert_eq!(
-            window("2027-01-10T12:00:00Z", Some("2027-01-08")),
-            (date("2027-01-03"), date("2027-01-09"), 7)
-        );
-    }
 
     #[test]
     fn an_empty_day_is_a_valid_empty_archive() {

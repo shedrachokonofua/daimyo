@@ -270,16 +270,22 @@ async fn compare_on_two_replicas(owner_url: &str, org: &OrgName, day: NaiveDate)
 }
 
 /// Decompresses the object as it downloads and measures it.
-async fn archived(client: &dyn ObjectStore, key: &Path) -> (Contents, u64) {
+async fn archived(client: &dyn ObjectStore, key: &Path) -> (Contents, u64, String) {
     let mut decoder = zstd::stream::write::Decoder::new(Measure::default()).expect("decoder");
     let mut body = client.get(key).await.expect("get").into_stream();
     let mut compressed = 0_u64;
+    let mut digest = Sha256::new();
     while let Some(chunk) = body.try_next().await.expect("download") {
         compressed += chunk.len() as u64;
+        digest.update(&chunk);
         decoder.write_all(&chunk).expect("decompress");
     }
     decoder.flush().expect("flush");
-    (decoder.into_inner().finish(), compressed)
+    (
+        decoder.into_inner().finish(),
+        compressed,
+        hex::encode(digest.finalize()),
+    )
 }
 
 /// The record count of every completion row, and whether it is verified.
@@ -312,7 +318,7 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
         .expect("test database");
     Store::migrate(&owner_url).await.expect("migrate");
     let engine_url = url_for_role(&owner_url, "daimyo_engine");
-    let store = Store::connect(&owner_url, &engine_url)
+    let store = Store::connect(&engine_url, &engine_url)
         .await
         .expect("connect");
     let mut owner = PgConnection::connect(&owner_url).await.expect("owner");
@@ -365,7 +371,7 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
         ),
         "{second_create:?}"
     );
-    let (contents, compressed) = archived(client.as_ref(), &key).await;
+    let (contents, compressed, digest) = archived(client.as_ref(), &key).await;
     assert_eq!(contents, expected);
     let upload_peak = peak_resident_bytes();
 
@@ -403,7 +409,7 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
     );
     assert_eq!(
         archived(client.as_ref(), &key).await,
-        (expected, compressed)
+        (expected, compressed, digest)
     );
     assert_eq!(completions(&mut owner).await, vec![(RECORDS, true)]);
     assert!(upload_peak <= MAX_PEAK_BYTES, "upload peak {upload_peak}");

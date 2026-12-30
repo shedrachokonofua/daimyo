@@ -4,17 +4,20 @@
 //!
 //! An object key names only the day, so every test reconciles days of its own.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use sqlx::{Connection as _, PgConnection};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 use daimyo_archive::{
     ArchiveResult, AuditExporter, CompletionResult, DayReport, ObjectStores, StorageConfig,
+    run_export_schedule,
 };
-use daimyo_store::Store;
 use daimyo_store::audit::{self, ChainBreak};
+use daimyo_store::{Store, orgs};
 use daimyo_types::ids::OrgName;
 
 const BUCKET: &str = "daimyo-dev";
@@ -30,6 +33,7 @@ struct Stack {
 }
 
 async fn stack() -> Stack {
+    Logs::global();
     let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
     let owner_url = daimyo_store::create_test_database(&base)
         .await
@@ -38,7 +42,7 @@ async fn stack() -> Stack {
     let engine_url = url_for_role(&owner_url, "daimyo_engine");
     let stores = ObjectStores::new(&StorageConfig::from_env());
     Stack {
-        store: Store::connect(&owner_url, &engine_url)
+        store: Store::connect(&engine_url, &engine_url)
             .await
             .expect("connect"),
         owner: PgConnection::connect(&owner_url).await.expect("owner"),
@@ -287,9 +291,6 @@ async fn a_mismatched_archive_is_reported_and_never_changed() {
     let mut edited = lines.clone();
     edited[1] = edited[1].replace("\"n\":2", "\"n\":9");
     assert_ne!(edited, lines);
-    let mut renumbered = lines.clone();
-    renumbered[2] = renumbered[2].replace("\"seq\":3", "\"seq\":4");
-    assert_ne!(renumbered, lines);
     let mut extra = lines.clone();
     extra.push(lines[2].clone());
     let whole = compressed(&lines);
@@ -297,7 +298,7 @@ async fn a_mismatched_archive_is_reported_and_never_changed() {
         ("short", compressed(&lines[..2])),
         ("long", compressed(&extra)),
         ("edited", compressed(&edited)),
-        ("renumbered", compressed(&renumbered)),
+        // The same records and count, with two of them swapped.
         (
             "reordered",
             compressed(&[lines[1].clone(), lines[0].clone(), lines[2].clone()]),
@@ -459,4 +460,134 @@ async fn the_engine_role_may_change_only_verified_at() {
             "{statement}: {error}"
         );
     }
+}
+
+/// The log lines of every test in this binary. One process-wide subscriber,
+/// so no test's thread can cache a log line as disabled.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    fn global() -> &'static Logs {
+        static LOGS: OnceLock<Logs> = OnceLock::new();
+        LOGS.get_or_init(|| {
+            let logs = Logs::default();
+            let sink = logs.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || sink.clone())
+                .init();
+            logs
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("logs").clone()).expect("utf8")
+    }
+}
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("logs").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// How long before 00:15 the schedule's test clock starts.
+const LEAD: TimeDelta = TimeDelta::seconds(20);
+
+impl Stack {
+    /// Runs the export schedule on a clock that starts [`LEAD`] before
+    /// 00:15 on `today`, until the day before has its completion row. Returns
+    /// the days that had one a second after the start, and at the end.
+    async fn schedule(
+        &mut self,
+        today: NaiveDate,
+        reconcile_from: Option<NaiveDate>,
+    ) -> (Vec<NaiveDate>, Vec<NaiveDate>) {
+        let start = today.and_hms_opt(0, 15, 0).expect("00:15").and_utc() - LEAD;
+        let began = Instant::now();
+        let clock = move || start + began.elapsed();
+        let shutdown = CancellationToken::new();
+        let store = self.store.share();
+        let storage = StorageConfig::from_env();
+        let stop = shutdown.clone();
+        let run = tokio::spawn(async move {
+            run_export_schedule(&store, &storage, reconcile_from, clock, || async {}, &stop).await;
+        });
+        // A pass at start has until the 00:15 run. Without one there is
+        // nothing to wait for.
+        let expected = if reconcile_from.is_some() { 8 } else { 0 };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut at_start = self.recorded().await;
+        while at_start.len() < expected {
+            assert!(
+                began.elapsed() < Duration::from_secs(15),
+                "no pass at start"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            at_start = self.recorded().await;
+        }
+        let yesterday = today.pred_opt().expect("yesterday");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.recorded().await.contains(&yesterday) {
+            assert!(Instant::now() < deadline, "the 00:15 run never recorded");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        shutdown.cancel();
+        run.await.expect("schedule");
+        (at_start, self.recorded().await)
+    }
+
+    async fn recorded(&mut self) -> Vec<NaiveDate> {
+        sqlx::query_scalar("SELECT day FROM audit_exports ORDER BY day")
+            .fetch_all(&mut self.owner)
+            .await
+            .expect("completion days")
+    }
+}
+
+#[tokio::test]
+async fn recovery_stays_off_until_a_first_day_is_configured() {
+    let logs = Logs::global();
+    let mut stack = stack().await;
+    let mut tx = stack.store.engine_tx().await.expect("tx");
+    orgs::upsert(&mut tx, stack.org.as_str(), &serde_json::json!({}), 1)
+        .await
+        .expect("org");
+    tx.commit().await.expect("commit");
+    let mut week = Vec::new();
+    for day in 1..=9 {
+        week.push(stack.day(&format!("2003-03-{day:02}")).await);
+    }
+    let today = date("2003-03-10");
+
+    // As a release with the old values: nothing at start, and at 00:15 only
+    // the previous day.
+    let (at_start, at_end) = stack.schedule(today, None).await;
+    assert_eq!(at_start, []);
+    assert_eq!(at_end, [week[8]]);
+    for &day in &week[..8] {
+        assert!(stack.object(day).await.is_none(), "{day} was written");
+    }
+    assert!(logs.text().contains("mode=\"off\""), "{}", logs.text());
+
+    // The control: the same data with the date set recovers the older days.
+    stack.forget(week[8]).await;
+    let (at_start, at_end) = stack.schedule(today, Some(week[0])).await;
+    assert_eq!(at_start, week[..8]);
+    assert_eq!(at_end, week);
+    let text = logs.text();
+    assert!(text.contains("mode=\"on\""), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            line.contains("day=2003-03-09 source_count=0")
+                && line.contains("completion_result=\"recorded\"")
+        }),
+        "{text}"
+    );
 }

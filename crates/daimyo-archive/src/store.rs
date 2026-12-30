@@ -176,7 +176,7 @@ pub async fn check_create_only(
     client: &dyn ObjectStore,
 ) -> std::result::Result<String, StorageCheckError> {
     const ORIGINAL: &[u8] = b"daimyo create-only check";
-    let name = format!("preflight/create-only/{}", ulid::Ulid::generate());
+    let name = format!("preflight/create-only/{}", uuid::Uuid::new_v4());
     let key = Path::from(name.as_str());
     let failed = |step, error_type| StorageCheckError {
         step,
