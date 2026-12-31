@@ -124,6 +124,19 @@ class Selection(unittest.TestCase):
         self.assertEqual(ci.command("engine", both), cargo + ["-p", ci.ENGINE])
         self.assertEqual(ci.command("combined", both), cargo + ["-p", "app", "-p", ci.ENGINE])
 
+    def test_sandbox_selection_builds_the_exec_helper(self):
+        cargo = ["cargo", "test", "--locked", "--no-fail-fast"]
+        sandbox, helper = "daimyo-sandbox", "daimyo-exec"
+        both = cargo + ["-p", sandbox, "-p", helper]
+        for lane in ["workspace", "combined"]:
+            with self.subTest(lane=lane):
+                self.assertEqual(ci.command(lane, [sandbox]), both)
+                self.assertEqual(ci.command(lane, ["app"]), cargo + ["-p", "app"])
+                args = ci.command(lane, [helper, sandbox])
+                self.assertEqual(args, cargo + ["-p", helper, "-p", sandbox])
+        self.assertEqual(ci.command("engine", [sandbox]), [])
+        self.assertEqual(ci.command("engine", [sandbox, ci.ENGINE]), cargo + ["-p", ci.ENGINE])
+
 
 # Stands in for cargo as a real child process. `test` runs the Python in
 # FAKE_TEST, which writes to both streams the way cargo and its binaries do.
