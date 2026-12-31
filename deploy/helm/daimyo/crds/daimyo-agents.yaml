@@ -729,6 +729,14 @@ spec:
                           `CLAUDE_CODE_SUBAGENT_MODEL`, omp's `task` role).
                         x-kubernetes-preserve-unknown-fields: true
                     type: object
+                  plan:
+                    description: |-
+                      Whether to expose the built-in `update_plan` tool; defaults to `true`
+                      when omitted. Set to `false` to omit `update_plan` on Molecule agents
+                      (only frees an Anthropic tool cache breakpoint if no other eligible tool
+                      such as `task` remains). Currently supported by the `molecule` harness.
+                    nullable: true
+                    type: boolean
                   reasoningEffort:
                     description: |-
                       Optional reasoning effort passed to the model provider (for example

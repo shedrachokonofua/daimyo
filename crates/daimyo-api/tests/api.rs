@@ -7499,6 +7499,7 @@ impl daimyo_workflow::TaskLauncher for ScheduleLauncher {
             state: row.state,
             value: row.result,
             failure_message: row.failure_message,
+            failure_reason: row.failure_reason,
         })
     }
 

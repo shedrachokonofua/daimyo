@@ -284,6 +284,9 @@ struct Supervisor {
     /// The resume context the relaunched agent receives (§8.7); `None` on a
     /// first launch.
     resume: Option<TaskResume>,
+    /// Workflow run identifier propagated as LLM prompt-cache / router affinity
+    /// for workflow-spawned tasks.
+    cache_affinity: Option<String>,
 }
 
 impl Supervisor {
@@ -314,6 +317,7 @@ impl Supervisor {
         }
         let compiled = load_compiled(&mut tx, &row).await?;
         let meta = task_meta(&row, compiled.config_version())?;
+        let cache_affinity = resolve_workflow_cache_affinity(&mut *tx, task, &meta.trigger).await;
         let org = row.org().map_err(|err| err.to_string())?;
         let events = TaskEvents::new(&org, &meta.project, &meta.agent, task);
         Ok(Self {
@@ -330,6 +334,7 @@ impl Supervisor {
             reattached: 0,
             unresponsive: false,
             resume: None,
+            cache_affinity,
         })
     }
 
@@ -3162,7 +3167,7 @@ impl Supervisor {
             readonly_input_slots: crate::files::file_set_slots(&self.row.files),
             mounts: self.compiled.mounts.clone(),
             workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
-            cache_affinity: None,
+            cache_affinity: self.cache_affinity.clone(),
         }
     }
 }
@@ -3186,6 +3191,55 @@ pub(crate) fn launch_runtime(compiled: &CompiledRevision) -> daimyo_launcher::Ru
     } else {
         daimyo_launcher::Runtime::Pod
     }
+}
+
+/// Abstraction over workflow-step lookup so workflow cache-affinity resolution
+/// can be unit tested without a database.
+trait WorkflowStepLookup {
+    async fn workflow_run_id(&mut self, task_id: &str) -> Option<String>;
+}
+
+impl WorkflowStepLookup for PgConnection {
+    async fn workflow_run_id(&mut self, task_id: &str) -> Option<String> {
+        match daimyo_store::workflow_steps::find_by_task(self, task_id).await {
+            Ok(Some(step)) => Some(step.workflow_run_id),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(task_id = %task_id, error = %err, "failed to look up workflow run for cache affinity");
+                None
+            }
+        }
+    }
+}
+
+/// Resolves the owning workflow run id as `cache_affinity` for workflow-spawned
+/// tasks so every step in a run shares provider-level `prompt_cache_key` /
+/// affinity headers.
+///
+/// Prefers `trigger.workflow_run_id` (persisted atomically in `tasks.trigger`
+/// at admission, avoiding any race with `workflow_steps` insertion), falling
+/// back to `workflow_steps::find_by_task` only for pre-deploy tasks.
+/// Note: Moira currently pins routing by `principal + session`, so sibling
+/// tasks carrying distinct task principals do not yet share a Moira routing pin.
+async fn resolve_workflow_cache_affinity<L: WorkflowStepLookup + ?Sized>(
+    lookup: &mut L,
+    task: &TaskId,
+    trigger: &TriggerInfo,
+) -> Option<String> {
+    if trigger.kind != daimyo_types::task::TriggerKind::Workflow {
+        return None;
+    }
+    if let Some(run_id) = trigger
+        .workflow_run_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    {
+        return Some(run_id.to_owned());
+    }
+    lookup
+        .workflow_run_id(task.as_str())
+        .await
+        .filter(|id| !id.trim().is_empty())
 }
 
 /// Loads and parses the revision a task pins.
@@ -3424,6 +3478,7 @@ mod tests {
             trigger: TriggerInfo {
                 kind: TriggerKind::Api,
                 by: "user:test".to_owned(),
+                workflow_run_id: None,
             },
             session: None,
             resume: None,
@@ -3500,6 +3555,86 @@ mod tests {
             Some(
                 r#"[{"name":"agents","url":"http://127.0.0.1:15006/agents/mcp"},{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_workflow_cache_affinity_uses_workflow_run_id_only_for_workflow_tasks() {
+        use daimyo_types::task::TriggerKind;
+
+        struct StubLookup {
+            run_id: Option<String>,
+            calls: usize,
+        }
+
+        impl super::WorkflowStepLookup for StubLookup {
+            async fn workflow_run_id(&mut self, _task_id: &str) -> Option<String> {
+                self.calls += 1;
+                self.run_id.clone()
+            }
+        }
+
+        let task = TaskId::generate();
+        let api_trigger = TriggerInfo::new(TriggerKind::Api, "user:test");
+        let mut api_lookup = StubLookup {
+            run_id: Some("01JRUN".to_owned()),
+            calls: 0,
+        };
+        assert_eq!(
+            super::resolve_workflow_cache_affinity(&mut api_lookup, &task, &api_trigger).await,
+            None
+        );
+        assert_eq!(
+            api_lookup.calls, 0,
+            "non-workflow tasks skip the step lookup"
+        );
+
+        let wf_direct =
+            TriggerInfo::new(TriggerKind::Workflow, "user:test").with_workflow_run_id("01JDIRECT");
+        let mut direct_lookup = StubLookup {
+            run_id: Some("01JFALLBACK".to_owned()),
+            calls: 0,
+        };
+        assert_eq!(
+            super::resolve_workflow_cache_affinity(&mut direct_lookup, &task, &wf_direct)
+                .await
+                .as_deref(),
+            Some("01JDIRECT")
+        );
+        assert_eq!(
+            direct_lookup.calls, 0,
+            "admitted workflow_run_id avoids racing workflow_steps insertion"
+        );
+
+        let wf_legacy = TriggerInfo::new(TriggerKind::Workflow, "user:test");
+        let mut wf_lookup = StubLookup {
+            run_id: Some("01JRUN".to_owned()),
+            calls: 0,
+        };
+        assert_eq!(
+            super::resolve_workflow_cache_affinity(&mut wf_lookup, &task, &wf_legacy)
+                .await
+                .as_deref(),
+            Some("01JRUN")
+        );
+        assert_eq!(wf_lookup.calls, 1);
+
+        let mut blank_lookup = StubLookup {
+            run_id: Some("   ".to_owned()),
+            calls: 0,
+        };
+        assert_eq!(
+            super::resolve_workflow_cache_affinity(&mut blank_lookup, &task, &wf_legacy).await,
+            None
+        );
+
+        let mut missing_lookup = StubLookup {
+            run_id: None,
+            calls: 0,
+        };
+        assert_eq!(
+            super::resolve_workflow_cache_affinity(&mut missing_lookup, &task, &wf_legacy).await,
+            None
         );
     }
 }

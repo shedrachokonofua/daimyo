@@ -2944,7 +2944,7 @@ impl Turn {
                     .structured
                     .then(|| operation.output_schema.as_ref().map(Value::to_string))
                     .flatten(),
-                plan: true,
+                plan: run.doc.plan_enabled(),
                 reasoning_effort: effective.reasoning_effort.clone(),
                 cache_key: Some(
                     cache_key(

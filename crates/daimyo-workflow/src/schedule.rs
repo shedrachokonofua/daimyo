@@ -584,6 +584,7 @@ async fn start_run(
                     model: None,
                     reasoning_effort: None,
                     deadline: None,
+                    deadline_cap: None,
                     priority: None,
                     fairness_key: None,
                 },

@@ -760,6 +760,129 @@ pub async fn list_tasks_by_run(
         .collect())
 }
 
+/// Reads the latest attempt for `(workflow_run_id, step_path)` using the
+/// table primary key (`ORDER BY attempt DESC LIMIT 1`).
+pub async fn latest(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+) -> Result<Option<WorkflowStepRow>> {
+    let row = sqlx::query(
+        "SELECT workflow_run_id, org_id, step_path, step_id, step_type, state, \
+                attempt, input, output, error, task_id, approval_id, timer_id, \
+                swarm_id, started_at, ended_at, updated_at \
+         FROM workflow_steps \
+         WHERE workflow_run_id = $1 AND step_path = $2 \
+         ORDER BY attempt DESC \
+         LIMIT 1",
+    )
+    .bind(workflow_run_id)
+    .bind(step_path)
+    .fetch_optional(conn)
+    .await?;
+    row.map(row_from_pg).transpose()
+}
+
+/// Counts script call step rows for `workflow_run_id`, excluding the runner
+/// step itself, without loading row payloads.
+pub async fn count_script_calls(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    excluded_step_path: &str,
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint \
+         FROM workflow_steps \
+         WHERE workflow_run_id = $1 AND step_path <> $2",
+    )
+    .bind(workflow_run_id)
+    .bind(excluded_step_path)
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
+/// Atomically fails a `running` or `pending` attempt while persisting its
+/// updated `input` (including resolved failure/retry metadata) and returning
+/// the updated row.
+pub async fn fail_with_input(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    error: &str,
+    input: &Value,
+) -> Result<Option<WorkflowStepRow>> {
+    let error = jsonb::text(error);
+    let input = jsonb::value(input)?;
+    let row = sqlx::query(
+        "UPDATE workflow_steps \
+         SET state = 'failed', error = $4::text, input = $5::jsonb, \
+             ended_at = now(), updated_at = now() \
+         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3 \
+           AND state IN ('running', 'pending') \
+         RETURNING workflow_run_id, org_id, step_path, step_id, step_type, state, \
+                   attempt, input, output, error, task_id, approval_id, timer_id, \
+                   swarm_id, started_at, ended_at, updated_at",
+    )
+    .bind(workflow_run_id)
+    .bind(step_path)
+    .bind(attempt)
+    .bind(error.as_ref())
+    .bind(input.as_ref())
+    .fetch_optional(conn)
+    .await?;
+    row.map(row_from_pg).transpose()
+}
+
+/// Persists updated `input` metadata on an existing step row without changing
+/// its state (for example, marking a failed retry ineligible once the call cap
+/// is reached).
+pub async fn set_input(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+    step_path: &str,
+    attempt: i32,
+    input: &Value,
+) -> Result<bool> {
+    let input = jsonb::value(input)?;
+    let result = sqlx::query(
+        "UPDATE workflow_steps \
+         SET input = $4::jsonb, updated_at = now() \
+         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3",
+    )
+    .bind(workflow_run_id)
+    .bind(step_path)
+    .bind(attempt)
+    .bind(input.as_ref())
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+fn row_from_pg(row: sqlx::postgres::PgRow) -> Result<WorkflowStepRow> {
+    let state: String = row.try_get("state")?;
+    Ok(WorkflowStepRow {
+        workflow_run_id: row.try_get("workflow_run_id")?,
+        org_id: row.try_get("org_id")?,
+        step_path: row.try_get("step_path")?,
+        step_id: row.try_get("step_id")?,
+        step_type: row.try_get("step_type")?,
+        state: crate::store::parse_enum("workflow step state", &state)?,
+        attempt: row.try_get("attempt")?,
+        input: row.try_get("input")?,
+        output: row.try_get("output")?,
+        error: row.try_get("error")?,
+        task_id: row.try_get("task_id")?,
+        approval_id: row.try_get("approval_id")?,
+        timer_id: row.try_get("timer_id")?,
+        swarm_id: row.try_get("swarm_id")?,
+        started_at: row.try_get("started_at")?,
+        ended_at: row.try_get("ended_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
 /// Append one committed transition while the engine owns the run lease.
 pub async fn append_visit(
     conn: &mut PgConnection,

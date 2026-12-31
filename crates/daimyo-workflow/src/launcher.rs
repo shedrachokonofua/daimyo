@@ -44,6 +44,9 @@ pub struct CreateTaskRequest {
     /// Optional task deadline (e.g. a script workflow's `spec.timeout`, clamped
     /// by the server's configured `deadlines.max`).
     pub deadline: Option<std::time::Duration>,
+    /// Optional absolute upper bound (e.g. an owning workflow run's deadline),
+    /// enforced without perturbing the idempotency request hash across replays.
+    pub deadline_cap: Option<chrono::DateTime<chrono::Utc>>,
     /// Optional lease-group turn priority (1 goes first, 5 last).
     pub priority: Option<i16>,
     /// Optional lease-group turn fairness key.
@@ -177,6 +180,9 @@ pub struct TaskSnapshot {
     pub value: Option<Value>,
     /// The failure message the task recorded (§14.1 `failureMessage`).
     pub failure_message: Option<String>,
+    /// Structured failure reason recorded on the task row (`tasks.failure_reason`),
+    /// used for classified retries without parsing message text.
+    pub failure_reason: Option<daimyo_types::task::FailureReason>,
 }
 
 /// Creates agent tasks for workflow steps and reports their state.

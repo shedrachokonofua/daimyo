@@ -465,6 +465,7 @@ impl TaskLauncher for FakeLauncher {
             state: existing.state,
             value,
             failure_message: existing.failure_message.clone(),
+            failure_reason: None,
         })
     }
 

@@ -99,6 +99,7 @@ impl TaskLauncher for RecordingLauncher {
             state: TaskState::Succeeded,
             value: None,
             failure_message: None,
+            failure_reason: None,
         })
     }
 
@@ -133,6 +134,7 @@ impl TaskLauncher for QuotaLauncher {
             state: TaskState::Succeeded,
             value: None,
             failure_message: None,
+            failure_reason: None,
         })
     }
 

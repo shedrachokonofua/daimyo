@@ -2,7 +2,14 @@
 
 import { describe, expect, test } from "bun:test";
 import { TaskCanceled } from "../src/events.ts";
-import { durableCall, parseAgentRef, retryPolicy, runScript, scriptOutput } from "../src/workflow-runner.ts";
+import {
+  ScriptCallError,
+  durableCall,
+  parseAgentRef,
+  retryPolicy,
+  runScript,
+  scriptOutput,
+} from "../src/workflow-runner.ts";
 
 type Seen = { method: string; path: string; body: unknown };
 
@@ -233,6 +240,158 @@ describe("parseAgentRef and cross-project agent() calls", () => {
     } finally {
       delete process.env.DAIMYO_API_URL;
       stub.close();
+    }
+  });
+
+  test("runScript forwards classified retry options in TS and Python", async () => {
+    const stub = serveScriptCalls([
+      { stepPath: "./r0", done: true, output: { ok: "ts" } },
+      { stepPath: "./r1", done: true, output: { ok: "py" } },
+    ]);
+    process.env.DAIMYO_API_URL = stub.baseUrl;
+    try {
+      const retry = {
+        maxAttempts: 3,
+        backoff: { initial: "2s", max: "10s" },
+        retryOn: ["start", "crash", "lost"],
+      };
+      await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "typescript",
+        concurrency: 2,
+        input: {},
+        seed: "01JRUN",
+        startedAt: "2026-10-10T00:00:00.000Z",
+        source: `return await agent("echo/say", {}, { key: "r0", retry: ${JSON.stringify(retry)} });`,
+      });
+      expect(stub.seen[0]!.body).toEqual({
+        workflowRunId: "01JRUN",
+        site: { phase: ".", index: 0, key: "r0" },
+        call: { kind: "agent", agent: "echo", operation: "say", input: {}, retry },
+      });
+
+      await runScript(SCOPE, {
+        workflowRunId: "01JRUN",
+        language: "python",
+        concurrency: 2,
+        input: {},
+        seed: "01JRUN",
+        startedAt: "2026-10-10T00:00:00.000Z",
+        source: `return await agent("echo/say", {}, {"key": "r1", "retry": {"maxAttempts": 3, "backoff": {"initial": "2s", "max": "10s"}, "retryOn": ["start", "crash", "lost"]}})`,
+      });
+      expect(stub.seen[1]!.body).toEqual({
+        workflowRunId: "01JRUN",
+        site: { phase: ".", index: 0, key: "r1" },
+        call: { kind: "agent", agent: "echo", operation: "say", input: {}, retry },
+      });
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      stub.close();
+    }
+  });
+
+  test("durableCall preserves structured failureReason and taskState on ScriptCallError", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json(
+          {
+            type: "https://daimyo.home.shdr.ch/errors/invalid-input",
+            detail: "the agent call failed",
+            errors: ["agent task 01JTASK failed"],
+            failureReason: "schema",
+            taskState: "failed",
+          },
+          { status: 422 },
+        );
+      },
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      let caught: unknown;
+      try {
+        await durableCall(SCOPE, "01JRUN", { phase: ".", index: 0 }, {
+          kind: "agent",
+          agent: "echo",
+          operation: "say",
+          input: {},
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ScriptCallError);
+      const err = caught as ScriptCallError;
+      expect(err.status).toBe(422);
+      expect(err.kind).toBe("invalid-input");
+      expect(err.failureReason).toBe("schema");
+      expect(err.taskState).toBe("failed");
+      expect(err.message).toContain("the agent call failed");
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
+
+  test("durableCall handles object schema validation errors without throwing TypeError", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json(
+          {
+            type: "https://daimyo.home.shdr.ch/errors/invalid-input",
+            detail: "input does not match the schema",
+            errors: [{ path: "/x", message: "missing required property" }],
+            code: "schema-error",
+          },
+          { status: 422 },
+        );
+      },
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const err = (await durableCall(SCOPE, "01JRUN", { phase: ".", index: 0 }, {
+        kind: "agent",
+        agent: "echo",
+        operation: "say",
+        input: {},
+      }).catch((e: unknown) => e)) as ScriptCallError;
+      expect(err).toBeInstanceOf(ScriptCallError);
+      expect(err.code).toBe("schema-error");
+      expect(err.message).toContain("missing required property");
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
+    }
+  });
+
+  test("non-terminal 409 (revision-not-ready) throws ScriptCallError instead of TaskCanceled", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json(
+          {
+            type: "https://daimyo.home.shdr.ch/errors/revision-not-ready",
+            status: 409,
+            detail: "revision is not ready",
+          },
+          { status: 409 },
+        );
+      },
+    });
+    process.env.DAIMYO_API_URL = `http://127.0.0.1:${server.port}`;
+    try {
+      const err = await durableCall(SCOPE, "01JRUN", { phase: ".", index: 0 }, {
+        kind: "agent",
+        agent: "echo",
+        operation: "say",
+        input: {},
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ScriptCallError);
+      expect(err).not.toBeInstanceOf(TaskCanceled);
+      expect((err as ScriptCallError).kind).toBe("revision-not-ready");
+    } finally {
+      delete process.env.DAIMYO_API_URL;
+      server.stop(true);
     }
   });
 });

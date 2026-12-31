@@ -50,7 +50,10 @@ pub use schedule::{
     Fire, ScheduleDeps, ScheduleMetrics, Skip, fire_due, run as run_schedules,
     run_with_backstop as run_schedules_with_backstop, schedule_input, schedule_principal,
 };
-pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, report_call};
+pub use script::{
+    DEFAULT_RETRYABLE_REASONS, ScriptAgentRetry, ScriptCall, ScriptCallOutcome, ScriptCallSite,
+    poll_call, report_call,
+};
 pub use triggers::TriggerConsumer;
 pub use view::{
     ApprovalQuery, ApprovalView, MachineHostView, Page, Resolution, StartWorkflow, StepOutputView,

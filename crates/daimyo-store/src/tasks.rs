@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use daimyo_types::events::CloudEvent;
@@ -1532,4 +1533,48 @@ pub async fn supersede(conn: &mut PgConnection, task: &TaskId, rewind_id: &str) 
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Lists active task IDs whose `trigger->>'workflow_run_id'` matches `run_id`,
+/// so run termination cancels children admitted between admission and step linking.
+pub async fn active_by_workflow_run(conn: &mut PgConnection, run_id: &str) -> Result<Vec<String>> {
+    let active = ACTIVE_STATES.map(|state| state.to_string());
+    let rows = sqlx::query_scalar(
+        "SELECT id FROM tasks \
+         WHERE trigger->>'workflow_run_id' = $1 \
+           AND state = ANY($2)",
+    )
+    .bind(run_id)
+    .bind(&active[..])
+    .fetch_all(conn)
+    .await?;
+    Ok(rows)
+}
+
+/// Lists `(task_id, workflow_run_id, org_id, principal)` for active tasks whose
+/// owning workflow run has already reached a terminal non-continuation state.
+pub async fn active_for_terminal_workflow_runs(
+    conn: &mut PgConnection,
+) -> Result<Vec<(String, String, String, String)>> {
+    let active = ACTIVE_STATES.map(|state| state.to_string());
+    let rows = sqlx::query(
+        "SELECT t.id, wr.id AS run_id, wr.org_id, wr.principal \
+         FROM tasks t \
+         JOIN workflow_runs wr ON wr.id = t.trigger->>'workflow_run_id' \
+         WHERE t.state = ANY($1) \
+           AND wr.state IN ('succeeded', 'failed', 'canceled', 'timed_out')",
+    )
+    .bind(&active[..])
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get("id")?,
+                row.try_get("run_id")?,
+                row.try_get("org_id")?,
+                row.try_get("principal")?,
+            ))
+        })
+        .collect()
 }

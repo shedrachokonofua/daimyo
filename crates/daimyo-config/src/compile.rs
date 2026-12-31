@@ -1854,6 +1854,7 @@ mod tests {
             max_identical_failures: None,
             temperature: None,
             reasoning_effort: None,
+            plan: None,
             models: Default::default(),
             fallback_models: Vec::new(),
         });
@@ -3593,6 +3594,31 @@ mod tests {
         assert_eq!(
             compiled.config_contents["harness"]["reasoningEffort"],
             "xhigh"
+        );
+    }
+
+    #[tokio::test]
+    async fn molecule_plan_flag_compiles_and_rejects_other_harnesses() {
+        let mut spec = molecule_agent();
+        let compiled = compile_molecule(&spec).await.unwrap();
+        assert!(compiled.config_contents["harness"].get("plan").is_none());
+
+        spec.harness.as_mut().unwrap().plan = Some(false);
+        let compiled = compile_molecule(&spec).await.unwrap();
+        assert_eq!(compiled.config_contents["harness"]["plan"], json!(false));
+
+        spec.harness.as_mut().unwrap().plan = Some(true);
+        let compiled = compile_molecule(&spec).await.unwrap();
+        assert_eq!(compiled.config_contents["harness"]["plan"], json!(true));
+
+        let mut other = harness_agent();
+        other.harness.as_mut().unwrap().plan = Some(false);
+        let failure = compile(&other).await.unwrap_err();
+        assert!(
+            failure
+                .iter()
+                .any(|c| c.message.contains("harness.plan is not supported")),
+            "{failure:?}"
         );
     }
 

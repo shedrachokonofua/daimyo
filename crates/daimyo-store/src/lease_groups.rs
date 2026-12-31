@@ -556,7 +556,15 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     } else {
         sqlx::query(
             "UPDATE tasks
-             SET deadline = deadline + ($4 - $3),
+             SET deadline = LEAST(
+                     deadline + ($4 - $3),
+                     COALESCE(
+                         (SELECT wr.deadline
+                          FROM workflow_runs wr
+                          WHERE wr.id = tasks.trigger->>'workflow_run_id'),
+                         'infinity'::timestamptz
+                     )
+                 ),
                  queue_started = true,
                  queue_waited_secs = GREATEST(0, floor(extract(epoch FROM $4 - $2))::bigint),
                  queue_entered_at = $2,

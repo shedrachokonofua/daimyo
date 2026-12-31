@@ -390,6 +390,15 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
             &mut conditions,
         );
     }
+    if harness.plan.is_some() && !harness.kind.is_molecule() {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            format!(
+                "harness.plan is not supported by the {} harness; only molecule supports it",
+                harness.kind
+            ),
+        ));
+    }
     for (name, value) in [
         ("childMaxTurns", harness.child_max_turns),
         ("answerRepairAttempts", harness.answer_repair_attempts),
@@ -706,6 +715,9 @@ fn document(
     }
     if let Some(effort) = &harness.reasoning_effort {
         document["reasoningEffort"] = Value::String(effort.clone());
+    }
+    if let Some(plan) = harness.plan {
+        document["plan"] = json!(plan);
     }
     // Resolve the default before minting so task keys include the router only
     // when the agent already grants access to it.

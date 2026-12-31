@@ -271,6 +271,7 @@ impl daimyo_workflow::TaskLauncher for ScriptedLauncher {
             state: existing.0,
             value: Some(existing.1.clone()),
             failure_message: inner.failures.get(task.as_str()).cloned(),
+            failure_reason: None,
         })
     }
 

@@ -77,6 +77,10 @@ pub struct HarnessDoc {
     /// Optional reasoning effort forwarded to molecule's `AgentConfig`.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Whether the built-in `update_plan` tool is exposed; defaults to `true`
+    /// when omitted.
+    #[serde(default)]
+    pub plan: Option<bool>,
     /// Session background jobs the revision enables (§11a.9). Absent when the
     /// agent's `sessions.backgroundJobs` is off: the runner then holds no job
     /// registry and the agent refuses `run_in_background`.
@@ -241,6 +245,11 @@ impl HarnessDoc {
     /// bash only.
     pub fn files_enabled(&self) -> bool {
         self.tools.files.enabled()
+    }
+
+    /// Whether the built-in `update_plan` tool is enabled (defaults to `true`).
+    pub fn plan_enabled(&self) -> bool {
+        self.plan.unwrap_or(true)
     }
 
     /// Whether the revision enables session background jobs.
@@ -1067,6 +1076,34 @@ mod tests {
         assert_eq!(without_dials.answer_repair_attempts, None);
         assert_eq!(without_dials.max_identical_failures, None);
         assert_eq!(without_dials.reasoning_effort, None);
+        assert_eq!(without_dials.plan, None);
+        assert!(without_dials.plan_enabled());
+
+        let with_plan_false = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "moira/strong",
+                "plan": false,
+                "tools": {"bash": false, "files": false, "web": false},
+                "operations": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(with_plan_false.plan, Some(false));
+        assert!(!with_plan_false.plan_enabled());
+
+        let with_plan_true = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "moira/strong",
+                "plan": true,
+                "tools": {"bash": false, "files": false, "web": false},
+                "operations": []
+            }
+        }))
+        .unwrap();
+        assert_eq!(with_plan_true.plan, Some(true));
+        assert!(with_plan_true.plan_enabled());
     }
 
     #[test]
