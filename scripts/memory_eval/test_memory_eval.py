@@ -317,6 +317,13 @@ class RunTest(unittest.TestCase):
 class ExitCodeTest(unittest.TestCase):
     """What a scheduled run reports to whoever watches the Job."""
 
+    def setUp(self) -> None:
+        # The command exports its summary to this endpoint, and CI sets it.
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+
     def exit_code(self, *dreams: dict, suite: str = "private", n: int = 6) -> int:
         """Runs with the outcome of each case's dream in turn; the last one repeats."""
         outcomes = iter(dreams)
