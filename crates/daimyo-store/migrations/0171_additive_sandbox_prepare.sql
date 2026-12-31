@@ -3,7 +3,6 @@
 --
 -- Additive for older servers during rolling deploys: every new column is
 -- nullable and older servers do not read them.
--- Numbered after origin/main's 0168 and 0169 so rebase stays conflict-free.
 BEGIN;
 
 ALTER TABLE sandboxes
