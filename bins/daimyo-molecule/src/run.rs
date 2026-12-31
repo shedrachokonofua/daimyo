@@ -1353,6 +1353,8 @@ impl Run {
             accepting_steers: true,
             turn_number: Some(1),
             operation,
+            engine_task: task_id.clone(),
+            cut: None,
         });
         if !delivery_id.is_empty() {
             state.delivery_order.push_back(delivery_id.to_owned());

@@ -91,6 +91,8 @@ fn spec(session: &SessionId, image: &str, upstream: &str) -> LaunchSpec {
                 upstream: format!("{upstream}/v1").parse().expect("url"),
                 token: SecretString::new("key"),
                 fallbacks: Default::default(),
+                gateway: false,
+                models: Vec::new(),
             },
             IssuedGrant::DaimyoApi {
                 name: "daimyo".to_owned(),

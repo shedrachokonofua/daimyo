@@ -1017,6 +1017,7 @@ async fn seed_org_and_agent(
                 model: Some(ModelGrant {
                     models: vec!["moira/strong".to_owned()],
                     budget_usd: Some(5.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,
