@@ -50,15 +50,100 @@ use daimyo_store::tasks::TaskPatch;
 /// Best-effort archives drain on shutdown, but cannot hold the engine open.
 const ARCHIVE_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
+/// Failure inside a session supervisor, preserving deterministic database data
+/// errors (`SQLSTATE` class `22` or `StoreError::JsonbKeyCollision`) without
+/// carrying raw database messages, details, or session content.
+#[derive(Clone, Debug)]
+pub(crate) enum SupError {
+    /// Non-data failure (network, lock/pool timeout, `25P02`, runner errors, etc.).
+    Other(String),
+    /// Deterministic data error carrying only fixed text and optional SQLSTATE.
+    Data(daimyo_store::DataError),
+}
+
+impl std::fmt::Display for SupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Other(msg) => f.write_str(msg),
+            Self::Data(err) => f.write_str(&err.safe_message()),
+        }
+    }
+}
+
+impl From<daimyo_store::DataError> for SupError {
+    fn from(err: daimyo_store::DataError) -> Self {
+        Self::Data(err)
+    }
+}
+
+impl From<daimyo_store::StoreError> for SupError {
+    fn from(err: daimyo_store::StoreError) -> Self {
+        match err.data_error() {
+            Some(data) => Self::Data(data),
+            None => Self::Other(err.to_string()),
+        }
+    }
+}
+
+impl From<SupError> for NextTurnInputsError {
+    fn from(err: SupError) -> Self {
+        Self::Supervision(err)
+    }
+}
+
+impl From<String> for SupError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
+    }
+}
+
+impl From<daimyo_broker::BrokerError> for SupError {
+    fn from(err: daimyo_broker::BrokerError) -> Self {
+        match err {
+            daimyo_broker::BrokerError::Store(err) => err.into(),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<sqlx::Error> for SupError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::from(daimyo_store::StoreError::from(err))
+    }
+}
+
 enum DriveTurnError {
     /// The runner refused an unstarted turn with `CODE_RUNNER_DRAINING` (-32004).
     Draining(String),
+    /// Deterministic data error raised while driving the turn.
+    Data(daimyo_store::DataError),
     Other(String),
 }
 
 impl From<String> for DriveTurnError {
     fn from(value: String) -> Self {
         Self::Other(value)
+    }
+}
+
+impl From<SupError> for DriveTurnError {
+    fn from(err: SupError) -> Self {
+        match err {
+            SupError::Data(data) => Self::Data(data),
+            SupError::Other(msg) => Self::Other(msg),
+        }
+    }
+}
+
+impl From<daimyo_store::StoreError> for DriveTurnError {
+    fn from(err: daimyo_store::StoreError) -> Self {
+        Self::from(SupError::from(err))
+    }
+}
+
+impl From<sqlx::Error> for DriveTurnError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::from(SupError::from(err))
     }
 }
 
@@ -78,6 +163,7 @@ enum LiveInputs {
 }
 
 enum NextTurnInputsError {
+    Supervision(SupError),
     AvailabilityHold {
         turn: Option<Box<tasks::TaskRow>>,
         message: String,
@@ -261,6 +347,8 @@ const RENEW_RETRY: Duration = Duration::from_secs(60);
 enum SuperviseExit {
     /// Went cold, closed, or stopped on shutdown.
     Clean,
+    /// Data-error close committed; release resources after clearing pending state.
+    Closed { ended: Vec<TaskId> },
     /// Molecule runner pool had no compatible capacity; defer without
     /// counting against [`START_ATTEMPTS`].
     CapacityWait(Duration),
@@ -377,7 +465,14 @@ impl SessionEngine {
                 _ = shutdown.cancelled() => break,
                 Some((id, outcome)) = completed_rx.recv() => {
                     if let Some(session) = held.remove(&id) {
-                        if let Some(due) = self.finished(&mut failures, session.clone(), outcome).await {
+                        if let Some(due) = self
+                            .finished(
+                                &mut failures,
+                                session.clone(),
+                                outcome,
+                            )
+                            .await
+                        {
                             deferred.insert(session, due);
                         }
                         scan = true;
@@ -386,12 +481,24 @@ impl SessionEngine {
                 Some(done) = supervisors.join_next_with_id() => {
                     let (id, outcome) = match done {
                         Ok((id, outcome)) => (id, outcome),
-                        Err(err) => (err.id(), Err(format!("supervisor panicked: {err}"))),
+                        Err(err) => (
+                            err.id(),
+                            Err(format!(
+                                "supervisor panicked: {err}"
+                            )),
+                        ),
                     };
                     let Some(session) = held.remove(&id) else {
                         continue;
                     };
-                    if let Some(due) = self.finished(&mut failures, session.clone(), outcome).await {
+                    if let Some(due) = self
+                        .finished(
+                            &mut failures,
+                            session.clone(),
+                            outcome,
+                        )
+                        .await
+                    {
                         deferred.insert(session, due);
                     }
                     scan = true;
@@ -420,6 +527,11 @@ impl SessionEngine {
         match outcome {
             Ok(SuperviseExit::Clean) => {
                 failures.remove(&session);
+                None
+            }
+            Ok(SuperviseExit::Closed { ended }) => {
+                failures.remove(&session);
+                release_closed(&self.deps, session, ended);
                 None
             }
             Ok(SuperviseExit::CapacityWait(backoff)) => {
@@ -454,13 +566,13 @@ impl SessionEngine {
                 pending
             }
             Err(err) => {
-                warn!(error = %err, "cold session discovery could not open a transaction");
+                warn!(error = %SupError::from(err), "cold session discovery could not open a transaction");
                 return false;
             }
         };
         let mut woke = false;
         for session in pending {
-            match crate::session::jobs::wake_cold(&self.deps, &session).await {
+            match crate::session::jobs::wake_cold_sup(&self.deps, &session).await {
                 Ok(true) => woke = true,
                 Ok(false) => {}
                 Err(err) => {
@@ -568,7 +680,7 @@ async fn sessions_with_pending(conn: &mut sqlx::PgConnection) -> Vec<SessionId> 
     daimyo_store::session_jobs::cold_with_pending(conn, CLAIM_BATCH)
         .await
         .unwrap_or_else(|err| {
-            warn!(error = %err, "cold session discovery failed");
+            warn!(error = %SupError::from(err), "cold session discovery failed");
             Vec::new()
         })
 }
@@ -597,6 +709,96 @@ fn deferred_claim_deadline(
         .map_or(now + backstop, |due| due.min(now + backstop))
 }
 
+/// Commits a `Hot -> Closed` transition for `session` after a deterministic
+/// data error, strictly fenced by active hot-lease ownership.
+///
+/// Returns `Ok(Some((ended, admitted_calls)))` when the close committed (the
+/// caller must settle `admitted_calls` and call [`release_closed`]), `Ok(None)`
+/// when the session is missing, no longer `Hot`, or leased to another replica,
+/// and `Err(SupError)` when persistence fails (preserving pod and workspace).
+async fn try_commit_data_error_close(
+    deps: &EngineDeps,
+    session: &SessionId,
+    err: &daimyo_store::DataError,
+) -> Result<Option<(Vec<TaskId>, Vec<TaskId>)>, SupError> {
+    let message = err.safe_message();
+    let mut tx = deps.store.engine_tx().await?;
+    sessions::lock_state(&mut tx, session).await?;
+    let Some(row) = sessions::get(&mut tx, session).await? else {
+        return Ok(None);
+    };
+    if !owns_hot_lease(deps, &row) {
+        warn!(
+            %session,
+            state = ?row.state,
+            lease_owner = ?row.lease_owner,
+            replica = %deps.cfg.replica_id,
+            "skipping data-error close without active hot lease ownership"
+        );
+        return Ok(None);
+    }
+    let moved =
+        sessions::transition(&mut tx, session, SessionState::Hot, SessionState::Closed).await?;
+    if !moved {
+        return Ok(None);
+    }
+    Guard::clear_capacity_wait_tx(&mut tx, session).await?;
+    let (ended, admitted_calls) =
+        end_open_turns_with_message(&mut tx, session, Some(&message)).await?;
+    for job in
+        crate::session::jobs::end_live(&mut tx, session, daimyo_types::jobs::JobState::Canceled)
+            .await?
+    {
+        crate::session::job_approvals::cancel(&mut tx, &job.id, "session:data_error").await?;
+        daimyo_store::session_jobs::append_job_event(&mut tx, &row, &job).await?;
+    }
+    crate::session::jobs::stop_agent_calls(&mut tx, &row).await?;
+    crate::session::jobs::suppress_wakes(&mut tx, session).await?;
+    crate::machine_host::close_host_store(&mut tx, crate::machine_host::HOST, session.as_str())
+        .await
+        .map_err(|e| match e {
+            crate::machine_host::CloseError::Store(err) => SupError::from(err),
+            crate::machine_host::CloseError::Host(_) => {
+                SupError::Other("closing the session machine failed".into())
+            }
+        })?;
+    daimyo_store::timers::cancel_all_session_alarms(&mut tx, session.as_str()).await?;
+    let org = row.org().map_err(|e| SupError::Other(e.to_string()))?;
+    let project = row
+        .project
+        .parse::<ProjectName>()
+        .map_err(|e| SupError::Other(e.to_string()))?;
+    let agent = row
+        .agent
+        .parse::<AgentName>()
+        .map_err(|e| SupError::Other(e.to_string()))?;
+    sessions::append_event(
+        &mut tx,
+        session,
+        super::state_event_with_reason(
+            &org,
+            &project,
+            &agent,
+            session,
+            SessionState::Closed,
+            Some(&message),
+        ),
+        Some(&session_subject(&org, &project, &agent, session)),
+    )
+    .await?;
+    sessions::release_lease(&mut tx, session, &deps.cfg.replica_id).await?;
+    tx.commit().await?;
+    Ok(Some((ended, admitted_calls)))
+}
+
+fn owns_hot_lease(deps: &EngineDeps, row: &sessions::SessionRow) -> bool {
+    row.state == SessionState::Hot
+        && row.lease_owner.as_deref() == Some(deps.cfg.replica_id.as_str())
+        && row
+            .lease_expires_at
+            .is_some_and(|expires| expires > Utc::now())
+}
+
 /// Supervises one session until it goes cold or closed, or the lease is lost.
 ///
 /// The lease is renewed on its own clock beside the supervision, so a turn
@@ -611,9 +813,52 @@ async fn supervise(
     completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<SuperviseExit, String>)>,
 ) -> Result<SuperviseExit, String> {
     let (archive_tx, mut archive_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut guard = Guard::load(&deps, &session, archive_tx).await?;
-    guard.failed = failed;
-    let lost = guard.lost.clone();
+    let lost = CancellationToken::new();
+    // Keep renewing the original claim during recovery. Releasing it for
+    // backoff would let a second replica deliver the still-open turn.
+    let work = async {
+        let result = match Guard::load(&deps, &session, archive_tx.clone()).await {
+            Ok(mut guard) => {
+                guard.failed = failed;
+                guard.lost = lost.clone();
+                Box::pin(guard.run(&shutdown)).await
+            }
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(exit) => Ok(exit),
+            Err(SupError::Other(msg)) => Err(msg),
+            Err(SupError::Data(original)) => {
+                let mut attempt = failed;
+                loop {
+                    let delay = match Box::pin(try_commit_data_error_close(
+                        &deps, &session, &original,
+                    ))
+                    .await
+                    {
+                        Ok(Some((ended, calls))) => {
+                            crate::completion::settle_admitted_calls(&deps, &calls).await;
+                            return Ok(SuperviseExit::Closed { ended });
+                        }
+                        Ok(None) => return Ok(SuperviseExit::Clean),
+                        Err(SupError::Data(err)) => {
+                            tracing::error!(%session, sqlstate = err.sqlstate(), "database rejected session close, retrying only the close in 60 seconds");
+                            RETRY_BACKOFF_CAP
+                        }
+                        Err(SupError::Other(_)) => {
+                            attempt = attempt.saturating_add(1);
+                            warn!(%session, attempt, "temporary failure closing session, retrying only the close");
+                            retry_backoff(deps.cfg.poll_interval, attempt)
+                        }
+                    };
+                    tokio::select! {
+                        _ = lost.cancelled() => return Ok(SuperviseExit::Clean),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    };
     // One worker per supervisor serializes archives without blocking turns.
     // Keeping it in this future makes cancellation drop any in-flight PUT.
     let archives = async {
@@ -624,11 +869,11 @@ async fn supervise(
     tokio::pin!(archives);
     let outcome = tokio::select! {
         biased;
-        outcome = guard.run(&shutdown) => outcome,
+        outcome = Box::pin(work) => outcome,
         never = hold_lease(&deps, &session, &lost) => match never {},
-        () = &mut archives => Err("session archive worker stopped unexpectedly".to_owned()),
+        () = &mut archives => unreachable!("sender still held"),
     };
-    drop(guard);
+    drop(archive_tx);
     // Archive draining is tracked, but no longer owns the session's claim.
     // Keep the join result too, covering a join racing this notification.
     let _ = completed.send((tokio::task::id(), outcome.clone()));
@@ -662,11 +907,11 @@ async fn hold_lease(
         let renewed = match deps.store.engine_tx().await {
             Ok(mut tx) => {
                 match sessions::renew_lease(&mut tx, session, &deps.cfg.replica_id, expires).await {
-                    Ok(held) => tx.commit().await.map(|()| held).map_err(|e| e.to_string()),
-                    Err(err) => Err(err.to_string()),
+                    Ok(held) => tx.commit().await.map(|()| held).map_err(SupError::from),
+                    Err(err) => Err(SupError::from(err)),
                 }
             }
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(SupError::from(err)),
         };
         match renewed {
             Ok(true) => {}
@@ -677,6 +922,40 @@ async fn hold_lease(
             Err(err) => warn!(%session, error = %err, "renewing the session lease failed"),
         }
     }
+}
+
+/// Cancel only requests a stop. A terminal replay confirms that the agent
+/// has stopped, including agents that finished before cancellation arrived.
+async fn agent_stopped(client: &A2aClient, id: &str) -> bool {
+    use daimyo_a2a::{A2aError, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND};
+    if matches!(
+        client.cancel(id).await,
+        Err(A2aError::Rpc {
+            code: CODE_TASK_NOT_FOUND | CODE_TASK_NOT_CANCELABLE,
+            ..
+        })
+    ) {
+        return true;
+    }
+    let replay = async {
+        let mut stream = match client.resubscribe(id).await {
+            Ok(stream) => stream,
+            Err(A2aError::Rpc {
+                code: CODE_TASK_NOT_FOUND,
+                ..
+            }) => return true,
+            Err(_) => return false,
+        };
+        while let Some(Ok(item)) = stream.next().await {
+            if matches!(item, StreamItem::Terminal(_)) {
+                return true;
+            }
+        }
+        false
+    };
+    tokio::time::timeout(CANCEL_POLL, replay)
+        .await
+        .unwrap_or(false)
 }
 
 /// The leased view of one session.
@@ -755,6 +1034,10 @@ struct Guard {
     /// Earliest retry after a failed snapshot prevented releasing an idle
     /// waiting Molecule runner slot.
     slot_release_retry_after: Option<Instant>,
+    // From selection through delivery, including before Started commits.
+    selected: Option<TaskId>,
+    agent_work: Option<(url::Url, String)>,
+    delivery_url: Option<url::Url>,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -764,22 +1047,17 @@ impl Guard {
         deps: &Arc<EngineDeps>,
         session: &SessionId,
         archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
-    ) -> Result<Self, String> {
-        let mut tx = deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|err| err.to_string())?;
+    ) -> Result<Self, SupError> {
+        let mut tx = deps.store.engine_tx().await?;
         let row = sessions::get(&mut tx, session)
-            .await
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("session {session} not found"))?;
+            .await?
+            .ok_or_else(|| SupError::Other(format!("session {session} not found")))?;
         if row.lease_owner.as_deref() != Some(deps.cfg.replica_id.as_str()) {
-            return Err(format!("session {session} is leased to another replica"));
+            return Err(SupError::Other(format!(
+                "session {session} is leased to another replica"
+            )));
         }
-        let retiring_pod = sessions::retiring_pod(&mut tx, session)
-            .await
-            .map_err(|err| err.to_string())?;
+        let retiring_pod = sessions::retiring_pod(&mut tx, session).await?;
         let (pod_revision, refreshed_revision, refreshed_digest): (
             Option<String>,
             Option<String>,
@@ -790,8 +1068,7 @@ impl Guard {
         )
         .bind(session.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(|err| err.to_string())?;
+        .await?;
         let mut pod_row = row.clone();
         // Resume intent clears the handle before relaunch. A hot session
         // must still recover the old bundle if that launch is retried.
@@ -860,18 +1137,152 @@ impl Guard {
             capacity_wait: None,
             draining_handoffs: 0,
             slot_release_retry_after: None,
+            selected: None,
+            agent_work: None,
+            delivery_url: None,
             archive_tx,
         })
     }
 
     /// Drives the session: launch, drain turns, go cold or close.
-    async fn run(&mut self, shutdown: &CancellationToken) -> Result<SuperviseExit, String> {
+    async fn run(&mut self, shutdown: &CancellationToken) -> Result<SuperviseExit, SupError> {
+        loop {
+            self.selected = None;
+            self.agent_work = None;
+            self.delivery_url = None;
+            let error = match Box::pin(self.run_session(shutdown)).await {
+                Err(SupError::Data(err)) => err,
+                other => return other,
+            };
+            let Some(task) = self.selected.take() else {
+                return Err(error.into());
+            };
+            tracing::error!(session = %self.row.id, %task, sqlstate = error.sqlstate(), "database rejected turn data");
+            let mut attempt = self.failed;
+            let stopping = Instant::now();
+            loop {
+                self.check_lease()?;
+                // A close ends the turn itself and keeps the lease, so only
+                // the row says there is nothing left to record.
+                if self.closed_elsewhere().await {
+                    self.release_lease().await;
+                    return Ok(SuperviseExit::Clean);
+                }
+                if let Some((url, id)) = &self.agent_work {
+                    let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
+                    if agent_stopped(&client, id).await {
+                        self.agent_work = None;
+                    } else if self.agent_pod_gone().await {
+                        // No agent is left to stop. The next run calls
+                        // `ensure_pod`, which takes the lost-pod path.
+                        self.agent_work = None;
+                    } else if stopping.elapsed() >= self.deps.cfg.cancel_grace {
+                        warn!(%task, "the agent did not stop in time; removing its pod");
+                        self.remove_agent_pod().await;
+                    } else {
+                        warn!(%task, "could not confirm agent cancellation");
+                    }
+                }
+                if self.agent_work.is_none() {
+                    match Box::pin(self.fail_turn_id_data_error(&task, &error)).await {
+                        Ok(true) => break,
+                        // A close can commit after the check above.
+                        Ok(false) => {
+                            self.closed_elsewhere().await;
+                            self.release_lease().await;
+                            return Ok(SuperviseExit::Clean);
+                        }
+                        Err(SupError::Data(err)) => return Err(err.into()),
+                        Err(SupError::Other(_)) => {
+                            warn!(%task, "retrying only the failed turn record")
+                        }
+                    }
+                }
+                attempt = attempt.saturating_add(1);
+                tokio::select! {
+                    _ = self.lost.cancelled() => return Ok(SuperviseExit::Clean),
+                    _ = tokio::time::sleep(retry_backoff(self.deps.cfg.poll_interval, attempt)) => {}
+                }
+            }
+            self.adopt.retain(|t| t.id != task.as_str());
+            self.cold_resume = None;
+            self.draining_handoffs = 0;
+            self.reload().await?;
+        }
+    }
+
+    /// Whether the session was closed while a failed turn waited for its
+    /// agent to stop. Releases what the close left behind (§8.5). A read
+    /// error answers `false`: the wait reads again after its backoff.
+    async fn closed_elsewhere(&self) -> bool {
+        let Ok(session) = self.session() else {
+            return false;
+        };
+        let row = async {
+            let mut conn = self.deps.store.engine_conn().await?;
+            sessions::get(&mut conn, &session).await
+        }
+        .await;
+        match row {
+            Ok(Some(row)) if row.state == SessionState::Closed => {
+                release_closed_resources(&self.deps, &session).await;
+                true
+            }
+            Ok(_) => false,
+            Err(err) => {
+                warn!(%session, error = %SupError::from(err), "reading the session before stopping its agent failed");
+                false
+            }
+        }
+    }
+
+    /// Whether `locate` confirms that the session pod no longer exists, so its
+    /// agent cannot be running. A locate error is not proof (§8.5).
+    async fn agent_pod_gone(&self) -> bool {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return false;
+        };
+        match self.deps.backend.locate(&handle).await {
+            Ok(found) => found.is_none(),
+            Err(err) => {
+                warn!(
+                    session = %self.row.id,
+                    error = %err,
+                    "locating the session pod of a failed turn failed"
+                );
+                false
+            }
+        }
+    }
+
+    /// Removes the pod of an agent that ignored its cancel. The wait only
+    /// ends once `locate` confirms the pod is gone.
+    async fn remove_agent_pod(&self) {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return;
+        };
+        if let Err(err) = self.deps.backend.finish(&handle).await {
+            warn!(session = %self.row.id, error = %err, "removing the pod of a failed turn failed");
+        }
+    }
+
+    async fn run_session(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseExit, SupError> {
         if let Some(handle) = self.retiring_pod.take() {
-            let cleaned = tear_down_pod(&self.deps, &self.session()?, Some(handle)).await;
+            let cleaned = tear_down_pod(
+                &self.deps,
+                &self.session().map_err(SupError::Other)?,
+                Some(handle),
+            )
+            .await;
             let outcome = if cleaned {
                 self.clear_retiring_pod().await
             } else {
-                Err("retiring session pod cleanup failed".to_owned())
+                Err(SupError::Other(
+                    "retiring session pod cleanup failed".to_owned(),
+                ))
             };
             // Retain ownership on a recovery error so the engine's
             // owner-guarded defer can apply its normal retry backoff.
@@ -894,7 +1305,7 @@ impl Guard {
                 return Ok(SuperviseExit::CapacityWait(backoff));
             }
         }
-        let mut url = match self.ensure_pod().await? {
+        let mut url = match Box::pin(self.ensure_pod()).await? {
             EnsurePod::Ready(url) => url,
             EnsurePod::Done => return Ok(SuperviseExit::Clean),
             EnsurePod::CapacityWait(backoff) => {
@@ -908,14 +1319,18 @@ impl Guard {
                 self.release_lease().await;
                 return Ok(SuperviseExit::Clean);
             }
-            self.check_lease()?;
+            self.check_lease().map_err(SupError::Other)?;
+            self.selected = None;
+            self.agent_work = None;
+            self.delivery_url = None;
             wake.drain();
             self.reload().await?;
             if self.row.state == SessionState::Closed {
                 // The closing call releases the pod as well; whichever side
                 // takes it saves and tears down, the other leaves it alone.
                 // Trying here covers a closing replica that died first.
-                release_closed_resources(&self.deps, &self.session()?).await;
+                release_closed_resources(&self.deps, &self.session().map_err(SupError::Other)?)
+                    .await;
                 return Ok(SuperviseExit::Clean);
             }
             if self.expired().await? {
@@ -927,29 +1342,27 @@ impl Guard {
             {
                 self.active_turn = adopted.task_id().ok();
             }
-            self.maintain_grants().await;
-            let session = self.session()?;
+            self.maintain_grants().await?;
+            let session = self.session().map_err(SupError::Other)?;
             self.recover_steers().await?;
             // A turn the dead supervisor left in flight runs before any queued
             // turn, so the next one never races it (§8.5).
             let next = if self.adopt.is_empty() {
-                let mut tx = self
-                    .deps
-                    .store
-                    .engine_tx()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let mut tx = self.deps.store.engine_tx().await?;
                 let enabled = self.deliveries_enabled();
                 let turn =
-                    crate::session::jobs::select_next(&self.deps, &mut tx, &session, enabled)
+                    crate::session::jobs::select_next_sup(&self.deps, &mut tx, &session, enabled)
                         .await?;
-                tx.commit().await.map_err(|e| e.to_string())?;
+                tx.commit().await?;
                 turn.map(|turn| (turn, Delivery::Fresh))
             } else {
                 Some((self.adopt.remove(0), Delivery::Adopt))
             };
             match next {
                 Some((mut turn, delivery)) => {
+                    self.selected = Some(turn.task_id()?);
+                    self.delivery_url = Some(url.clone());
+                    self.agent_work = turn.a2a_task_id.clone().map(|id| (url.clone(), id));
                     if delivery == Delivery::Fresh {
                         let mut place = LogWake::task(&self.deps.store, &turn.id);
                         if self.cancel_pending_if_requested(&mut turn).await? {
@@ -975,7 +1388,7 @@ impl Guard {
                                             return Ok(SuperviseExit::CapacityWait(backoff));
                                         }
                                     }
-                                    url = match self.ensure_pod().await? {
+                                    url = match Box::pin(self.ensure_pod()).await? {
                                         EnsurePod::Ready(url) => url,
                                         EnsurePod::Done => return Ok(SuperviseExit::Clean),
                                         EnsurePod::CapacityWait(backoff) => {
@@ -993,14 +1406,18 @@ impl Guard {
                         if crate::session::jobs::opted_in(&self.compiled.config_contents)
                             && self.jobs_pin().await?
                         {
-                            return Err(crate::session::jobs::rotation_conflict(&session)
-                                .detail
-                                .unwrap_or_else(|| "session has live background jobs".to_owned()));
+                            return Err(SupError::Other(
+                                crate::session::jobs::rotation_conflict(&session)
+                                    .detail
+                                    .unwrap_or_else(|| {
+                                        "session has live background jobs".to_owned()
+                                    }),
+                            ));
                         }
                         if !self.cycle_revision().await? {
                             continue;
                         }
-                        url = match self.ensure_pod().await? {
+                        url = match Box::pin(self.ensure_pod()).await? {
                             EnsurePod::Ready(url) => url,
                             EnsurePod::Done => return Ok(SuperviseExit::Clean),
                             EnsurePod::CapacityWait(backoff) => {
@@ -1037,7 +1454,7 @@ impl Guard {
                                     }
                                     self.row.pod_handle = None;
                                     self.clear_loaded_inputs();
-                                    url = match self.ensure_pod().await? {
+                                    url = match Box::pin(self.ensure_pod()).await? {
                                         EnsurePod::Ready(url) => url,
                                         EnsurePod::Done => return Ok(SuperviseExit::Clean),
                                         EnsurePod::CapacityWait(backoff) => {
@@ -1052,9 +1469,9 @@ impl Guard {
                         crate::session::jobs::reconcile(&self.deps, &session, &url).await?;
                         crate::session::jobs::flush_stops(&self.deps, &session, &url).await?;
                     }
-                    let turn_result = self
-                        .drive_turn(&url, turn.clone(), delivery, shutdown)
-                        .await;
+                    self.delivery_url = Some(url.clone());
+                    let turn_result =
+                        Box::pin(self.drive_turn(&url, turn.clone(), delivery, shutdown)).await;
                     self.active_turn = None;
                     match turn_result {
                         Ok(()) => {
@@ -1078,6 +1495,7 @@ impl Guard {
                                 }
                             };
                         }
+                        Err(DriveTurnError::Data(err)) => return Err(err.into()),
                         // The cached URL did not answer. A locate that finds
                         // the pod gone is the vanished-pod path, not a
                         // supervision failure. The turn just driven never
@@ -1101,7 +1519,7 @@ impl Guard {
                             if !resuming && self.go_cold_unless_queued(None).await? {
                                 return Ok(SuperviseExit::Clean);
                             }
-                            url = match self.ensure_pod().await? {
+                            url = match Box::pin(self.ensure_pod()).await? {
                                 EnsurePod::Ready(url) => url,
                                 EnsurePod::Done => return Ok(SuperviseExit::Clean),
                                 EnsurePod::CapacityWait(backoff) => {
@@ -1109,7 +1527,7 @@ impl Guard {
                                 }
                             };
                         }
-                        Err(DriveTurnError::Other(err)) => return Err(err),
+                        Err(DriveTurnError::Other(err)) => return Err(SupError::Other(err)),
                     }
                 }
                 None if self.evict_requested() && !self.jobs_pin().await? => {
@@ -1139,7 +1557,7 @@ impl Guard {
                     if !resuming && self.go_cold_unless_queued(None).await? {
                         return Ok(SuperviseExit::Clean);
                     }
-                    url = match self.ensure_pod().await? {
+                    url = match Box::pin(self.ensure_pod()).await? {
                         EnsurePod::Ready(url) => url,
                         EnsurePod::Done => return Ok(SuperviseExit::Clean),
                         EnsurePod::CapacityWait(backoff) => {
@@ -1199,59 +1617,44 @@ impl Guard {
 
     /// Whether the session's lifetime is over. A turn that waits for a place
     /// has it still to be moved.
-    async fn expired(&self) -> Result<bool, String> {
+    async fn expired(&self) -> Result<bool, SupError> {
         if self.row.expires_at > Utc::now() {
             return Ok(false);
         }
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        lease_groups::session_waits(&mut tx, &self.row.id)
-            .await
-            .map(|waits| !waits)
-            .map_err(|e| e.to_string())
+        let mut tx = self.deps.store.engine_tx().await?;
+        let waits = lease_groups::session_waits(&mut tx, &self.row.id).await?;
+        Ok(!waits)
     }
 
     /// Settles a pending turn immediately as `canceled` when cancellation was
     /// already requested (for example, withdrawn on machine state exit), so it
     /// neither waits for a lease-group place nor launches a pod.
-    async fn cancel_pending_if_requested(&self, turn: &mut tasks::TaskRow) -> Result<bool, String> {
-        let task = turn.task_id().map_err(|e| format!("{e}"))?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let canceled = tasks::cancel_requested(&mut tx, &task)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+    async fn cancel_pending_if_requested(
+        &self,
+        turn: &mut tasks::TaskRow,
+    ) -> Result<bool, SupError> {
+        let task = turn.task_id().map_err(|e| SupError::Other(e.to_string()))?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let canceled = tasks::cancel_requested(&mut tx, &task).await?;
+        tx.commit().await?;
         if !canceled {
             return Ok(false);
         }
-        let events = turn_events(turn)?;
+        let events = turn_events(turn).map_err(SupError::Other)?;
         let admitted = self.admit_pending_input_turn(turn, &events).await?;
         Ok(!admitted)
     }
 
     /// Takes the place of `turn` in the project's lease group, or tells where
     /// it stands (INV-LEASE-11).
-    async fn stand(&self, turn: &tasks::TaskRow) -> Result<Standing, String> {
-        let task: TaskId = turn.id.parse().map_err(|e| format!("{e}"))?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let standing = lease_groups::stand(&mut tx, &task)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+    async fn stand(&self, turn: &tasks::TaskRow) -> Result<Standing, SupError> {
+        let task: TaskId = turn
+            .id
+            .parse()
+            .map_err(|e| SupError::Other(format!("{e}")))?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let standing = lease_groups::stand(&mut tx, &task).await?;
+        tx.commit().await?;
         if let Standing::Begun { group, waited } = &standing {
             let metrics = &self.deps.metrics;
             metrics.observe_lease_wait(&self.row.org_id, group, *waited);
@@ -1273,7 +1676,7 @@ impl Guard {
     async fn clear_capacity_wait_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         session: &SessionId,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupError> {
         sqlx::query(
             "UPDATE sessions
              SET capacity_wait_until = NULL,
@@ -1286,8 +1689,7 @@ impl Guard {
         )
         .bind(session.as_str())
         .execute(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         Ok(())
     }
 
@@ -1297,23 +1699,17 @@ impl Guard {
     /// future. Once elapsed, clears `capacity_wait_until` (preserving
     /// `capacity_wait_since` and `capacity_attempts` until a start succeeds)
     /// and wakes the lease-group filler so released turns can re-enter line.
-    async fn check_capacity_wait(&self) -> Result<Option<Duration>, String> {
+    async fn check_capacity_wait(&self) -> Result<Option<Duration>, SupError> {
         if self.row.runtime != "molecule" {
             return Ok(None);
         }
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> =
             sqlx::query_as("SELECT capacity_wait_until, now() FROM sessions WHERE id = $1")
                 .bind(session.as_str())
                 .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         let Some((Some(until), db_now)) = row else {
             return Ok(None);
         };
@@ -1327,55 +1723,40 @@ impl Guard {
         sqlx::query("UPDATE sessions SET capacity_wait_until = NULL WHERE id = $1")
             .bind(session.as_str())
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        daimyo_store::log_wake::notify_work(&mut tx, lease_groups::WAKE_TOPIC)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+            .await?;
+        daimyo_store::log_wake::notify_work(&mut tx, lease_groups::WAKE_TOPIC).await?;
+        tx.commit().await?;
         Ok(None)
     }
 
-    async fn has_capacity_wait_since(&self) -> Result<bool, String> {
+    async fn has_capacity_wait_since(&self) -> Result<bool, SupError> {
         if self.row.runtime != "molecule" {
             return Ok(false);
         }
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let waiting: Option<bool> = sqlx::query_scalar(
             "SELECT capacity_wait_since IS NOT NULL FROM sessions WHERE id = $1",
         )
         .bind(&self.row.id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         Ok(waiting == Some(true))
     }
 
     /// Persists a bounded Molecule capacity wait, releases any unusable held
     /// turn lease back to `'waiting'` without losing rank or seniority, and
     /// leaves pending turns queued past [`START_ATTEMPTS`].
-    async fn defer_molecule_capacity(&mut self, error: &str) -> Result<Option<Duration>, String> {
+    async fn defer_molecule_capacity(&mut self, error: &str) -> Result<Option<Duration>, SupError> {
         self.tear_down().await;
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let row: Option<(i32, Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
             "SELECT capacity_attempts, capacity_wait_since, now()
              FROM sessions WHERE id = $1 FOR UPDATE",
         )
         .bind(session.as_str())
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let Some((attempts, since, db_now)) = row else {
             return Ok(None);
         };
@@ -1406,12 +1787,10 @@ impl Guard {
         .bind(db_now)
         .bind(next_attempt)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        let released = lease_groups::release_unusable_turn_places(&mut tx, session.as_str())
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        .await?;
+        let released =
+            lease_groups::release_unusable_turn_places(&mut tx, session.as_str()).await?;
+        tx.commit().await?;
         warn!(
             %session,
             attempt = next_attempt,
@@ -1429,46 +1808,32 @@ impl Guard {
         &self,
         turn: &mut tasks::TaskRow,
         waiting_for_place: bool,
-    ) -> Result<bool, String> {
-        let task = turn.task_id().map_err(|e| format!("{e}"))?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &self.session()?)
-            .await
-            .map_err(|e| e.to_string())?;
-        let Some(current) = tasks::get_for_update(&mut tx, &task)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
+    ) -> Result<bool, SupError> {
+        let task = turn
+            .task_id()
+            .map_err(|e| SupError::Other(format!("{e}")))?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let session = self.session().map_err(SupError::Other)?;
+        sessions::lock_state(&mut tx, &session).await?;
+        let Some(current) = tasks::get_for_update(&mut tx, &task).await? else {
             return Ok(false);
         };
         if current.state != TaskState::Pending {
             return Ok(false);
         }
-        if tasks::cancel_requested(&mut tx, &task)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        if tasks::cancel_requested(&mut tx, &task).await? {
             // Let explicit cancellation win over deadline settlement.
             return Ok(false);
         }
         let expired = if waiting_for_place {
-            lease_groups::parent_deadline_passed(&mut tx, &task)
-                .await
-                .map_err(|e| e.to_string())?
+            lease_groups::parent_deadline_passed(&mut tx, &task).await?
         } else {
-            lease_groups::session_turn_expired_before_start(&mut tx, &task)
-                .await
-                .map_err(|e| e.to_string())?
+            lease_groups::session_turn_expired_before_start(&mut tx, &task).await?
         };
         let Some(effective_deadline) = expired else {
             return Ok(false);
         };
-        let events = turn_events(&current)?;
+        let events = turn_events(&current).map_err(SupError::Other)?;
         self.timeout_locked_pending_turn(
             tx,
             turn,
@@ -1488,7 +1853,7 @@ impl Guard {
         events: &TaskEvents,
         effective_deadline: DateTime<Utc>,
         message: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, SupError> {
         sqlx::query(
             "UPDATE tasks
              SET deadline = LEAST(deadline, $2),
@@ -1499,13 +1864,13 @@ impl Guard {
         .bind(task.as_str())
         .bind(effective_deadline)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let mut state = TaskState::Pending;
         let mut admitted_calls = Vec::new();
         for input in [TaskInput::Admit, TaskInput::Cancel { deadline: true }] {
-            self.check_lease()?;
-            let (to, reason) = next_state(state, input).map_err(|e| e.to_string())?;
+            self.check_lease().map_err(SupError::Other)?;
+            let (to, reason) =
+                next_state(state, input).map_err(|e| SupError::Other(e.to_string()))?;
             let mut event = events.state(to, reason);
             if to.is_terminal() {
                 event.data["message"] = json!(message);
@@ -1529,13 +1894,13 @@ impl Guard {
             {
                 Ok(transitioned) => transitioned,
                 Err(daimyo_store::StoreError::StaleState) => return Ok(false),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(e.into()),
             };
             admitted_calls.extend(transitioned.admitted_calls);
             state = to;
         }
-        self.check_lease()?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        self.check_lease().map_err(SupError::Other)?;
+        tx.commit().await?;
         crate::completion::settle_admitted_calls(&self.deps, &admitted_calls).await;
         turn.state = state;
         turn.deadline = turn.deadline.min(effective_deadline);
@@ -1548,22 +1913,16 @@ impl Guard {
     async fn place_before_pod(
         &mut self,
         shutdown: &CancellationToken,
-    ) -> Result<PlaceOutcome, String> {
+    ) -> Result<PlaceOutcome, SupError> {
         let mut settled_any = false;
         while self.row.pod_handle.is_none() && self.in_flight_turns().await?.is_empty() {
+            self.selected = None;
             if let Some(remaining) = self.check_capacity_wait().await? {
                 return Ok(PlaceOutcome::CapacityWait(remaining));
             }
-            let session = self.session()?;
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
-            let next = sessions::next_pending_turn(&mut tx, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+            let session = self.session().map_err(SupError::Other)?;
+            let mut tx = self.deps.store.engine_tx().await?;
+            let next = sessions::next_pending_turn(&mut tx, &session).await?;
             drop(tx);
             let Some(mut turn) = next else {
                 // If all queued turns were canceled or expired while waiting
@@ -1576,6 +1935,7 @@ impl Guard {
                 }
                 break;
             };
+            self.selected = Some(turn.task_id()?);
             let mut place = LogWake::task(&self.deps.store, &turn.id);
             if self.cancel_pending_if_requested(&mut turn).await? {
                 settled_any = true;
@@ -1602,7 +1962,7 @@ impl Guard {
                 self.release_lease().await;
                 return Ok(PlaceOutcome::Done);
             }
-            self.check_lease()?;
+            self.check_lease().map_err(SupError::Other)?;
             self.reload().await?;
             match self.row.state {
                 SessionState::Hot => {}
@@ -1620,7 +1980,7 @@ impl Guard {
     }
 
     /// Starts the pod when the session has none, restoring a saved workspace.
-    async fn ensure_pod(&mut self) -> Result<EnsurePod, String> {
+    async fn ensure_pod(&mut self) -> Result<EnsurePod, SupError> {
         self.capacity_wait = None;
         match self.ensure_pod_inner().await? {
             Some(url) => Ok(EnsurePod::Ready(url)),
@@ -1633,10 +1993,8 @@ impl Guard {
 
     /// Inner body of [`Self::ensure_pod`]: `None` means either the session
     /// ended or [`Self::capacity_wait`] was armed.
-    async fn ensure_pod_inner(&mut self) -> Result<Option<url::Url>, String> {
-        super::rewind::finish_restore(&self.deps, &self.row.id)
-            .await
-            .map_err(|e| format!("workspace restoring: {e:?}"))?;
+    async fn ensure_pod_inner(&mut self) -> Result<Option<url::Url>, SupError> {
+        super::rewind::finish_restore_checked(&self.deps, &self.row.id).await?;
         // Capture claim timestamps before any S3 `journal_manifest()` or locate
         // I/O so the cold-resume `claim` metric measures real claim latency.
         let claimed_at = Utc::now();
@@ -1679,7 +2037,7 @@ impl Guard {
                         return Ok(None);
                     }
                 }
-                Err(err) => return Err(err.to_string()),
+                Err(err) => return Err(SupError::Other(err.to_string())),
             }
         }
         // A missing handle with pending intent is not another pod loss.
@@ -1692,12 +2050,7 @@ impl Guard {
         // A vanished pod needs no upgrade cycle. Durable in-flight work still
         // resumes on its original revision; an idle replacement starts current.
         if self.resume_turn.is_none() && self.row.revision != self.pod_revision {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut tx = self.deps.store.engine_tx().await?;
             self.compiled = load_compiled(&mut tx, &self.row).await?;
             drop(tx);
             self.pod_revision = self.row.revision.clone();
@@ -1728,7 +2081,7 @@ impl Guard {
         let journal_manifest = if fresh_pvc_without_history {
             None
         } else {
-            self.journal_manifest().await
+            self.journal_manifest().await?
         };
         // On a normal cold resume (no in-flight turn recovery), when a session's
         // journal chain has accumulated increments and a proven covering cold
@@ -1841,10 +2194,10 @@ impl Guard {
                 .store
                 .engine_tx()
                 .await
-                .map_err(|e| (false, e.to_string()))?;
-            let org = self.org().map_err(|e| (false, e))?;
-            let project = self.project().map_err(|e| (false, e))?;
-            let session = self.session().map_err(|e| (false, e))?;
+                .map_err(|e| (false, SupError::from(e)))?;
+            let org = self.org().map_err(|e| (false, e.into()))?;
+            let project = self.project().map_err(|e| (false, e.into()))?;
+            let session = self.session().map_err(|e| (false, e.into()))?;
             let mounts = crate::memory::workload_mounts(
                 &mut tx,
                 &org,
@@ -1852,11 +2205,11 @@ impl Guard {
                 &Workload::Session(session),
             )
             .await
-            .map_err(|e| (false, e.to_string()))?;
+            .map_err(|e| (false, SupError::from(e)))?;
             drop(tx);
             crate::memory::resolve_mounts(&self.deps, &org, &project, &mounts)
                 .await
-                .map_err(|e| (true, e.to_string()))
+                .map_err(|e| (true, SupError::Other(e.to_string())))
         };
         let (inputs_res, mint_res, memory_res) =
             tokio::join!(self.next_turn_inputs(), self.mint_set(), memory_fut);
@@ -1884,24 +2237,28 @@ impl Guard {
                 if self.go_cold_unless_queued(None).await? {
                     return Ok(None);
                 }
-                return Err(
+                return Err(SupError::Other(
                     "retrying session launch for next queued turn after availability hold"
                         .to_owned(),
-                );
+                ));
             }
+            Err(NextTurnInputsError::Supervision(err)) => return Err(err),
             Err(NextTurnInputsError::Other(err)) => {
                 if mint_res.is_ok() {
                     self.tear_down().await;
                 }
-                return Err(err);
+                return Err(SupError::Other(err));
             }
         };
         let (set, grants_expire) = match mint_res {
             Ok(minted) => minted,
+            Err(err @ SupError::Data(_)) => return Err(err),
             // The broker rolled back what it minted; a mint failure is a
             // start failure, retried like one and then failing the turns.
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
-                return Err(format!("minting the session's grants failed: {err}"));
+                return Err(SupError::Other(format!(
+                    "minting the session's grants failed: {err}"
+                )));
             }
             Err(err) => {
                 self.fail_start(&format!("minting the session's grants failed: {err}"))
@@ -1911,7 +2268,7 @@ impl Guard {
         };
         let set = self
             .with_journal_sink(set, &journal_manifest, pvc_cfg.is_some())
-            .await;
+            .await?;
         if set.file.journal.is_none()
             && self
                 .resume
@@ -1924,7 +2281,7 @@ impl Guard {
                 return Ok(None);
             }
             self.tear_down().await;
-            return Err(error.to_owned());
+            return Err(SupError::Other(error.to_owned()));
         }
         let memory = match memory_res {
             Ok(memory) => memory,
@@ -1939,29 +2296,21 @@ impl Guard {
             }
         };
         let generation = if self.deliveries_enabled() {
-            let session = self.session()?;
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
-            sessions::lock_state(&mut tx, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+            let session = self.session().map_err(SupError::Other)?;
+            let mut tx = self.deps.store.engine_tx().await?;
+            sessions::lock_state(&mut tx, &session).await?;
             // The previous process is already gone on this path: ensure_pod
             // only launches when locate returned none or there was no handle.
             let generation =
                 crate::session::jobs::assign_launch_generation(&mut tx, &session, true, &self.row)
-                    .await
-                    .map_err(|err| err.detail.unwrap_or(err.title))?;
-            tx.commit().await.map_err(|e| e.to_string())?;
+                    .await?;
+            tx.commit().await?;
             Some(generation)
         } else {
             None
         };
         let workspace = if let Some(pvc_cfg) = &pvc_cfg {
-            let workload = Workload::Session(self.session()?);
+            let workload = Workload::Session(self.session().map_err(SupError::Other)?);
             let claim_name = self
                 .row
                 .workspace_pvc
@@ -1986,29 +2335,33 @@ impl Guard {
         } else {
             daimyo_launcher::WorkspaceVolume::EmptyDir
         };
-        let mut spec = self.launch_spec(
-            set.file.clone(),
-            restore,
-            journal_restore,
-            next_inputs.presigned.clone(),
-            next_inputs.readonly_input_slots.clone(),
-            memory,
-            generation.as_deref(),
-            workspace,
-        )?;
+        let mut spec = self
+            .launch_spec(
+                set.file.clone(),
+                restore,
+                journal_restore,
+                next_inputs.presigned.clone(),
+                next_inputs.readonly_input_slots.clone(),
+                memory,
+                generation.as_deref(),
+                workspace,
+            )
+            .map_err(SupError::Other)?;
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
         // Re-check session grant revocation right before starting the pod (1.4, R2 §2.3);
         // fail closed on DB errors without marking drained.
-        let session_id_pre = self.session()?;
+        let session_id_pre = self.session().map_err(SupError::Other)?;
         let pre_start_revoked = match self.deps.store.engine_conn().await {
             Ok(mut conn) => {
                 match daimyo_store::grant_state::get_session(&mut conn, &session_id_pre).await {
                     Ok(Some(s)) => Ok(s.grant_revoked_epoch.is_some()),
-                    Ok(None) => Err("session row missing before launch".to_owned()),
-                    Err(err) => Err(format!("reading session grant_state before launch: {err}")),
+                    Ok(None) => Err(SupError::Other(
+                        "session row missing before launch".to_owned(),
+                    )),
+                    Err(err) => Err(err.into()),
                 }
             }
-            Err(err) => Err(format!("DB unavailable before session launch: {err}")),
+            Err(err) => Err(err.into()),
         };
         match pre_start_revoked {
             Ok(true) => {
@@ -2038,6 +2391,9 @@ impl Guard {
                         .revoke_set(&mut conn, &Workload::Session(session_id_pre), &set.id)
                         .await;
                 }
+                let SupError::Other(reason) = reason else {
+                    return Err(reason);
+                };
                 self.fail_start(&reason).await?;
                 return Ok(None);
             }
@@ -2082,6 +2438,7 @@ impl Guard {
                 ) {
                     match self.covered_snapshot().await {
                         Ok(fallback) => fallback,
+                        Err(err @ SupError::Data(_)) => return Err(err),
                         Err(proof_error) => {
                             warn!(session = %self.row.id, error = %proof_error, "covering snapshot could not be proven");
                             None
@@ -2140,7 +2497,7 @@ impl Guard {
                 // memory): hand the grants back and let the run loop retry
                 // after a backoff, the turns still queued.
                 self.tear_down().await;
-                return Err(format!("session pod did not start: {err}"));
+                return Err(SupError::Other(format!("session pod did not start: {err}")));
             }
             Err(err) => {
                 self.fail_start(&err.to_string()).await?;
@@ -2149,7 +2506,7 @@ impl Guard {
         };
         // Fail closed on DB errors when re-checking session revocation after `start` (R2 §2.3, R3 G2).
         // Zero DB connections or locks are held across backend I/O.
-        let session_id = self.session()?;
+        let session_id = self.session().map_err(SupError::Other)?;
         let session_workload = Workload::Session(session_id.clone());
         let revoked_during_start = match self.deps.store.engine_conn().await {
             Ok(mut conn) => {
@@ -2187,7 +2544,7 @@ impl Guard {
             {
                 self.row.pod_handle = Some(handle.0.clone());
                 if self.tear_down().await {
-                    return Err(format!("checking scoped git grants before launch: {err}"));
+                    return Err(format!("checking scoped git grants before launch: {err}").into());
                 }
             }
             // fail_start tears down the pod, including a second attempt if
@@ -2212,19 +2569,13 @@ impl Guard {
             launch_started.elapsed().as_secs_f64(),
         );
         let session = session_id;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let (state, owner, revoked_epoch): (String, Option<String>, Option<i64>) = sqlx::query_as(
             "SELECT state, lease_owner, grant_revoked_epoch FROM sessions WHERE id = $1 FOR UPDATE",
         )
         .bind(session.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         if revoked_epoch.is_some() {
             drop(tx);
             self.abort_revoked_session_launch(&handle, &session, &session_workload, &set.id)
@@ -2238,12 +2589,14 @@ impl Guard {
                 self.tear_down().await;
                 return Ok(None);
             }
-            return Err("session lost its hot lease during pod launch".to_owned());
+            return Err(SupError::Other(
+                "session lost its hot lease during pod launch".to_owned(),
+            ));
         }
         debug!(%session, revision = %self.pod_revision, "the session pod started");
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(SupError::from)?;
         sqlx::query(
             "UPDATE sessions
              SET pod_revision = $2,
@@ -2256,44 +2609,44 @@ impl Guard {
         .bind(&self.pod_revision)
         .execute(&mut *tx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(SupError::from)?;
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(SupError::from)?;
         if let daimyo_launcher::WorkspaceVolume::Pvc { claim_name, .. } = &spec.workspace {
             sessions::set_workspace_pvc(&mut tx, &session, claim_name)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(SupError::from)?;
         }
         if self.cold_resume.is_some() {
             // The resumed pod is up: the stamp has been served, so its
             // relaunch while hot never starts a second span (§15.4).
             sessions::clear_warm(&mut tx, &session)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(SupError::from)?;
         }
         let queued = if self.resume_turn.is_none() {
             sessions::next_pending_turn(&mut tx, &session)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(SupError::from)?
         } else {
             None
         };
         if let Some(turn) = queued {
-            let context = serde_json::to_value(SessionDelivery {
+            let context = daimyo_store::jsonb::encode(&SessionDelivery {
                 resumed,
                 message: None,
                 durable_resume_pending: false,
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(SupError::from)?;
             sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
                 .bind(&turn.id)
                 .bind(context)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(SupError::from)?;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(SupError::from)?;
         if self.cold_resume.is_some() {
             self.row.warmed_at = None;
             self.row.warm_trigger = None;
@@ -2312,7 +2665,7 @@ impl Guard {
         // session held is superseded now.
         self.sync_grants_to_compiled();
         self.grants_set = Some(set.id);
-        self.revoke_superseded().await;
+        self.revoke_superseded().await?;
         // The resumed pod is ready: `launch` ends here for either trigger.
         if let Some(resume) = &mut self.cold_resume {
             let now = Instant::now();
@@ -2338,29 +2691,23 @@ impl Guard {
 
     /// Re-read the current committed manifest: a snapshot must cover state-only
     /// flushes too, and its proof must name exactly the object being restored.
-    async fn covered_snapshot(&self) -> Result<Option<url::Url>, String> {
+    async fn covered_snapshot(&self) -> Result<Option<url::Url>, SupError> {
         let Some(key) = &self.row.workspace_ref else {
             return Ok(None);
         };
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let saved: Option<Value> = sqlx::query_scalar(
             "SELECT workspace_journal_position FROM sessions WHERE id = $1 AND workspace_ref = $2",
         )
         .bind(&self.row.id)
         .bind(key)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
         .flatten();
         drop(tx);
         let Some(current) = self
             .journal_manifest()
-            .await
+            .await?
             .and_then(|manifest| manifest.committed_position())
         else {
             return Ok(None);
@@ -2385,12 +2732,7 @@ impl Guard {
         shutdown: &CancellationToken,
     ) -> Result<(), DriveTurnError> {
         if !self.compiled.requirements.is_empty() {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut conn = self.deps.store.engine_conn().await?;
             daimyo_config::egress::check_placement(
                 &mut conn,
                 &turn.org_id,
@@ -2408,17 +2750,11 @@ impl Guard {
             if self.row.state != SessionState::Hot {
                 return Ok(());
             }
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut tx = self.deps.store.engine_tx().await?;
             turn = tasks::get(&mut tx, &task)
-                .await
-                .map_err(|e| e.to_string())?
+                .await?
                 .ok_or_else(|| format!("turn {task} disappeared"))?;
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             if turn.state.is_terminal() {
                 return Ok(());
             }
@@ -2432,7 +2768,7 @@ impl Guard {
             return self
                 .finish_cancel(&client, &task, &mut turn, &events)
                 .await
-                .map_err(DriveTurnError::Other);
+                .map_err(DriveTurnError::from);
         }
         // A live pod may refuse resubscription forever; cancellation and the
         // deadline must still settle its turn before any network reattach.
@@ -2443,7 +2779,7 @@ impl Guard {
                 return self
                     .cancel_turn(&client, &task, &mut turn, &events, !canceled && deadline)
                     .await
-                    .map_err(DriveTurnError::Other);
+                    .map_err(DriveTurnError::from);
             }
         }
         if delivery == Delivery::Fresh && !self.admit_pending_input_turn(&mut turn, &events).await?
@@ -2492,7 +2828,7 @@ impl Guard {
                 )
                 .await
                 .map(|_| ())
-                .map_err(DriveTurnError::Other);
+                .map_err(DriveTurnError::from);
         }
         if turn.state == TaskState::Admitted {
             self.transition_turn(
@@ -2537,28 +2873,30 @@ impl Guard {
                     Err(e) => break Err(e),
                 },
             };
-            let flow = match self
-                .consume(&client, stream, &task, &mut turn, &events, shutdown)
-                .await
-            {
-                Ok(f) => f,
-                Err(e) => break Err(e.into()),
-            };
+            let flow =
+                match Box::pin(self.consume(&client, stream, &task, &mut turn, &events, shutdown))
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => break Err(e.into()),
+                };
             if flow == TurnFlow::Ended {
                 break Ok(());
             }
-            self.maintain_grants().await;
+            if let Err(e) = self.maintain_grants().await {
+                break Err(e.into());
+            }
             let mut tx = match self.deps.store.engine_tx().await {
                 Ok(tx) => tx,
-                Err(e) => break Err(e.to_string().into()),
+                Err(e) => break Err(e.into()),
             };
             turn = match tasks::get(&mut tx, &task).await {
                 Ok(Some(t)) => t,
                 Ok(None) => break Err(format!("turn {task} disappeared").into()),
-                Err(e) => break Err(e.to_string().into()),
+                Err(e) => break Err(e.into()),
             };
             if let Err(e) = tx.commit().await {
-                break Err(e.to_string().into());
+                break Err(SupError::from(e).into());
             }
         };
         self.active_turn = None;
@@ -2605,16 +2943,9 @@ impl Guard {
                 }
             });
         }
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::touch(&mut tx, &self.session()?)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::touch(&mut tx, &self.session()?).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2679,24 +3010,17 @@ impl Guard {
             resumed,
             message: Some(message),
             durable_resume_pending,
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         // Send what is stored, so a resend of this delivery id is identical.
         let message: TaskMessage =
             serde_json::from_value(context["message"].clone()).map_err(|e| e.to_string())?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
             .bind(&turn.id)
             .bind(context)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+            .await?;
+        tx.commit().await?;
         self.install_turn_budget_grants(turn).await?;
         debug!(task_id = %turn.id, resumed, "grants in place; delivering the turn");
         client
@@ -2720,32 +3044,23 @@ impl Guard {
     /// session ceiling when gateway model grants are present (or when
     /// restoring after a prior turn-scoped install), replaces the sidecar's
     /// grants with the turn's effective set before delivery (INV-CAPS-4).
-    async fn install_turn_budget_grants(&mut self, turn: &tasks::TaskRow) -> Result<(), String> {
-        let task_id = turn.task_id().map_err(|e| e.to_string())?;
-        let session = self.session()?;
+    async fn install_turn_budget_grants(&mut self, turn: &tasks::TaskRow) -> Result<(), SupError> {
+        let task_id = turn.task_id()?;
+        let session = self.session().map_err(SupError::Other)?;
         let (acct, turn_gs, session_gs) = {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| e.to_string())?;
-            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &task_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let sgs = daimyo_store::grant_state::get_session(&mut conn, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut conn = self.deps.store.engine_conn().await?;
+            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &task_id).await?;
+            let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id).await?;
+            let sgs = daimyo_store::grant_state::get_session(&mut conn, &session).await?;
             (acct, gs, sgs)
         };
         if turn_gs
             .as_ref()
             .is_some_and(|s| s.grant_revoked_epoch.is_some())
         {
-            return Err("turn grants have been revoked; refusing delivery".to_owned());
+            return Err(SupError::Other(
+                "turn grants have been revoked; refusing delivery".to_owned(),
+            ));
         }
         let (revision, live_compiled) = self.live_grants_revision().await?;
         let session_grants = session_gs
@@ -2775,7 +3090,9 @@ impl Guard {
                 .await
                 .map_err(|e| format!("reading live grants before turn install failed: {e}"))?;
             if live.revoked {
-                return Err("session grants are revoked; refusing turn delivery".to_owned());
+                return Err(SupError::Other(
+                    "session grants are revoked; refusing turn delivery".to_owned(),
+                ));
             }
             let live_mismatch = gateway_involved
                 && live.effective_grant_digest.as_deref() != Some(turn_digest.as_str());
@@ -2817,8 +3134,7 @@ impl Guard {
                         Some(act),
                     )
                     .await
-            }
-            .map_err(|e| format!("minting turn-scoped grants failed: {e}"))?;
+            }?;
             set.file.journal = live.journal;
             set.file.memory = live.memory;
             if gateway_involved {
@@ -2826,15 +3142,9 @@ impl Guard {
             }
             let session_workload = Workload::Session(session.clone());
             let revoked_before = {
-                let mut conn = self
-                    .deps
-                    .store
-                    .engine_conn()
-                    .await
-                    .map_err(|e| format!("DB unavailable for session grant check: {e}"))?;
+                let mut conn = self.deps.store.engine_conn().await?;
                 daimyo_store::grant_state::get_session(&mut conn, &session)
-                    .await
-                    .map_err(|e| format!("session grant_state read failed: {e}"))?
+                    .await?
                     .is_none_or(|s| s.grant_revoked_epoch.is_some())
             };
             if revoked_before {
@@ -2845,9 +3155,9 @@ impl Guard {
                         .revoke_set(&mut conn, &session_workload, &set.id)
                         .await;
                 }
-                return Err(
+                return Err(SupError::Other(
                     "session grants were revoked before installing turn-scoped grants".to_owned(),
-                );
+                ));
             }
             self.deps
                 .backend
@@ -2855,15 +3165,9 @@ impl Guard {
                 .await
                 .map_err(|e| format!("installing turn-scoped grants failed: {e}"))?;
             let revoked_after = {
-                let mut tx = self
-                    .deps
-                    .store
-                    .engine_tx()
-                    .await
-                    .map_err(|e| format!("DB unavailable after turn grant install: {e}"))?;
+                let mut tx = self.deps.store.engine_tx().await?;
                 let revoked = daimyo_store::grant_state::get_session_for_update(&mut tx, &session)
-                    .await
-                    .map_err(|e| format!("session grant_state post-check failed: {e}"))?
+                    .await?
                     .is_none_or(|s| s.grant_revoked_epoch.is_some());
                 if !revoked {
                     let _ = daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &session)
@@ -2890,9 +3194,9 @@ impl Guard {
                                 .await;
                     }
                 }
-                return Err(
+                return Err(SupError::Other(
                     "session grants were revoked during turn-scoped grant install".to_owned(),
-                );
+                ));
             }
             self.grants_set = Some(set.id);
             self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
@@ -2908,12 +3212,7 @@ impl Guard {
         };
         let org = self.org()?;
         let info = {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut conn = self.deps.store.engine_conn().await?;
             crate::budgets::active_mint_info(&mut conn, &org, &budget_id, &task_id)
                 .await
                 .map_err(|p| {
@@ -2939,22 +3238,14 @@ impl Guard {
                 &operation,
                 None,
             )
-            .await
-            .map_err(|e| format!("minting per-turn budget grants failed: {e}"))?;
+            .await?;
         if let Ok(live) = self.deps.backend.read_grants(&handle).await {
             set.file.journal = live.journal;
             set.file.memory = live.memory;
         }
         {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| e.to_string())?;
-            let issued = daimyo_store::grants::list_unrevoked_for(&mut conn, &ctx.workload)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut conn = self.deps.store.engine_conn().await?;
+            let issued = daimyo_store::grants::list_unrevoked_for(&mut conn, &ctx.workload).await?;
             for row in issued {
                 if row.kind == "model"
                     && let Some(key_id) = row.external_ref.as_deref()
@@ -2968,8 +3259,7 @@ impl Guard {
                         info.period_start,
                         &info.litellm_user_id,
                     )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await?;
                 }
             }
         }
@@ -2979,15 +3269,9 @@ impl Guard {
         let session = self.session()?;
         let session_workload = Workload::Session(session.clone());
         let revoked_before = {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| format!("DB unavailable for session grant check: {e}"))?;
+            let mut conn = self.deps.store.engine_conn().await?;
             daimyo_store::grant_state::get_session(&mut conn, &session)
-                .await
-                .map_err(|e| format!("session grant_state read failed: {e}"))?
+                .await?
                 .is_none_or(|s| s.grant_revoked_epoch.is_some())
         };
         if revoked_before {
@@ -2998,7 +3282,9 @@ impl Guard {
                     .revoke_set(&mut conn, &session_workload, &set.id)
                     .await;
             }
-            return Err("session grants were revoked before installing per-turn keys".to_owned());
+            return Err(SupError::Other(
+                "session grants were revoked before installing per-turn keys".to_owned(),
+            ));
         }
         self.deps
             .backend
@@ -3006,21 +3292,14 @@ impl Guard {
             .await
             .map_err(|e| format!("installing per-turn budget grants failed: {e}"))?;
         let revoked_after = {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| format!("DB unavailable after per-turn grant install: {e}"))?;
+            let mut tx = self.deps.store.engine_tx().await?;
             let revoked = daimyo_store::grant_state::get_session_for_update(&mut tx, &session)
-                .await
-                .map_err(|e| format!("session grant_state post-check failed: {e}"))?
+                .await?
                 .is_none_or(|s| s.grant_revoked_epoch.is_some());
             if !revoked {
-                let _ =
-                    daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &session).await;
+                daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &session).await?;
             }
-            let _ = tx.commit().await;
+            tx.commit().await?;
             revoked
         };
         if revoked_after {
@@ -3040,7 +3319,9 @@ impl Guard {
                         daimyo_store::grant_state::mark_session_drained(&mut conn, &session).await;
                 }
             }
-            return Err("session grants were revoked during per-turn key install".to_owned());
+            return Err(SupError::Other(
+                "session grants were revoked during per-turn key install".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -3056,7 +3337,7 @@ impl Guard {
         client: &A2aClient,
         turn: &mut tasks::TaskRow,
         a2a_task_id: &str,
-    ) -> Result<A2aStream, String> {
+    ) -> Result<A2aStream, SupError> {
         let task = turn.task_id().map_err(|e| e.to_string())?;
         // A protocol or transport failure is not proof that the pod is gone.
         // Leave the turn in flight for the next lease holder to retry.
@@ -3072,10 +3353,16 @@ impl Guard {
                 StreamItem::Started { task_id }
             }
             Some(Ok(_)) => {
-                return Err("the replay does not open with the turn's agent task".to_owned());
+                return Err(SupError::Other(
+                    "the replay does not open with the turn's agent task".to_owned(),
+                ));
             }
-            Some(Err(err)) => return Err(err.to_string()),
-            None => return Err("the resubscribe ended before its opening".to_owned()),
+            Some(Err(err)) => return Err(SupError::Other(err.to_string())),
+            None => {
+                return Err(SupError::Other(
+                    "the resubscribe ended before its opening".to_owned(),
+                ));
+            }
         };
         let stored = self.stored_progress(&task).await?;
         let mut baseline =
@@ -3090,32 +3377,21 @@ impl Guard {
     }
 
     /// The agent events of `task` the store holds (§8.5).
-    async fn stored_progress(&self, task: &TaskId) -> Result<u64, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn stored_progress(&self, task: &TaskId) -> Result<u64, SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
         let stored = daimyo_store::task_events::count_of_type(
             &mut tx,
             task,
             daimyo_types::events::TASK_EVENT_V1,
         )
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        u64::try_from(stored).map_err(|e| e.to_string())
+        .await?;
+        tx.commit().await?;
+        u64::try_from(stored).map_err(|e| e.to_string().into())
     }
 
     /// Old-pod events do not appear in the replacement pod's A2A replay.
-    async fn progress_before_resume(&self, task: &TaskId) -> Result<u64, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn progress_before_resume(&self, task: &TaskId) -> Result<u64, SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM task_events WHERE task_id = $1 AND event->>'type' = $2 \
              AND sequence < COALESCE((SELECT max(sequence) FROM task_events \
@@ -3125,10 +3401,9 @@ impl Guard {
         .bind(daimyo_types::events::TASK_EVENT_V1)
         .bind(daimyo_types::events::TASK_RESUMED_V1)
         .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        u64::try_from(count).map_err(|e| e.to_string())
+        .await?;
+        tx.commit().await?;
+        u64::try_from(count).map_err(|e| e.to_string().into())
     }
 
     /// Finishes a cancel the dead supervisor left under way (§11a.3): the agent
@@ -3141,7 +3416,7 @@ impl Guard {
         task: &TaskId,
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupError> {
         if let Some(a2a_task_id) = &turn.a2a_task_id {
             let _ = client.cancel(a2a_task_id).await;
         }
@@ -3195,11 +3470,11 @@ impl Guard {
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
         shutdown: &CancellationToken,
-    ) -> Result<TurnFlow, String> {
+    ) -> Result<TurnFlow, SupError> {
         let number = self.turn_number(turn).await?;
         let live = if let Some(router) = &self.deps.live {
-            let org = self.org()?;
-            let session = self.session()?;
+            let org = self.org().map_err(SupError::Other)?;
+            let session = self.session().map_err(SupError::Other)?;
             Some((
                 router.client_for_org(&org).clone(),
                 daimyo_types::events::session_live_subject(&org, &session),
@@ -3217,10 +3492,10 @@ impl Guard {
                 _ = shutdown.cancelled() => return Ok(TurnFlow::Ended),
                 // The replica that took the lease ends this turn; touching
                 // it here would race that replica's transition.
-                _ = lost.cancelled() => return self.check_lease().map(|_| TurnFlow::Ended),
+                _ = lost.cancelled() => return self.check_lease().map(|_| TurnFlow::Ended).map_err(SupError::Other),
                 _ = cancel_poll.tick() => {
-                    self.check_lease()?;
-                    self.maintain_grants().await;
+                    self.check_lease().map_err(SupError::Other)?;
+                    self.maintain_grants().await?;
                     self.dispatch_steers(client, turn).await?;
                     if self.turn_canceled(task).await? {
                         self.cancel_turn(client, task, turn, events, false).await?;
@@ -3232,7 +3507,7 @@ impl Guard {
                     }
                 }
                 item = stream.next() => {
-                    let Some(item) = item else { return Err("the agent stream ended before its verdict".to_owned()) };
+                    let Some(item) = item else { return Err(SupError::Other("the agent stream ended before its verdict".to_owned())) };
                     let item = match item {
                         Ok(item) => {
                             malformed = 0;
@@ -3242,17 +3517,18 @@ impl Guard {
                             malformed += 1;
                             if malformed > MALFORMED_BOUND {
                                 warn!(error = %err, consecutive = malformed, "too many malformed agent events in a row; treating the stream as severed");
-                                return Err(format!(
+                                return Err(SupError::Other(format!(
                                     "the agent stream yielded {malformed} malformed events in a row: {err}"
-                                ));
+                                )));
                             }
                             warn!(error = %err, "skipping malformed agent event");
                             continue;
                         }
-                        Err(err) => return Err(err.to_string()),
+                        Err(err) => return Err(SupError::Other(err.to_string())),
                     };
                     match item {
                         StreamItem::Started { task_id: a2a_task_id } => {
+                            self.agent_work = self.delivery_url.clone().map(|url| (url, a2a_task_id.clone()));
                             self.note_a2a_task(task, &a2a_task_id).await?;
                             turn.a2a_task_id = Some(a2a_task_id);
                             // An outcome retry (§6.4) opens a second stream on
@@ -3329,7 +3605,11 @@ impl Guard {
                             self.relay(task, events, &data).await?;
                         }
                         StreamItem::Terminal(terminal) => {
-                            return self.finish_turn(client, task, turn, events, terminal).await;
+                            self.agent_work = None;
+                            return Box::pin(
+                                self.finish_turn(client, task, turn, events, terminal),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -3350,7 +3630,7 @@ impl Guard {
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
         terminal: Terminal,
-    ) -> Result<TurnFlow, String> {
+    ) -> Result<TurnFlow, SupError> {
         debug!(task_id = %task, "settling the turn");
         let mut effective_turn_budget = self.turn_budget();
         if self.row.swarm_id.is_some()
@@ -3373,7 +3653,11 @@ impl Guard {
                 },
             ),
             Terminal::Result(result) => {
-                let _ = crate::session::jobs::acknowledge_turn(&self.deps, turn).await;
+                if let Err(err @ SupError::Data(_)) =
+                    crate::session::jobs::acknowledge_turn_sup(&self.deps, turn).await
+                {
+                    return Err(err);
+                }
                 let valid = self.result_valid(turn, result);
                 if valid {
                     match self.grade_turn(task, turn, result).await? {
@@ -3496,12 +3780,12 @@ impl Guard {
         task: &TaskId,
         turn: &tasks::TaskRow,
         result: &Value,
-    ) -> Result<TurnGrade, String> {
+    ) -> Result<TurnGrade, SupError> {
         if crate::outcome::resolved_of(turn).is_none() {
             return Ok(TurnGrade::None);
         }
         let heart = crate::outcome::Heart::Session {
-            session: self.session()?,
+            session: self.session().map_err(SupError::Other)?,
             owner: self.row.lease_owner.clone().unwrap_or_default(),
         };
         let verdict = crate::outcome::judge(&self.deps, turn, result, &heart).await;
@@ -3512,8 +3796,9 @@ impl Guard {
             crate::outcome::store_feedback(&self.deps, task, feedback).await?;
             return Ok(TurnGrade::Retry);
         }
-        let edge = crate::outcome::terminal_edge(&verdict, result.clone())
-            .ok_or_else(|| "a session turn never retries in a follow-up".to_owned())?;
+        let edge = crate::outcome::terminal_edge(&verdict, result.clone()).ok_or_else(|| {
+            SupError::Other("a session turn never retries in a follow-up".to_owned())
+        })?;
         Ok(TurnGrade::Edge(Box::new(edge)))
     }
 
@@ -3524,7 +3809,7 @@ impl Guard {
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
         patch: TaskPatch,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupError> {
         self.transition_turn(task, turn, events, TaskInput::Blocked, patch)
             .await
     }
@@ -3537,12 +3822,12 @@ impl Guard {
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
         deadline: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupError> {
         if let Some(task) = &turn.a2a_task_id {
             let _ = client.cancel(task).await;
         }
         let ends = next_state(turn.state, TaskInput::Cancel { deadline })
-            .map_err(|e| e.to_string())?
+            .map_err(|e| SupError::Other(e.to_string()))?
             .0
             .is_terminal();
         // A user's or a cascade's cancel names its reason on the turn, as it
@@ -3585,17 +3870,10 @@ impl Guard {
 
     /// The reason a cancel of this turn recorded, when a caller or a cascade
     /// asked for it (§8.5).
-    async fn turn_cancel_message(&self, task: &TaskId) -> Result<Option<String>, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let message = tasks::cancel_message(&mut tx, task)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+    async fn turn_cancel_message(&self, task: &TaskId) -> Result<Option<String>, SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
+        let message = tasks::cancel_message(&mut tx, task).await?;
+        tx.commit().await?;
         Ok(message)
     }
 
@@ -3607,19 +3885,14 @@ impl Guard {
         events: &TaskEvents,
         input: TaskInput,
         patch: TaskPatch,
-    ) -> Result<(), String> {
-        let (to, reason) = next_state(turn.state, input).map_err(|err| err.to_string())?;
+    ) -> Result<(), SupError> {
+        let (to, reason) =
+            next_state(turn.state, input).map_err(|err| SupError::Other(err.to_string()))?;
         let ends = patch.ended;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         if ends {
-            sessions::touch(&mut tx, &self.session()?)
-                .await
-                .map_err(|e| e.to_string())?;
+            let session = self.session().map_err(SupError::Other)?;
+            sessions::touch(&mut tx, &session).await?;
         }
         let transitioned = tasks::transition(
             &mut tx,
@@ -3631,22 +3904,59 @@ impl Guard {
             events.state(to, reason),
             &events.state_subject(),
         )
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        .await?;
+        tx.commit().await?;
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
         Ok(())
     }
 
+    /// Ends `task` terminally after a deterministic data error without writing
+    /// any rejected result payload or database message. Checks active lease
+    /// ownership inside the same transaction and preserves error classification
+    /// so callers can distinguish temporary failures from data errors.
+    async fn fail_turn_id_data_error(
+        &self,
+        task: &TaskId,
+        err: &daimyo_store::DataError,
+    ) -> Result<bool, SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let message = err.safe_message();
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
+        let Some(row) = sessions::get(&mut tx, &session).await? else {
+            return Ok(false);
+        };
+        if !owns_hot_lease(&self.deps, &row) {
+            return Ok(false);
+        }
+        let current = tasks::get(&mut tx, task).await?;
+        if let Some(current) = current
+            && !current.state.is_terminal()
+        {
+            sessions::touch(&mut tx, &session).await?;
+            let admitted = fail_turn_row(&mut tx, &current, &message).await?;
+            tx.commit().await?;
+            crate::completion::settle_admitted_calls(&self.deps, &admitted).await;
+            if crate::session::jobs::is_job_turn(&current) {
+                self.refuse_job_claims(task, "the turn failed on rejected session data")
+                    .await;
+            } else {
+                self.release_job_claims(task).await;
+            }
+            self.settle_terminal(task).await;
+        }
+        Ok(true)
+    }
+
     /// Relays one progress event onto the turn's task.
-    async fn relay(&self, task: &TaskId, events: &TaskEvents, data: &Value) -> Result<(), String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn relay(
+        &self,
+        task: &TaskId,
+        events: &TaskEvents,
+        data: &Value,
+    ) -> Result<(), SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
         if data.get("type").and_then(Value::as_str) == Some("checkpoint")
             && data.get("label").and_then(Value::as_str) == Some("steer_delivered")
             && let Some(message_id) = data
@@ -3654,24 +3964,17 @@ impl Guard {
                 .and_then(|s| s.get("messageId"))
                 .and_then(Value::as_str)
         {
-            let session = self.session()?;
-            if session_steers::mark_delivered(&mut tx, &session, message_id)
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                let turn_num = tasks::get(&mut tx, task)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .and_then(|row| row.turn);
+            let session = self.session().map_err(SupError::Other)?;
+            if session_steers::mark_delivered(&mut tx, &session, message_id).await? {
+                let turn_num = tasks::get(&mut tx, task).await?.and_then(|row| row.turn);
                 self.append_steer_delivered(&mut tx, &session, task.as_str(), turn_num, message_id)
                     .await?;
             }
         }
         let event = events.progress(data);
         daimyo_store::task_events::append_progress(&mut tx, task, event, &events.event_subject())
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3682,10 +3985,10 @@ impl Guard {
         task: &str,
         turn: Option<i32>,
         message_id: &str,
-    ) -> Result<(), String> {
-        let org = self.org()?;
-        let project = self.project()?;
-        let agent = self.agent()?;
+    ) -> Result<(), SupError> {
+        let org = self.org().map_err(SupError::Other)?;
+        let project = self.project().map_err(SupError::Other)?;
+        let agent = self.agent().map_err(SupError::Other)?;
         sessions::append_event(
             conn,
             session,
@@ -3704,8 +4007,7 @@ impl Guard {
             ),
             Some(&session_subject(&org, &project, &agent, session)),
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         Ok(())
     }
 
@@ -3713,17 +4015,10 @@ impl Guard {
         &self,
         client: &A2aClient,
         turn: &tasks::TaskRow,
-    ) -> Result<(), String> {
-        let session = self.session()?;
-        let mut conn = self
-            .deps
-            .store
-            .engine_conn()
-            .await
-            .map_err(|e| e.to_string())?;
-        let steers = session_steers::for_turn(&mut conn, &session, &turn.id)
-            .await
-            .map_err(|e| e.to_string())?;
+    ) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut conn = self.deps.store.engine_conn().await?;
+        let steers = session_steers::for_turn(&mut conn, &session, &turn.id).await?;
         drop(conn);
         for steer in steers.into_iter().filter(|s| s.state == "pending") {
             let result: Result<Value, _> = client
@@ -3743,15 +4038,9 @@ impl Guard {
                     ) =>
                 {
                     if result.get("state").and_then(Value::as_str) == Some("delivered") {
-                        let mut tx = self
-                            .deps
-                            .store
-                            .engine_tx()
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let mut tx = self.deps.store.engine_tx().await?;
                         if session_steers::mark_delivered(&mut tx, &session, &steer.message_id)
-                            .await
-                            .map_err(|e| e.to_string())?
+                            .await?
                         {
                             self.append_steer_delivered(
                                 &mut tx,
@@ -3762,17 +4051,10 @@ impl Guard {
                             )
                             .await?;
                         }
-                        tx.commit().await.map_err(|e| e.to_string())?;
+                        tx.commit().await?;
                     } else {
-                        let mut conn = self
-                            .deps
-                            .store
-                            .engine_conn()
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        session_steers::mark_queued(&mut conn, &session, &steer.message_id)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let mut conn = self.deps.store.engine_conn().await?;
+                        session_steers::mark_queued(&mut conn, &session, &steer.message_id).await?;
                     }
                 }
                 Err(daimyo_a2a::A2aError::Rpc {
@@ -3783,82 +4065,54 @@ impl Guard {
                         .await?;
                 }
                 Err(error) => warn!(error = %error, "steer delivery will be retried"),
-                Ok(_) => return Err("invalid steer response".to_owned()),
+                Ok(_) => return Err(SupError::Other("invalid steer response".to_owned())),
             }
         }
         Ok(())
     }
 
-    async fn recover_steers(&self) -> Result<(), String> {
-        let session = self.session()?;
-        let mut conn = self
-            .deps
-            .store
-            .engine_conn()
-            .await
-            .map_err(|e| e.to_string())?;
-        let steers = session_steers::for_session(&mut conn, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn recover_steers(&self) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut conn = self.deps.store.engine_conn().await?;
+        let steers = session_steers::for_session(&mut conn, &session).await?;
         for steer in steers {
             let id: TaskId = steer
                 .task_id
                 .parse()
-                .map_err(|e: daimyo_types::ids::IdError| e.to_string())?;
-            let task = tasks::get(&mut conn, &id)
-                .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e: daimyo_types::ids::IdError| SupError::Other(e.to_string()))?;
+            let task = tasks::get(&mut conn, &id).await?;
             if task.as_ref().is_none_or(|task| task.state.is_terminal()) {
                 drop(conn);
                 self.fallback_steers(&steer.task_id, None).await?;
-                conn = self
-                    .deps
-                    .store
-                    .engine_conn()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                conn = self.deps.store.engine_conn().await?;
             }
         }
         Ok(())
     }
 
-    async fn fallback_steers(&self, task: &str, only: Option<&str>) -> Result<(), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn fallback_steers(&self, task: &str, only: Option<&str>) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
         let row = sessions::get(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("session {session} disappeared"))?;
+            .await?
+            .ok_or_else(|| SupError::Other(format!("session {session} disappeared")))?;
         let original_turn = match task.parse::<TaskId>() {
-            Ok(id) => tasks::get(&mut tx, &id)
-                .await
-                .map_err(|e| e.to_string())?
-                .and_then(|row| row.turn),
+            Ok(id) => tasks::get(&mut tx, &id).await?.and_then(|row| row.turn),
             Err(_) => None,
         };
-        let org = self.org()?;
-        let project = self.project()?;
-        let agent = self.agent()?;
-        for steer in session_steers::lock_for_turn(&mut tx, &session, task)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        let org = self.org().map_err(SupError::Other)?;
+        let project = self.project().map_err(SupError::Other)?;
+        let agent = self.agent().map_err(SupError::Other)?;
+        for steer in session_steers::lock_for_turn(&mut tx, &session, task).await? {
             if only.is_some_and(|id| id != steer.message_id) {
                 continue;
             }
             let admission: super::SteerAdmission = serde_json::from_value(steer.principal.clone())
-                .map_err(|e| format!("invalid steer admission: {e}"))?;
+                .map_err(|e| SupError::Other(format!("invalid steer admission: {e}")))?;
             let principal = admission.principal;
             let trigger = serde_json::from_value(steer.trigger.clone())
-                .map_err(|e| format!("invalid steer trigger: {e}"))?;
+                .map_err(|e| SupError::Other(format!("invalid steer trigger: {e}")))?;
             let parent = admission.parent_task;
             let fallback = super::queue_turn_inner(
                 &self.deps,
@@ -3882,15 +4136,14 @@ impl Guard {
                 None,
             )
             .await
-            .map_err(|e| format!("steer fallback admission: {e:?}"))?;
+            .map_err(|e| SupError::Other(format!("steer fallback admission: {e:?}")))?;
             session_steers::claim_fallback(
                 &mut tx,
                 &session,
                 &steer.message_id,
                 fallback.task.id.as_str(),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
             sessions::append_event(
                 &mut tx,
                 &session,
@@ -3912,27 +4165,21 @@ impl Guard {
                 ),
                 Some(&session_subject(&org, &project, &agent, &session)),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
             crate::audit::append_in(&mut tx, &crate::audit::AuditRecord {
                 org: org.clone(), principal: principal.sub(), act: daimyo_authz::act_chain(&principal),
                 action: "session::steer_fallback".to_owned(), resource: format!("agents/{}/sessions/{session}", row.agent),
                 decision: crate::audit::Decision::Allow, policy_ids: Vec::new(), request_id: None,
                 detail: json!({"messageId": steer.message_id, "task": fallback.task.id.to_string()}),
-            }).await.map_err(|e| e.to_string())?;
+            }).await?;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Records the agent-side task id, so an interrupt can cancel it.
-    async fn note_a2a_task(&self, task: &TaskId, a2a_task_id: &str) -> Result<(), String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn note_a2a_task(&self, task: &TaskId, a2a_task_id: &str) -> Result<(), SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
         sqlx::query(
             "UPDATE tasks SET a2a_task_id = $2, \
              backend_handle = jsonb_set(backend_handle, '{durable_resume_pending}', 'false'::jsonb), \
@@ -3941,41 +4188,27 @@ impl Guard {
         .bind(task.as_str())
         .bind(&*daimyo_store::jsonb::text(a2a_task_id))
         .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        .await?;
+        tx.commit().await?;
         debug!(task_id = %task, a2a_task_id, "the agent accepted the turn");
         Ok(())
     }
 
     /// Keeps the agent's latest checkpoint for the next resume (§11a.4).
-    async fn note_checkpoint(&self, label: &str, state: &Value) -> Result<(), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn note_checkpoint(&self, label: &str, state: &Value) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
         sessions::set_checkpoint(&mut tx, &session, &json!({"label": label, "state": state}))
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
     /// Whether the caller asked this turn to stop.
-    async fn turn_canceled(&self, task: &TaskId) -> Result<bool, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let requested = tasks::cancel_requested(&mut tx, task)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+    async fn turn_canceled(&self, task: &TaskId) -> Result<bool, SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
+        let requested = tasks::cancel_requested(&mut tx, task).await?;
+        tx.commit().await?;
         Ok(requested)
     }
 
@@ -4013,7 +4246,10 @@ impl Guard {
     /// Native children are capped by the provider identity. A spend reading
     /// that fails is retried for [`SPEND_READING_GRACE`] after admission and
     /// fails closed after that ([`budget_gate`]).
-    async fn background_budget_gate(&self, admitted: DateTime<Utc>) -> Result<BudgetGate, String> {
+    async fn background_budget_gate(
+        &self,
+        admitted: DateTime<Utc>,
+    ) -> Result<BudgetGate, SupError> {
         if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
             return Ok(BudgetGate::Open);
         }
@@ -4024,18 +4260,11 @@ impl Guard {
         // present (0.2 #9, review 4.1 & 5.2).
         let org = self.org()?;
         let bg_budget = {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut conn = self.deps.store.engine_conn().await?;
             if let Ok(Some((_, _, Some(bg_id)))) =
                 daimyo_store::budgets::get_session_accounting(&mut conn, &session).await
             {
-                daimyo_store::budgets::get(&mut conn, org.as_str(), &bg_id)
-                    .await
-                    .map_err(|e| e.to_string())?
+                daimyo_store::budgets::get(&mut conn, org.as_str(), &bg_id).await?
             } else {
                 None
             }
@@ -4115,16 +4344,16 @@ impl Guard {
         &self,
         turn: &tasks::TaskRow,
         resumed: bool,
-    ) -> Result<TaskMessage, String> {
-        let session = self.session()?;
+    ) -> Result<TaskMessage, SupError> {
+        let session = self.session().map_err(SupError::Other)?;
         let resume = if turn.state == TaskState::Running && resume_pending(turn) {
             match &self.resume {
                 Some(resume) => Some(resume.clone()),
                 None => {
-                    let manifest = self.journal_manifest().await;
+                    let manifest = self.journal_manifest().await?;
                     match self.resume_context(turn, manifest.as_ref()).await? {
                         Some(resume) => Some(resume),
-                        None => return Err(UNRESUMABLE.to_owned()),
+                        None => return Err(SupError::Other(UNRESUMABLE.to_owned())),
                     }
                 }
             }
@@ -4137,11 +4366,11 @@ impl Guard {
         // instead of the one it holds.
         let resumed = self.apply_context_policy(turn).await? || resumed;
         let mut context = TaskContext {
-            id: turn.task_id().map_err(|e| e.to_string())?,
-            org: self.org()?,
-            project: self.project()?,
-            agent: self.agent()?,
-            revision: self.revision()?,
+            id: turn.task_id().map_err(|e| SupError::Other(e.to_string()))?,
+            org: self.org().map_err(SupError::Other)?,
+            project: self.project().map_err(SupError::Other)?,
+            agent: self.agent().map_err(SupError::Other)?,
+            revision: self.revision().map_err(SupError::Other)?,
             config_version: self.compiled.config_version(),
             deadline: turn.deadline,
             trigger: serde_json::from_value(turn.trigger.clone()).unwrap_or_else(|_| {
@@ -4168,13 +4397,8 @@ impl Guard {
             attribution: std::collections::BTreeMap::new(),
         };
         if let Some(session_context) = context.session.as_mut() {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::session::jobs::attach_context(
+            let mut tx = self.deps.store.engine_tx().await?;
+            crate::session::jobs::attach_context_sup(
                 &self.deps,
                 &mut tx,
                 &session,
@@ -4229,13 +4453,13 @@ impl Guard {
                     }
                 }
             }
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
         }
         Ok(TaskMessage {
             operation: turn
                 .operation
                 .parse()
-                .map_err(|e: daimyo_types::ids::IdError| e.to_string())?,
+                .map_err(|e: daimyo_types::ids::IdError| SupError::Other(e.to_string()))?,
             input: turn.input.clone(),
             task: context,
         })
@@ -4244,19 +4468,13 @@ impl Guard {
     /// Applies `turn`'s context policy, once: `isolated` cuts the
     /// conversation at the turn, `compact` cuts it and keeps a bounded
     /// digest of what the agent saw. Returns whether the turn carries one.
-    async fn apply_context_policy(&self, turn: &tasks::TaskRow) -> Result<bool, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn apply_context_policy(&self, turn: &tasks::TaskRow) -> Result<bool, SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
         let policy: Option<String> =
             sqlx::query_scalar("SELECT context_policy FROM tasks WHERE id = $1")
                 .bind(&turn.id)
                 .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?
+                .await?
                 .flatten();
         let Some(policy) = policy
             .as_deref()
@@ -4269,8 +4487,7 @@ impl Guard {
             sqlx::query_scalar("SELECT context_floor FROM sessions WHERE id = $1 FOR UPDATE")
                 .bind(&self.row.id)
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         if floor == i32::try_from(number).ok() {
             // Already cut for this turn (a redelivery): keep the same cut.
             return Ok(true);
@@ -4279,10 +4496,9 @@ impl Guard {
             crate::session::context::Policy::Isolated => None,
             crate::session::context::Policy::Compact => {
                 let seen = self.history().await?;
-                Some(
-                    daimyo_store::jsonb::encode(&crate::session::context::digest(&seen, number))
-                        .map_err(|e| e.to_string())?,
-                )
+                Some(daimyo_store::jsonb::encode(
+                    &crate::session::context::digest(&seen, number),
+                )?)
             }
         };
         sqlx::query("UPDATE sessions SET context_floor = $2, context_digest = $3 WHERE id = $1")
@@ -4290,9 +4506,8 @@ impl Guard {
             .bind(i32::try_from(number).unwrap_or(i32::MAX))
             .bind(digest)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+            .await?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -4301,24 +4516,18 @@ impl Guard {
     /// A turn queued before the number was stored falls back to its
     /// position, so a supervisor running through a migration still numbers
     /// the turn it was handed.
-    async fn turn_number(&self, turn: &tasks::TaskRow) -> Result<u32, String> {
+    async fn turn_number(&self, turn: &tasks::TaskRow) -> Result<u32, SupError> {
         if let Some(stored) = turn.turn {
             return Ok(u32::try_from(stored).unwrap_or(0));
         }
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM tasks WHERE session_id = $1 AND created_at <= $2",
         )
         .bind(self.session()?.as_str())
         .bind(turn.created_at)
         .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let offset = self
             .row
             .forked_from
@@ -4336,14 +4545,9 @@ impl Guard {
     /// `canceled` before a result, or that is still queued, is not a turn
     /// the agent saw and is left out (§11a.7). A forked session replays its
     /// whole lineage, oldest ancestor first, not only its immediate parent.
-    async fn history(&self) -> Result<Vec<SessionHistoryEntry>, String> {
+    async fn history(&self) -> Result<Vec<SessionHistoryEntry>, SupError> {
         let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let rows = sqlx::query!(
             r#"WITH RECURSIVE lineage AS (
                    SELECT id, forked_from, forked_at_turn,
@@ -4366,8 +4570,7 @@ impl Guard {
             session.as_str(),
         )
         .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let mut entries = Vec::new();
         for row in &rows {
             let turn = u32::try_from(row.turn.unwrap_or(0)).unwrap_or(0);
@@ -4411,8 +4614,7 @@ impl Guard {
             sqlx::query_as("SELECT context_floor, context_digest FROM sessions WHERE id = $1")
                 .bind(session.as_str())
                 .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
         let mut entries = crate::session::context::cut(
             entries,
             floor.and_then(|f| u32::try_from(f).ok()),
@@ -4443,9 +4645,15 @@ impl Guard {
     }
 
     /// The session's journal manifest, when it has one.
-    async fn journal_manifest(&self) -> Option<daimyo_archive::journal::Manifest> {
-        let bucket = self.bucket().await.ok()?;
-        crate::journal::read_manifest(&self.deps, &bucket, &self.journal_prefix()).await
+    async fn journal_manifest(
+        &self,
+    ) -> Result<Option<daimyo_archive::journal::Manifest>, SupError> {
+        let bucket = match self.bucket().await {
+            Ok(b) => b,
+            Err(err @ SupError::Data(_)) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        Ok(crate::journal::read_manifest(&self.deps, &bucket, &self.journal_prefix()).await)
     }
 
     /// Attaches the journal sink to a freshly minted set: session pods
@@ -4457,17 +4665,21 @@ impl Guard {
         mut set: MintedSet,
         manifest: &Option<daimyo_archive::journal::Manifest>,
         event_only: bool,
-    ) -> MintedSet {
+    ) -> Result<MintedSet, SupError> {
         let start_sequence = manifest.as_ref().map_or(1, |m| m.last_sequence + 1);
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            warn!("no session journal sink: the store is unreachable");
-            return set;
+        let mut tx = match self.deps.store.engine_tx().await.map_err(SupError::from) {
+            Ok(tx) => tx,
+            Err(err @ SupError::Data(_)) => return Err(err),
+            Err(_) => {
+                warn!("no session journal sink: the store is unreachable");
+                return Ok(set);
+            }
         };
         let org = match self.org() {
             Ok(org) => org,
             Err(err) => {
                 warn!(error = %err, "no session journal sink: the grant context is unreadable");
-                return set;
+                return Ok(set);
             }
         };
         match self
@@ -4489,12 +4701,18 @@ impl Guard {
                 sink.event_only = event_only;
                 set.file = set.file.clone().with_journal(sink);
             }
-            Err(err) => warn!(error = %err, "no session journal sink"),
+            Err(err) => {
+                let err = SupError::from(err);
+                if matches!(err, SupError::Data(_)) {
+                    return Err(err);
+                }
+                warn!(error = %err, "no session journal sink");
+            }
         }
-        set
+        Ok(set)
     }
 
-    async fn restore_url(&self) -> Result<Option<url::Url>, String> {
+    async fn restore_url(&self) -> Result<Option<url::Url>, SupError> {
         let Some(key) = &self.row.workspace_ref else {
             return Ok(None);
         };
@@ -4507,54 +4725,44 @@ impl Guard {
             .presign_get(&bucket, key, PRESIGN_TTL)
             .await
             .map(Some)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string().into())
     }
 
     /// A queued turn forces a cold/hot cycle rather than vetoing idle cooling.
     /// Retain the lease across both edges and persist retirement before cleanup,
     /// so a replacement supervisor cannot adopt the old revision after a crash.
-    async fn cycle_revision(&mut self) -> Result<bool, String> {
+    async fn cycle_revision(&mut self) -> Result<bool, SupError> {
         self.sync_memory().await;
         let decided_activity = self.row.last_activity_at;
         self.snapshot().await?;
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
         let current = sessions::get(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("session {session} is gone"))?;
+            .await?
+            .ok_or_else(|| SupError::Other(format!("session {session} is gone")))?;
         if current.state != SessionState::Hot
             || current.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
         {
-            return Err(format!("session {session} is no longer held hot"));
+            return Err(SupError::Other(format!(
+                "session {session} is no longer held hot"
+            )));
         }
         // Workspace PUTs touch activity before writing and validate the handle
         // afterward. A successful write since the snapshot must be saved again.
         if current.last_activity_at > decided_activity {
             return Ok(false);
         }
-        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::retire_pod(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold).await?;
+        sessions::retire_pod(&mut tx, &session).await?;
         self.emit(&mut tx, SessionState::Cold).await?;
-        sessions::transition(&mut tx, &session, SessionState::Cold, SessionState::Hot)
-            .await
-            .map_err(|e| e.to_string())?;
+        sessions::transition(&mut tx, &session, SessionState::Cold, SessionState::Hot).await?;
         self.emit(&mut tx, SessionState::Hot).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         if !self.tear_down().await {
-            return Err("retiring upgraded session pod cleanup failed".to_owned());
+            return Err(SupError::Other(
+                "retiring upgraded session pod cleanup failed".to_owned(),
+            ));
         }
         self.clear_retiring_pod().await?;
         self.clear_loaded_inputs();
@@ -4569,7 +4777,7 @@ impl Guard {
     /// snapshot. The cold commit retains the renewed lease until teardown
     /// and grant revocation finish: a concurrent warm/send may admit hot,
     /// but `claim_hot` cannot launch its replacement during cleanup.
-    async fn go_cold(&mut self) -> Result<IdleExit, String> {
+    async fn go_cold(&mut self) -> Result<IdleExit, SupError> {
         let decided_activity = self.row.last_activity_at;
         self.snapshot().await?;
         if self.go_cold_unless_queued(Some(decided_activity)).await? {
@@ -4587,26 +4795,20 @@ impl Guard {
         turn: &tasks::TaskRow,
         message: &str,
         shutdown: &CancellationToken,
-    ) -> Result<EnsurePod, String> {
-        let session = self.session()?;
-        let task = turn.task_id().map_err(|e| e.to_string())?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+    ) -> Result<EnsurePod, SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let task = turn.task_id().map_err(|e| SupError::Other(e.to_string()))?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
         let current = tasks::get_for_update(&mut tx, &task)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("turn {task} disappeared during draining handoff"))?;
+            .await?
+            .ok_or_else(|| {
+                SupError::Other(format!("turn {task} disappeared during draining handoff"))
+            })?;
         if current.a2a_task_id.is_some() {
-            return Err(format!(
+            return Err(SupError::Other(format!(
                 "runner returned draining ({message}) after turn {task} recorded a2a_task_id"
-            ));
+            )));
         }
         let is_durable_resume = current.state == TaskState::Running && resume_pending(&current);
         if !is_durable_resume {
@@ -4614,10 +4816,10 @@ impl Guard {
                 current.state,
                 TaskState::Pending | TaskState::Admitted | TaskState::Starting
             ) {
-                return Err(format!(
+                return Err(SupError::Other(format!(
                     "runner returned draining ({message}) for turn {task} in state {}",
                     current.state
-                ));
+                )));
             }
             // Return the unstarted turn to `pending` while leaving its lease
             // row (`created_at`, `since`, `priority`, `fairness_key`,
@@ -4631,10 +4833,9 @@ impl Guard {
             .bind(&current.id)
             .bind(current.state.to_string())
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         warn!(
             session = %self.row.id,
             task_id = %task,
@@ -4646,6 +4847,9 @@ impl Guard {
             && let Some(handle) = self.row.pod_handle.clone().map(Handle)
             && let Err(snap_err) = self.snapshot().await
         {
+            if let SupError::Data(_) = snap_err {
+                return Err(snap_err);
+            }
             match self.deps.backend.locate(&handle).await {
                 Ok(None) => {
                     warn!(
@@ -4661,9 +4865,9 @@ impl Guard {
                     return self.ensure_pod().await;
                 }
                 _ => {
-                    return Err(format!(
+                    return Err(SupError::Other(format!(
                         "snapshotting draining session before handoff failed: {snap_err}"
-                    ));
+                    )));
                 }
             }
         }
@@ -4687,7 +4891,7 @@ impl Guard {
                     return Ok(EnsurePod::Done);
                 }
                 _ = lost.cancelled() => {
-                    self.check_lease()?;
+                    self.check_lease().map_err(SupError::Other)?;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
@@ -4705,7 +4909,10 @@ impl Guard {
     /// state in `/work/.daimyo/molecule/turns/<turn>.bin`, so whenever any
     /// completed agent turn exists in the lineage, durable release requires
     /// either a PVC-backed workspace or a successful `save_workspace` snapshot.
-    async fn release_slot_while_waiting(&mut self, turn: &tasks::TaskRow) -> Result<bool, String> {
+    async fn release_slot_while_waiting(
+        &mut self,
+        turn: &tasks::TaskRow,
+    ) -> Result<bool, SupError> {
         if self.row.runtime != "molecule" || !self.idle() || self.row.pod_handle.is_none() {
             return Ok(false);
         }
@@ -4729,12 +4936,7 @@ impl Guard {
 
         // Read-only pre-check before running any snapshot I/O.
         let (eligible, has_completed_agent_turn) = {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut tx = self.deps.store.engine_tx().await?;
             let res = self
                 .waiting_slot_release_eligible(
                     &mut tx,
@@ -4755,6 +4957,7 @@ impl Guard {
 
         let durable_snapshot_saved = match self.snapshot_for_slot_release().await {
             Ok(saved) => saved,
+            Err(err @ SupError::Data(_)) => return Err(err),
             Err(err) => {
                 warn!(
                     %session,
@@ -4778,15 +4981,8 @@ impl Guard {
 
         // Fenced re-check and retirement under global lock order:
         // session -> task -> lease.
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
         let (still_eligible, _) = self
             .waiting_slot_release_eligible(
                 &mut tx,
@@ -4802,16 +4998,12 @@ impl Guard {
             tx.rollback().await.ok();
             return Ok(false);
         }
-        sessions::retire_pod(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        sessions::retire_pod(&mut tx, &session).await?;
         let detached_at = self.row.workspace_pvc.is_some().then(Utc::now);
         if let Some(at) = detached_at {
-            sessions::mark_workspace_pvc_detached(&mut tx, &session, at)
-                .await
-                .map_err(|e| e.to_string())?;
+            sessions::mark_workspace_pvc_detached(&mut tx, &session, at).await?;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
 
         self.slot_release_retry_after = None;
         self.clear_loaded_inputs();
@@ -4819,9 +5011,9 @@ impl Guard {
             self.row.workspace_pvc_detached_at = Some(at);
         }
         if !self.tear_down().await {
-            return Err(format!(
+            return Err(SupError::Other(format!(
                 "session {session} retiring waiting molecule runner cleanup failed"
-            ));
+            )));
         }
         if let Err(err) = self.clear_retiring_pod().await {
             warn!(%session, error = %err, "completing retiring waiting molecule runner cleanup failed");
@@ -4831,7 +5023,7 @@ impl Guard {
 
     /// Saves the workspace and reports whether durable state is guaranteed
     /// (`true` for PVC-backed workspaces or an uploaded snapshot object).
-    async fn snapshot_for_slot_release(&mut self) -> Result<bool, String> {
+    async fn snapshot_for_slot_release(&mut self) -> Result<bool, SupError> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(false);
         };
@@ -4862,7 +5054,7 @@ impl Guard {
         expected_pod_handle: &Value,
         durable_snapshot_saved: Option<bool>,
         lock_rows: bool,
-    ) -> Result<(bool, bool), String> {
+    ) -> Result<(bool, bool), SupError> {
         type SessionSlotRow = (
             String,
             Option<String>,
@@ -4878,8 +5070,7 @@ impl Guard {
         )
         .bind(session.as_str())
         .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         let Some((state, lease_owner, runtime, idle_ttl_s, last_activity_at, pod_handle, db_now)) =
             session_row
         else {
@@ -4945,8 +5136,7 @@ impl Guard {
             .bind(turn_id.as_str())
             .bind(session.as_str())
             .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         if waiting.is_none() {
             return Ok((false, false));
         }
@@ -4963,7 +5153,7 @@ impl Guard {
         .bind(session.as_str())
         .fetch_one(&mut **tx)
         .await
-        .map_err(|e| e.to_string())?;
+        ?;
         if has_active_or_resume || crate::session::jobs::pins_hot(&mut *tx, session).await? {
             return Ok((false, false));
         }
@@ -4993,8 +5183,7 @@ impl Guard {
         )
         .bind(session.as_str())
         .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         if let Some(saved) = durable_snapshot_saved
             && has_completed_agent_turn
             && !saved
@@ -5005,7 +5194,7 @@ impl Guard {
     }
 
     /// Packs `/workspace` through the sidecar and records the new object (§11a.2).
-    async fn snapshot(&mut self) -> Result<(), String> {
+    async fn snapshot(&mut self) -> Result<(), SupError> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(());
         };
@@ -5062,29 +5251,22 @@ impl Guard {
 
     /// Commit the attempt, event and obsolete delivery/pod removal together.
     /// Recovery of this intent never spends the same pod loss twice.
-    async fn prepare_resume(&mut self) -> Result<bool, String> {
+    async fn prepare_resume(&mut self) -> Result<bool, SupError> {
         let Some(durability) = self.compiled.durability.as_ref().filter(|d| d.resumes()) else {
             return Ok(false);
         };
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let owner: Option<String> = sqlx::query_scalar(
             "SELECT lease_owner FROM sessions WHERE id = $1 AND state = 'hot' FOR UPDATE",
         )
-        .bind(self.session()?.as_str())
+        .bind(session.as_str())
         .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         if owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
-            return Err("session resume lease was lost".to_owned());
+            return Err(SupError::Other("session resume lease was lost".to_owned()));
         }
-        let turns = sessions::turns(&mut tx, &self.session()?)
-            .await
-            .map_err(|e| e.to_string())?;
+        let turns = sessions::turns(&mut tx, &session).await?;
         let Some(turn) = turns
             .into_iter()
             .find(|turn| turn.state == TaskState::Running)
@@ -5096,40 +5278,33 @@ impl Guard {
         {
             return Ok(false);
         }
-        let task = turn.task_id().map_err(|e| e.to_string())?;
-        let events = turn_events(&turn)?;
-        let used = tasks::bump_resumes(&mut tx, &task)
-            .await
-            .map_err(|e| e.to_string())?;
-        let context = serde_json::to_value(SessionDelivery {
+        let task = turn.task_id().map_err(|e| SupError::Other(e.to_string()))?;
+        let events = turn_events(&turn).map_err(SupError::Other)?;
+        let used = tasks::bump_resumes(&mut tx, &task).await?;
+        let context = daimyo_store::jsonb::encode(&SessionDelivery {
             resumed: true,
             message: None,
             durable_resume_pending: true,
-        })
-        .map_err(|e| e.to_string())?;
+        })?;
         sqlx::query("UPDATE tasks SET a2a_task_id = NULL, backend_handle = $2 WHERE id = $1")
             .bind(task.as_str())
             .bind(context)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         daimyo_store::task_events::append_progress(
             &mut tx,
             &task,
             events.resumed(used),
             &events.event_subject(),
         )
-        .await
-        .map_err(|e| e.to_string())?;
-        sessions::set_pod_handle(&mut tx, &self.session()?, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        .await?;
+        sessions::set_pod_handle(&mut tx, &session, None).await?;
+        tx.commit().await?;
         self.row.pod_handle = None;
         Ok(true)
     }
 
-    async fn recover_resume(&mut self) -> Result<(), String> {
+    async fn recover_resume(&mut self) -> Result<(), SupError> {
         self.resume_turn = self
             .in_flight_turns()
             .await?
@@ -5146,16 +5321,13 @@ impl Guard {
         &self,
         turn: &tasks::TaskRow,
         manifest: Option<&daimyo_archive::journal::Manifest>,
-    ) -> Result<Option<TaskResume>, String> {
+    ) -> Result<Option<TaskResume>, SupError> {
         let interrupted = match manifest {
             Some(manifest) => {
-                match crate::journal::interrupted_calls(
-                    &self.deps,
-                    &self.bucket().await?,
-                    manifest,
-                    Some(self.turn_number(turn).await?),
-                )
-                .await
+                let bucket = self.bucket().await?;
+                let number = self.turn_number(turn).await?;
+                match crate::journal::interrupted_calls(&self.deps, &bucket, manifest, Some(number))
+                    .await
                 {
                     Ok(calls) => calls,
                     Err(reason) => {
@@ -5183,7 +5355,7 @@ impl Guard {
     /// goes back to `pending` and is delivered on the relaunched pod. `true`
     /// when nothing is queued behind the loss: the session has nothing to
     /// relaunch a pod for (D-K2-4).
-    async fn lose_inflight(&mut self) -> Result<bool, String> {
+    async fn lose_inflight(&mut self) -> Result<bool, SupError> {
         let turns = self.in_flight_turns().await?;
         for turn in &turns {
             self.fallback_steers(&turn.id, None).await?;
@@ -5193,27 +5365,16 @@ impl Guard {
             .partition(|turn| turn.a2a_task_id.is_some());
         self.lose_turns(&accepted, None).await?;
         self.requeue_undelivered(&undelivered).await?;
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::set_pod_handle(&mut tx, &session, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(generation) = daimyo_store::sessions::job_generation(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::set_pod_handle(&mut tx, &session, None).await?;
+        if let Some(generation) = daimyo_store::sessions::job_generation(&mut tx, &session).await? {
             crate::session::jobs::lose_generation(&mut tx, &self.row, &generation).await?;
         }
         let queued = sessions::next_pending_turn(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
+            .await?
             .is_some();
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         self.row.pod_handle = None;
         Ok(!queued)
     }
@@ -5225,16 +5386,12 @@ impl Guard {
     /// the unacknowledged attempt as the pod's. This is not a §8.1 edge —
     /// `starting` has none back to `pending` — so the row is updated in
     /// place, and only while it is still the unacknowledged state just read.
-    async fn requeue_undelivered(&self, turns: &[tasks::TaskRow]) -> Result<(), String> {
+    /// Records a single turn's failure on the old pod path, etc.
+    async fn requeue_undelivered(&self, turns: &[tasks::TaskRow]) -> Result<(), SupError> {
         if turns.is_empty() {
             return Ok(());
         }
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         for turn in turns {
             debug!(task_id = %turn.id, state = %turn.state, "queueing a turn the pod never accepted again");
             sqlx::query(
@@ -5245,10 +5402,9 @@ impl Guard {
             .bind(&turn.id)
             .bind(turn.state.to_string())
             .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -5257,7 +5413,7 @@ impl Guard {
     /// A connection failure to the cached URL is not proof by itself (§8.5).
     /// It is when `locate` then answers none. A locate error leaves the
     /// delivery failure as a supervision error, retried by the next holder.
-    async fn delivery_pod_gone(&self, error: &str) -> Result<bool, String> {
+    async fn delivery_pod_gone(&self, error: &str) -> Result<bool, SupError> {
         if !delivery_unreachable(error) {
             return Ok(false);
         }
@@ -5285,7 +5441,7 @@ impl Guard {
     /// is a loss. A locate error is not: it is logged and the session stays
     /// hot until the next heartbeat. `false` also when the check is not due
     /// yet, so the idle loop keeps sleeping on the poll interval.
-    async fn pod_vanished(&mut self) -> Result<bool, String> {
+    async fn pod_vanished(&mut self) -> Result<bool, SupError> {
         if self.pod_watch_after.is_some_and(|at| Instant::now() < at) {
             return Ok(false);
         }
@@ -5313,7 +5469,7 @@ impl Guard {
     /// handle. `true` when a resume is staged: the caller must relaunch the
     /// pod for it, and must not go cold. Otherwise the caller goes cold unless
     /// a turn is queued (§11a.2, §8.7, D-K2-4).
-    async fn note_pod_gone(&mut self) -> Result<bool, String> {
+    async fn note_pod_gone(&mut self) -> Result<bool, SupError> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(false);
         };
@@ -5339,21 +5495,16 @@ impl Guard {
 
     /// Clears the durable cleanup intent only after pod finish and grant
     /// revocation succeed, and only while this supervisor retains the lease.
-    async fn clear_retiring_pod(&self) -> Result<(), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !sessions::clear_retiring_pod(&mut tx, &session, &self.deps.cfg.replica_id)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!("session {session} cleanup lease was lost"));
+    async fn clear_retiring_pod(&self) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        if !sessions::clear_retiring_pod(&mut tx, &session, &self.deps.cfg.replica_id).await? {
+            return Err(SupError::Other(format!(
+                "session {session} cleanup lease was lost"
+            )));
         }
-        tx.commit().await.map_err(|e| e.to_string())
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Commits cold under the session lock unless a pending turn or activity
@@ -5363,65 +5514,52 @@ impl Guard {
     async fn go_cold_unless_queued(
         &mut self,
         decided_activity: Option<chrono::DateTime<Utc>>,
-    ) -> Result<bool, String> {
-        let session = self.session()?;
+    ) -> Result<bool, SupError> {
+        let session = self.session().map_err(SupError::Other)?;
         let has_pod = self.row.pod_handle.is_some();
         // Pod loss has no handle to retire durably. Revoke while the row is
         // still hot, so a crash/failure remains claimable for cleanup retry.
         if !has_pod && !self.tear_down().await {
-            return Err(format!("session {session} lost-pod cleanup failed"));
+            return Err(SupError::Other(format!(
+                "session {session} lost-pod cleanup failed"
+            )));
         }
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
         let current = sessions::get(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("session {session} is gone"))?;
+            .await?
+            .ok_or_else(|| SupError::Other(format!("session {session} is gone")))?;
         if current.state != SessionState::Hot
             || current.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
         {
-            return Err(format!("session {session} is no longer held hot"));
+            return Err(SupError::Other(format!(
+                "session {session} is no longer held hot"
+            )));
         }
         if decided_activity.is_some_and(|at| current.last_activity_at > at) {
             return Ok(false);
         }
         if sessions::next_pending_turn(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
+            .await?
             .is_some()
             || crate::session::jobs::pins_hot(&mut tx, &session).await?
         {
             return Ok(false);
         }
-        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::clear_eviction(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold).await?;
+        sessions::clear_eviction(&mut tx, &session).await?;
         Self::clear_capacity_wait_tx(&mut tx, &session).await?;
         // Hide the dying pod from live workspace requests after a warm;
         // the guard retains its private handle until teardown completes.
         if has_pod {
-            sessions::retire_pod(&mut tx, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+            sessions::retire_pod(&mut tx, &session).await?;
         }
         let detached_at = current.workspace_pvc.is_some().then(Utc::now);
         if let Some(at) = detached_at {
-            sessions::mark_workspace_pvc_detached(&mut tx, &session, at)
-                .await
-                .map_err(|e| e.to_string())?;
+            sessions::mark_workspace_pvc_detached(&mut tx, &session, at).await?;
         }
         self.emit(&mut tx, SessionState::Cold).await?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         // A warmed row remains unclaimable while this lease is renewed, even
         // after the cold event commits. Cleanup must precede lease release.
         if has_pod
@@ -5440,18 +5578,11 @@ impl Guard {
     }
 
     /// The session's turns a supervisor left in flight, oldest first (§11a.2).
-    async fn in_flight_turns(&self) -> Result<Vec<tasks::TaskRow>, String> {
+    async fn in_flight_turns(&self) -> Result<Vec<tasks::TaskRow>, SupError> {
         let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let turns = sessions::turns(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let turns = sessions::turns(&mut tx, &session).await?;
+        tx.commit().await?;
         Ok(turns
             .into_iter()
             .filter(|turn| {
@@ -5474,18 +5605,11 @@ impl Guard {
         &self,
         turns: &[tasks::TaskRow],
         message: Option<&str>,
-    ) -> Result<(), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    ) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
         // Existing-session writes take S before T, as queue/interrupt/close do.
-        sessions::lock_state(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session).await?;
         let mut lost = Vec::new();
         let mut calls = Vec::new();
         for turn in turns {
@@ -5513,11 +5637,9 @@ impl Guard {
             }
         }
         if !lost.is_empty() {
-            sessions::touch(&mut tx, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+            sessions::touch(&mut tx, &session).await?;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         crate::completion::settle_admitted_calls(&self.deps, &calls).await;
         for task in &lost {
             self.settle_terminal(task).await;
@@ -5532,7 +5654,7 @@ impl Guard {
     /// Nothing would ever run the queued turns, so each ends `failed`
     /// (`start`); the grants are revoked and the session goes `cold`, so the
     /// next message warms it and launches again.
-    async fn fail_start(&mut self, error: &str) -> Result<(), String> {
+    async fn fail_start(&mut self, error: &str) -> Result<(), SupError> {
         self.fail_start_with_reason(error, None).await
     }
 
@@ -5540,53 +5662,40 @@ impl Guard {
         &mut self,
         error: &str,
         reason_override: Option<FailureReason>,
-    ) -> Result<(), String> {
-        let session = self.session()?;
+    ) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
         warn!(%session, %error, "session pod did not start");
         self.lose_turns(&self.in_flight_turns().await?, None)
             .await?;
         self.tear_down().await;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         // Cold before the turns are read: a turn queued under the session's
         // row lock ahead of this transition is read and failed below.
-        if sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            sessions::clear_eviction(&mut tx, &session)
-                .await
-                .map_err(|e| e.to_string())?;
+        if sessions::transition(&mut tx, &session, SessionState::Hot, SessionState::Cold).await? {
+            sessions::clear_eviction(&mut tx, &session).await?;
             Self::clear_capacity_wait_tx(&mut tx, &session).await?;
             if self.row.workspace_pvc.is_some() {
-                sessions::mark_workspace_pvc_detached(&mut tx, &session, Utc::now())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                sessions::mark_workspace_pvc_detached(&mut tx, &session, Utc::now()).await?;
             }
             self.emit(&mut tx, SessionState::Cold).await?;
         }
-        let turns = sessions::turns(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        let turns = sessions::turns(&mut tx, &session).await?;
         let mut failed = Vec::new();
         for turn in turns {
             if turn.state != TaskState::Pending {
                 continue;
             }
-            let task = turn.task_id().map_err(|e| e.to_string())?;
+            let task = turn.task_id().map_err(|e| SupError::Other(e.to_string()))?;
             let job_turn = crate::session::jobs::is_job_turn(&turn);
-            let events = turn_events(&turn)?;
+            let events = turn_events(&turn).map_err(SupError::Other)?;
             let mut state = turn.state;
             for input in [
                 TaskInput::Admit,
                 TaskInput::Launched,
                 TaskInput::StartFailed,
             ] {
-                let (to, mut reason) = next_state(state, input).map_err(|err| err.to_string())?;
+                let (to, mut reason) =
+                    next_state(state, input).map_err(|err| SupError::Other(err.to_string()))?;
                 if to.is_terminal()
                     && let Some(override_reason) = reason_override
                 {
@@ -5607,19 +5716,14 @@ impl Guard {
                     events.state(to, reason),
                     &events.state_subject(),
                 )
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
                 state = to;
             }
-            daimyo_store::machines::certify_launch_failure(&mut tx, task.as_str())
-                .await
-                .map_err(|e| e.to_string())?;
+            daimyo_store::machines::certify_launch_failure(&mut tx, task.as_str()).await?;
             failed.push((task, job_turn));
         }
-        sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id).await?;
+        tx.commit().await?;
         self.row.state = SessionState::Cold;
         self.row.evict_requested_at = None;
         for (task, job_turn) in &failed {
@@ -5637,17 +5741,11 @@ impl Guard {
     /// Closes a session whose lifetime ran out (§11a.2), then releases its
     /// pod like any close: the save, the teardown and the revocation happen
     /// once, on whichever side takes the pod.
-    async fn close_expired(&mut self) -> Result<(), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let moved = sessions::transition(&mut tx, &session, self.row.state, SessionState::Closed)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn close_expired(&mut self) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let moved =
+            sessions::transition(&mut tx, &session, self.row.state, SessionState::Closed).await?;
         // A close that committed first ends the turns and logs the event.
         let ended = if moved {
             Self::clear_capacity_wait_tx(&mut tx, &session).await?;
@@ -5661,9 +5759,7 @@ impl Guard {
             .await?
             {
                 crate::session::job_approvals::cancel(&mut tx, &job.id, "session:expiry").await?;
-                crate::session::jobs::emit_job(&mut tx, &self.row, &job)
-                    .await
-                    .map_err(|err| err.detail.unwrap_or(err.title))?;
+                daimyo_store::session_jobs::append_job_event(&mut tx, &self.row, &job).await?;
             }
             crate::session::jobs::stop_agent_calls(&mut tx, &self.row).await?;
             crate::session::jobs::suppress_wakes(&mut tx, &session).await?;
@@ -5672,7 +5768,7 @@ impl Guard {
         } else {
             Vec::new()
         };
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         self.row.state = SessionState::Closed;
         if moved {
             // The ended turns settle while the session's keys still read.
@@ -5698,7 +5794,7 @@ impl Guard {
     /// Mints a grant set for the session, expiring at the shorter of the
     /// lifetime and 8 h (X5). Nothing is persisted here: the caller records
     /// the expiry once the pod holds the set.
-    async fn mint_set(&self) -> Result<(MintedSet, DateTime<Utc>), String> {
+    async fn mint_set(&self) -> Result<(MintedSet, DateTime<Utc>), SupError> {
         self.mint_set_for(None).await
     }
 
@@ -5706,24 +5802,18 @@ impl Guard {
     /// the pod revision until a live refresh installs a newer one.
     async fn live_grants_revision(
         &self,
-    ) -> Result<(RevisionId, Cow<'_, CompiledRevision>), String> {
+    ) -> Result<(RevisionId, Cow<'_, CompiledRevision>), SupError> {
         if self.grants_revision == self.pod_revision {
             return Ok((self.revision()?, Cow::Borrowed(&self.compiled)));
         }
-        let mut conn = self
-            .deps
-            .store
-            .engine_conn()
-            .await
-            .map_err(|e| format!("opening connection to read live grant revision: {e}"))?;
+        let mut conn = self.deps.store.engine_conn().await?;
         let stored = revisions::get(
             &mut conn,
             &self.row.org_id,
             &self.row.agent,
             &self.grants_revision,
         )
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
         .filter(|rev| rev.ready && rev.retired_at.is_none())
         .ok_or_else(|| {
             format!(
@@ -5734,17 +5824,17 @@ impl Guard {
         let compiled: CompiledRevision =
             serde_json::from_value(stored.compiled).map_err(|e| e.to_string())?;
         if compiled.trust != self.compiled.trust {
-            return Err(format!(
+            return Err(SupError::Other(format!(
                 "live grant revision {} changed agent trust class",
                 self.grants_revision
-            ));
+            )));
         }
         if daimyo_types::grant_scope::effective_grant_digest(&compiled.grants) != self.grants_digest
         {
-            return Err(format!(
+            return Err(SupError::Other(format!(
                 "the pod's grants are newer than revision {}; waiting for a grant refresh",
                 self.grants_revision
-            ));
+            )));
         }
         let revision = self
             .grants_revision
@@ -5766,7 +5856,7 @@ impl Guard {
     async fn mint_set_for(
         &self,
         refresh: Option<&GrantRefresh>,
-    ) -> Result<(MintedSet, DateTime<Utc>), String> {
+    ) -> Result<(MintedSet, DateTime<Utc>), SupError> {
         let expires = grant_expiry(self.row.expires_at, Utc::now());
         let (target_revision, target_compiled) = match refresh {
             Some(refresh) => (
@@ -5818,12 +5908,7 @@ impl Guard {
         // caller the session was opened by.
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
         let (grant_state, turn_grant_state) = {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| format!("opening connection to read session grant state: {e}"))?;
+            let mut conn = self.deps.store.engine_conn().await?;
             daimyo_config::egress::check_placement(
                 &mut conn,
                 &self.row.org_id,
@@ -5832,13 +5917,10 @@ impl Guard {
                 target_compiled,
             )
             .await?;
-            let session_gs = daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
-                .await
-                .map_err(|e| format!("reading session grant state: {e}"))?;
+            let session_gs =
+                daimyo_store::grant_state::get_session(&mut conn, &self.session()?).await?;
             let turn_gs = match self.active_turn.as_ref() {
-                Some(task_id) => daimyo_store::grant_state::get_task(&mut conn, task_id)
-                    .await
-                    .map_err(|e| format!("reading active turn grant state: {e}"))?,
+                Some(task_id) => daimyo_store::grant_state::get_task(&mut conn, task_id).await?,
                 None => None,
             };
             (session_gs, turn_gs)
@@ -5847,24 +5929,24 @@ impl Guard {
             .as_ref()
             .is_some_and(|state| state.grant_revoked_epoch.is_some())
         {
-            return Err(
+            return Err(SupError::Other(
                 "session grants have been revoked; refusing to mint or renew credentials"
                     .to_owned(),
-            );
+            ));
         }
         if turn_grant_state
             .as_ref()
             .is_some_and(|state| state.grant_revoked_epoch.is_some())
         {
-            return Err(
+            return Err(SupError::Other(
                 "active turn grants have been revoked; refusing to renew credentials".to_owned(),
-            );
+            ));
         }
         let session_effective = grant_state.and_then(|state| state.effective_grants);
         if refresh.is_some() && session_effective.is_some() {
-            return Err(
+            return Err(SupError::Other(
                 "session grants are narrowed; refusing to refresh from a newer revision".to_owned(),
-            );
+            ));
         }
         let session_grants = session_effective
             .as_deref()
@@ -5920,8 +6002,7 @@ impl Guard {
                     Some(act),
                 )
                 .await
-        }
-        .map_err(|e| e.to_string())?;
+        }?;
         if has_gateway_model(session_grants) || has_gateway_model(grants) {
             set.file.effective_grant_digest =
                 Some(daimyo_types::grant_scope::effective_grant_digest(grants));
@@ -5941,21 +6022,13 @@ impl Guard {
     /// Never widens explicitly narrowed (`effective_grants.is_some()`) or
     /// revoked sessions, never downgrades canary sessions to `stable`, and
     /// never crosses a trust-class boundary.
-    async fn grant_refresh_target(&mut self) -> Result<Option<GrantRefresh>, String> {
+    async fn grant_refresh_target(&mut self) -> Result<Option<GrantRefresh>, SupError> {
         if self.row.pod_handle.is_none() {
             return Ok(None);
         }
         let sess_id = self.session()?;
-        let mut conn = self
-            .deps
-            .store
-            .engine_conn()
-            .await
-            .map_err(|e| format!("DB unavailable while checking updated agent grants: {e}"))?;
-        let Some(state) = daimyo_store::grant_state::get_session(&mut conn, &sess_id)
-            .await
-            .map_err(|e| format!("reading session grant_state while checking updates: {e}"))?
-        else {
+        let mut conn = self.deps.store.engine_conn().await?;
+        let Some(state) = daimyo_store::grant_state::get_session(&mut conn, &sess_id).await? else {
             return Ok(None);
         };
         if state.grant_revoked_epoch.is_some() || state.effective_grants.is_some() {
@@ -5965,8 +6038,7 @@ impl Guard {
             None
         } else {
             daimyo_store::endpoints::get(&mut conn, &self.row.org_id, &self.row.agent, "stable")
-                .await
-                .map_err(|e| format!("reading stable endpoint for grant refresh: {e}"))?
+                .await?
         };
         let stable_ref = stable
             .as_ref()
@@ -5979,9 +6051,8 @@ impl Guard {
         if candidate == self.grants_checked_revision {
             return Ok(None);
         }
-        let Some(stored) = revisions::get(&mut conn, &self.row.org_id, &self.row.agent, &candidate)
-            .await
-            .map_err(|e| format!("reading revision {candidate} for grant refresh: {e}"))?
+        let Some(stored) =
+            revisions::get(&mut conn, &self.row.org_id, &self.row.agent, &candidate).await?
         else {
             return Ok(None);
         };
@@ -6013,26 +6084,32 @@ impl Guard {
     }
 
     /// Applies mirrored Org policies to idle sessions and active turns alike.
-    async fn refresh_tool_policies_now(&mut self) {
+    async fn refresh_tool_policies_now(&mut self) -> Result<(), SupError> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
-            return;
+            return Ok(());
         };
         let context = self
             .live_grants_revision()
             .await
             .and_then(|(revision, live)| {
                 self.grant_context_for(self.row.expires_at, revision, &live)
+                    .map_err(SupError::Other)
             });
         match context {
             Ok(context) => {
                 if let Err(err) = self.deps.refresh_tool_policies(&handle, &context).await {
+                    if matches!(err, SupError::Data(_)) {
+                        return Err(err);
+                    }
                     warn!(session = %self.row.id, error = %err, "refreshing the session's tool policies failed");
                 }
             }
+            Err(err @ SupError::Data(_)) => return Err(err),
             Err(err) => {
                 warn!(session = %self.row.id, error = %err, "building the session's policy context failed")
             }
         }
+        Ok(())
     }
 
     /// Keeps the pod's grants current (X5): refreshes mirrored Org policies
@@ -6040,7 +6117,7 @@ impl Guard {
     /// sets a renewal replaced once their handoff has passed, and renews when
     /// [`renewal_due`] says so. Runs for idle sessions and active turns alike;
     /// a failed renewal waits [`RENEW_RETRY`] without aborting a running turn.
-    async fn maintain_grants(&mut self) {
+    async fn maintain_grants(&mut self) -> Result<(), SupError> {
         let check_updates = !self
             .policy_refresh_after
             .is_some_and(|at| Instant::now() < at)
@@ -6052,12 +6129,13 @@ impl Guard {
             .revoke_superseded_at
             .is_some_and(|at| Instant::now() >= at)
         {
-            self.revoke_superseded().await;
+            self.revoke_superseded().await?;
         }
         let mut backoff = self.renew_after.is_some_and(|at| Instant::now() < at);
         let refresh = if check_updates && !backoff {
             match self.grant_refresh_target().await {
                 Ok(target) => target,
+                Err(err @ SupError::Data(_)) => return Err(err),
                 Err(err) => {
                     warn!(session = %self.row.id, error = %err, "checking for updated agent grants failed");
                     self.renew_after = Some(Instant::now() + RENEW_RETRY);
@@ -6069,22 +6147,24 @@ impl Guard {
             None
         };
         if check_updates && refresh.is_none() {
-            self.refresh_tool_policies_now().await;
+            self.refresh_tool_policies_now().await?;
         }
         if backoff {
-            return;
+            return Ok(());
         }
         let due = renewal_due(self.row.grants_expires_at, self.row.expires_at, Utc::now());
         if refresh.is_none() && !due {
-            return;
+            return Ok(());
         }
         match self.renew_grants(refresh).await {
             Ok(()) => self.renew_after = None,
+            Err(err @ SupError::Data(_)) => return Err(err),
             Err(err) => {
                 warn!(session = %self.row.id, error = %err, "renewing the session's grants failed");
                 self.renew_after = Some(Instant::now() + RENEW_RETRY);
             }
         }
+        Ok(())
     }
 
     /// Mints a new set, has the backend deliver it to the running pod
@@ -6114,7 +6194,7 @@ impl Guard {
         session_id: &SessionId,
         session_workload: &Workload,
         set_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupError> {
         let empty = daimyo_types::grants::GrantsFile::revoked(session_workload.clone());
         let replace_res = self.deps.backend.replace_grants(handle, &empty).await;
         let finish_res = self.deps.backend.finish(handle).await;
@@ -6149,22 +6229,15 @@ impl Guard {
         res
     }
 
-    async fn renew_grants(&mut self, refresh: Option<GrantRefresh>) -> Result<(), String> {
+    async fn renew_grants(&mut self, refresh: Option<GrantRefresh>) -> Result<(), SupError> {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(());
         };
         let workload = self.grants_workload()?;
         let sess_id = self.session()?;
         let pre_state = {
-            let mut conn = self
-                .deps
-                .store
-                .engine_conn()
-                .await
-                .map_err(|e| format!("DB unavailable before grant renewal: {e}"))?;
-            daimyo_store::grant_state::get_session(&mut conn, &sess_id)
-                .await
-                .map_err(|e| format!("reading session grant_state before renewal failed: {e}"))?
+            let mut conn = self.deps.store.engine_conn().await?;
+            daimyo_store::grant_state::get_session(&mut conn, &sess_id).await?
         };
         if pre_state
             .as_ref()
@@ -6198,9 +6271,9 @@ impl Guard {
             ) {
                 self.revoke_superseded_at = None;
                 warn!(session = %self.row.id, error = %err, "delivering the renewed grants is uncertain; keeping every set valid until a later renewal or the sweep");
-                return Err(format!(
+                return Err(SupError::Other(format!(
                     "writing the renewed grants into the pod may have succeeded: {err}"
-                ));
+                )));
             }
             if let Ok(mut conn) = self.deps.store.engine_conn().await
                 && let Err(revoke) = self
@@ -6209,34 +6282,29 @@ impl Guard {
                     .revoke_set(&mut conn, &workload, &set.id)
                     .await
             {
+                let revoke = SupError::from(revoke);
+                if matches!(revoke, SupError::Data(_)) {
+                    return Err(revoke);
+                }
                 warn!(session = %self.row.id, error = %revoke, "revoking an undelivered grant set failed; the sweep revokes it");
             }
-            return Err(format!(
+            return Err(SupError::Other(format!(
                 "writing the renewed grants into the pod failed: {err}"
-            ));
+            )));
         }
         // Post-install check under transaction-scoped `FOR UPDATE` row lock (R3 G2).
         let (revoked_after, narrowed_after) = {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| format!("DB unavailable after grant renewal: {e}"))?;
-            let state = daimyo_store::grant_state::get_session_for_update(&mut tx, &sess_id)
-                .await
-                .map_err(|e| format!("session grant_state post-renewal check failed: {e}"))?;
+            let mut tx = self.deps.store.engine_tx().await?;
+            let state =
+                daimyo_store::grant_state::get_session_for_update(&mut tx, &sess_id).await?;
             let revoked = state
                 .as_ref()
                 .is_none_or(|s| s.grant_revoked_epoch.is_some());
             let narrowed =
                 refresh.is_some() && state.as_ref().is_some_and(|s| s.effective_grants.is_some());
             if !revoked && !narrowed {
-                sessions::set_grants_expires_at(&mut tx, &sess_id, Some(expires))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ =
-                    daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &sess_id).await;
+                sessions::set_grants_expires_at(&mut tx, &sess_id, Some(expires)).await?;
+                daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &sess_id).await?;
                 if let Some(ref r) = refresh {
                     daimyo_store::grant_state::set_session_live_grants(
                         &mut tx,
@@ -6244,11 +6312,10 @@ impl Guard {
                         &r.revision,
                         &r.digest,
                     )
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await?;
                 }
             }
-            tx.commit().await.map_err(|e| e.to_string())?;
+            tx.commit().await?;
             (revoked, narrowed)
         };
         if revoked_after {
@@ -6278,7 +6345,9 @@ impl Guard {
                     .revoke_set(&mut conn, &workload, &set.id)
                     .await;
             }
-            return Err("session grants were narrowed during refresh".to_owned());
+            return Err(SupError::Other(
+                "session grants were narrowed during refresh".to_owned(),
+            ));
         }
         self.grants_set = Some(set.id);
         self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
@@ -6296,9 +6365,9 @@ impl Guard {
 
     /// Revokes every grant set of the session but the one the pod holds.
     /// A failure is retried after [`RENEW_RETRY`]; the sweep is the backstop.
-    async fn revoke_superseded(&mut self) {
+    async fn revoke_superseded(&mut self) -> Result<(), SupError> {
         let Some(keep) = self.grants_set.clone() else {
-            return;
+            return Ok(());
         };
         if let Ok(session) = self.session() {
             crate::completion::settle_session_spend(&self.deps, &session, false).await;
@@ -6309,9 +6378,9 @@ impl Guard {
                 .broker
                 .revoke_superseded(&mut conn, &workload, &keep)
                 .await
-                .map_err(|e| e.to_string()),
-            (Err(err), _) => Err(err),
-            (_, Err(err)) => Err(err.to_string()),
+                .map_err(SupError::from),
+            (Err(err), _) => Err(err.into()),
+            (_, Err(err)) => Err(err.into()),
         };
         match revoked {
             Ok(()) => {
@@ -6320,11 +6389,13 @@ impl Guard {
                     crate::completion::rebase_session_spend(&self.deps, &session).await;
                 }
             }
+            Err(err @ SupError::Data(_)) => return Err(err),
             Err(err) => {
                 warn!(session = %self.row.id, error = %err, "revoking superseded session grants failed");
                 self.revoke_superseded_at = Some(Instant::now() + RENEW_RETRY);
             }
         }
+        Ok(())
     }
 
     /// The workload the session's grants are recorded under: the session.
@@ -6340,13 +6411,11 @@ impl Guard {
         turn: &tasks::TaskRow,
         turn_assignment: Option<String>,
         shutdown: &CancellationToken,
-    ) -> Result<LiveInputs, String> {
-        let handle = self
-            .row
-            .pod_handle
-            .clone()
-            .map(Handle)
-            .ok_or_else(|| "live input delivery has no pod handle".to_owned())?;
+    ) -> Result<LiveInputs, SupError> {
+        let handle =
+            self.row.pod_handle.clone().map(Handle).ok_or_else(|| {
+                SupError::Other("live input delivery has no pod handle".to_owned())
+            })?;
         // Adding, replacing, or removing per-slot read-only `fileSet` mounts
         // requires recreating the pod with the exact new mount table while
         // snapshotting the persistent workspace (preserving legacy inputs).
@@ -6358,45 +6427,53 @@ impl Guard {
             return Ok(LiveInputs::Loaded);
         }
         let legacy_value = Value::Array(legacy);
-        let turn_id = turn.task_id().map_err(|err| err.to_string())?;
+        let turn_id = turn
+            .task_id()
+            .map_err(|err| SupError::Other(err.to_string()))?;
         let mut error = String::new();
         for attempt in 0..3 {
-            self.check_lease()?;
+            self.check_lease().map_err(SupError::Other)?;
             if shutdown.is_cancelled() || !self.input_turn_pending(turn).await? {
                 return Ok(LiveInputs::Failed);
             }
+            let org = self.org().map_err(SupError::Other)?;
             let operation = async {
-                match crate::files::presign_inputs_for_task(
-                    &self.deps,
-                    &self.org()?,
-                    Some(&turn_id),
-                    &legacy_value,
-                    &[],
-                )
-                .await
-                {
-                    Ok(Some(files)) => match serde_json::from_str::<Value>(&files) {
-                        Ok(files) => self.deps.backend.fetch_inputs(&handle, &files).await,
-                        Err(_) => Err(daimyo_launcher::LaunchError::Inputs(
-                            "invalid presigned input list".into(),
-                        )),
+                Ok::<_, SupError>(
+                    match crate::files::presign_inputs_for_task(
+                        &self.deps,
+                        &org,
+                        Some(&turn_id),
+                        &legacy_value,
+                        &[],
+                    )
+                    .await
+                    {
+                        Ok(Some(files)) => match serde_json::from_str::<Value>(&files) {
+                            Ok(files) => self.deps.backend.fetch_inputs(&handle, &files).await,
+                            Err(_) => Err(daimyo_launcher::LaunchError::Inputs(
+                                "invalid presigned input list".into(),
+                            )),
+                        },
+                        Ok(None) => Ok(()),
+                        Err(crate::files::PresignInputsError::AvailabilityHold(msg)) => {
+                            Err(daimyo_launcher::LaunchError::Inputs(format!(
+                                "availability hold: {msg}"
+                            )))
+                        }
+                        Err(crate::files::PresignInputsError::Data(err)) => return Err(err.into()),
+                        Err(crate::files::PresignInputsError::Other(err)) => {
+                            Err(daimyo_launcher::LaunchError::Inputs(err))
+                        }
                     },
-                    Ok(None) => Ok(()),
-                    Err(crate::files::PresignInputsError::AvailabilityHold(msg)) => Err(
-                        daimyo_launcher::LaunchError::Inputs(format!("availability hold: {msg}")),
-                    ),
-                    Err(crate::files::PresignInputsError::Other(err)) => {
-                        Err(daimyo_launcher::LaunchError::Inputs(err))
-                    }
-                }
+                )
             };
             let result = tokio::select! {
                 biased;
-                _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed),
+                _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed).map_err(SupError::Other),
                 _ = shutdown.cancelled() => return Ok(LiveInputs::Failed),
-                result = operation => result,
+                result = operation => result?,
             };
-            self.check_lease()?;
+            self.check_lease().map_err(SupError::Other)?;
             if !self.input_turn_pending(turn).await? {
                 return Ok(LiveInputs::Failed);
             }
@@ -6425,23 +6502,23 @@ impl Guard {
             }
             let located = tokio::select! {
                 biased;
-                _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed),
+                _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed).map_err(SupError::Other),
                 _ = shutdown.cancelled() => return Ok(LiveInputs::Failed),
                 result = self.deps.backend.locate(&handle) => result,
             };
-            self.check_lease()?;
+            self.check_lease().map_err(SupError::Other)?;
             if !self.input_turn_pending(turn).await? {
                 return Ok(LiveInputs::Failed);
             }
             if matches!(located, Ok(None)) {
-                self.check_lease()?;
+                self.check_lease().map_err(SupError::Other)?;
                 self.note_pod_gone().await?;
                 return Ok(LiveInputs::Restart);
             }
             if attempt < 2 {
                 tokio::select! {
                     biased;
-                    _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed),
+                    _ = self.lost.cancelled() => return self.check_lease().map(|_| LiveInputs::Failed).map_err(SupError::Other),
                     _ = shutdown.cancelled() => return Ok(LiveInputs::Failed),
                     _ = tokio::time::sleep(Duration::from_secs(1 << attempt)) => {}
                 }
@@ -6462,19 +6539,14 @@ impl Guard {
         Ok(LiveInputs::Failed)
     }
 
-    async fn input_turn_pending(&self, turn: &tasks::TaskRow) -> Result<bool, String> {
-        self.check_lease()?;
-        let task = turn.task_id().map_err(|error| error.to_string())?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|error| error.to_string())?;
-        let current = tasks::get(&mut tx, &task)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.check_lease()?;
+    async fn input_turn_pending(&self, turn: &tasks::TaskRow) -> Result<bool, SupError> {
+        self.check_lease().map_err(SupError::Other)?;
+        let task = turn
+            .task_id()
+            .map_err(|error| SupError::Other(error.to_string()))?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let current = tasks::get(&mut tx, &task).await?;
+        self.check_lease().map_err(SupError::Other)?;
         Ok(current.is_some_and(|turn| turn.state == TaskState::Pending))
     }
 
@@ -6482,14 +6554,11 @@ impl Guard {
         &self,
         turn: &mut tasks::TaskRow,
         events: &TaskEvents,
-    ) -> Result<bool, String> {
-        let task = turn.task_id().map_err(|error| error.to_string())?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|error| error.to_string())?;
+    ) -> Result<bool, SupError> {
+        let task = turn
+            .task_id()
+            .map_err(|error| SupError::Other(error.to_string()))?;
+        let mut tx = self.deps.store.engine_tx().await?;
         // Serialize admission with :upgrade, taking the session before the task
         // as close and interrupt do. The loop's snapshot predates turn selection.
         let can_admit: bool = sqlx::query_scalar(
@@ -6500,31 +6569,23 @@ impl Guard {
         .bind(&self.deps.cfg.replica_id)
         .bind(&self.pod_revision)
         .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| error.to_string())?;
-        let Some(current) = tasks::get_for_update(&mut tx, &task)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
+        .await?;
+        let Some(current) = tasks::get_for_update(&mut tx, &task).await? else {
             return Ok(false);
         };
         if current.state != TaskState::Pending {
             return Ok(false);
         }
-        self.check_lease()?;
+        self.check_lease().map_err(SupError::Other)?;
         // A parent's cascade can commit before its post-commit settlement.
         // Decide cancellation and hard-deadline expiry under the turn lock
         // before admitting/delivering it.
-        let canceled = tasks::cancel_requested(&mut tx, &task)
-            .await
-            .map_err(|error| error.to_string())?;
+        let canceled = tasks::cancel_requested(&mut tx, &task).await?;
         if canceled {
-            let message = tasks::cancel_message(&mut tx, &task)
-                .await
-                .map_err(|error| error.to_string())?;
+            let message = tasks::cancel_message(&mut tx, &task).await?;
             let (to, reason) =
                 next_state(TaskState::Pending, TaskInput::Cancel { deadline: false })
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| SupError::Other(error.to_string()))?;
             let mut event = events.state(to, reason);
             if let Some(message) = &message {
                 event.data["message"] = json!(message);
@@ -6548,10 +6609,10 @@ impl Guard {
             {
                 Ok(transitioned) => transitioned,
                 Err(daimyo_store::StoreError::StaleState) => return Ok(false),
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.into()),
             };
-            self.check_lease()?;
-            tx.commit().await.map_err(|error| error.to_string())?;
+            self.check_lease().map_err(SupError::Other)?;
+            tx.commit().await?;
             crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls)
                 .await;
             turn.state = to;
@@ -6559,9 +6620,7 @@ impl Guard {
             return Ok(false);
         }
         if let Some(expired_deadline) =
-            lease_groups::session_turn_expired_before_start(&mut tx, &task)
-                .await
-                .map_err(|error| error.to_string())?
+            lease_groups::session_turn_expired_before_start(&mut tx, &task).await?
         {
             return self
                 .timeout_locked_pending_turn(
@@ -6581,9 +6640,7 @@ impl Guard {
             return Ok(false);
         }
         let Some((effective_deadline, db_now)) =
-            lease_groups::start_session_turn_clock(&mut tx, &task)
-                .await
-                .map_err(|error| error.to_string())?
+            lease_groups::start_session_turn_clock(&mut tx, &task).await?
         else {
             return Ok(false);
         };
@@ -6600,8 +6657,8 @@ impl Guard {
                 .await
                 .map(|_| false);
         }
-        let (to, reason) =
-            next_state(TaskState::Pending, TaskInput::Admit).map_err(|error| error.to_string())?;
+        let (to, reason) = next_state(TaskState::Pending, TaskInput::Admit)
+            .map_err(|error| SupError::Other(error.to_string()))?;
         let event = events.state(to, reason);
         let transitioned = match tasks::transition(
             &mut tx,
@@ -6617,10 +6674,10 @@ impl Guard {
         {
             Ok(transitioned) => transitioned,
             Err(daimyo_store::StoreError::StaleState) => return Ok(false),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error.into()),
         };
-        self.check_lease()?;
-        tx.commit().await.map_err(|error| error.to_string())?;
+        self.check_lease().map_err(SupError::Other)?;
+        tx.commit().await?;
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
         turn.deadline = effective_deadline;
@@ -6633,21 +6690,15 @@ impl Guard {
         turn: &tasks::TaskRow,
         message: &str,
         reason_override: Option<FailureReason>,
-    ) -> Result<(), String> {
-        let task = turn.task_id().map_err(|error| error.to_string())?;
-        let events = turn_events(turn)?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|error| error.to_string())?;
-        sessions::lock_state(&mut tx, &self.session()?)
-            .await
-            .map_err(|error| error.to_string())?;
-        let current = tasks::get(&mut tx, &task)
-            .await
-            .map_err(|error| error.to_string())?;
+    ) -> Result<(), SupError> {
+        let task = turn
+            .task_id()
+            .map_err(|error| SupError::Other(error.to_string()))?;
+        let events = turn_events(turn).map_err(SupError::Other)?;
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        sessions::lock_state(&mut tx, &session).await?;
+        let current = tasks::get(&mut tx, &task).await?;
         if !current.is_some_and(|turn| turn.state == TaskState::Pending) {
             return Ok(());
         }
@@ -6658,8 +6709,9 @@ impl Guard {
             TaskInput::Launched,
             TaskInput::StartFailed,
         ] {
-            self.check_lease()?;
-            let (to, mut reason) = next_state(state, input).map_err(|error| error.to_string())?;
+            self.check_lease().map_err(SupError::Other)?;
+            let (to, mut reason) =
+                next_state(state, input).map_err(|error| SupError::Other(error.to_string()))?;
             if to.is_terminal()
                 && let Some(override_reason) = reason_override
             {
@@ -6684,16 +6736,14 @@ impl Guard {
             {
                 Ok(transitioned) => transitioned,
                 Err(daimyo_store::StoreError::StaleState) => return Ok(()),
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.into()),
             };
             admitted_calls.extend(transitioned.admitted_calls);
             state = to;
         }
-        sessions::touch(&mut tx, &self.session()?)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.check_lease()?;
-        tx.commit().await.map_err(|error| error.to_string())?;
+        sessions::touch(&mut tx, &session).await?;
+        self.check_lease().map_err(SupError::Other)?;
+        tx.commit().await?;
         crate::completion::settle_admitted_calls(&self.deps, &admitted_calls).await;
         self.settle_terminal(&task).await;
         Ok(())
@@ -6729,26 +6779,18 @@ impl Guard {
     async fn active_file_set_state(
         &self,
         exclude_task: Option<&TaskId>,
-    ) -> Result<ActiveFileSetState, String> {
+    ) -> Result<ActiveFileSetState, SupError> {
         let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
-        let turns = sessions::turns(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
+        let turns = sessions::turns(&mut tx, &session).await?;
         let assignment_rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT id, assignment_id FROM tasks \
              WHERE session_id = $1 AND assignment_id IS NOT NULL",
         )
         .bind(session.as_str())
         .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
+        .await?;
+        tx.commit().await?;
         let assignments: HashMap<String, String> = assignment_rows.into_iter().collect();
 
         let mut state = ActiveFileSetState::default();
@@ -6798,7 +6840,7 @@ impl Guard {
     /// Reconstructs mounted `fileSet` slot state when adopting an already-running
     /// pod while leaving `inputs_loaded = None` so retries after a pre-deploy
     /// live input delivery failure are never skipped.
-    async fn restore_live_inputs_state(&mut self) -> Result<(), String> {
+    async fn restore_live_inputs_state(&mut self) -> Result<(), SupError> {
         let active = self.active_file_set_state(None).await?;
         self.inputs_loaded = None;
         self.mounted_file_set_inputs = active.file_set_inputs;
@@ -6808,19 +6850,13 @@ impl Guard {
         Ok(())
     }
 
-    async fn turn_assignment(&self, turn: &tasks::TaskRow) -> Result<Option<String>, String> {
+    async fn turn_assignment(&self, turn: &tasks::TaskRow) -> Result<Option<String>, SupError> {
         let tid = turn.task_id().map_err(|e| e.to_string())?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let assignment = daimyo_store::budgets::get_task_accounting(&mut tx, &tid)
-            .await
-            .map_err(|e| e.to_string())?
+            .await?
             .and_then(|acct| acct.assignment_id);
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(assignment)
     }
 
@@ -6867,21 +6903,14 @@ impl Guard {
         let turn = match &self.resume_turn {
             Some(turn) => Some(turn.clone()),
             None => {
-                let mut tx = self
-                    .deps
-                    .store
-                    .engine_tx()
-                    .await
-                    .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
+                let mut tx = self.deps.store.engine_tx().await.map_err(SupError::from)?;
                 let turn = sessions::next_pending_turn(
                     &mut tx,
                     &self.session().map_err(NextTurnInputsError::Other)?,
                 )
                 .await
-                .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
+                .map_err(SupError::from)?;
+                tx.commit().await.map_err(SupError::from)?;
                 turn
             }
         };
@@ -6890,15 +6919,9 @@ impl Guard {
             .map(tasks::TaskRow::task_id)
             .transpose()
             .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
-        let prior = self
-            .active_file_set_state(turn_id.as_ref())
-            .await
-            .map_err(NextTurnInputsError::Other)?;
+        let prior = self.active_file_set_state(turn_id.as_ref()).await?;
         let turn_assignment = match &turn {
-            Some(t) => self
-                .turn_assignment(t)
-                .await
-                .map_err(NextTurnInputsError::Other)?,
+            Some(t) => self.turn_assignment(t).await?,
             None => None,
         };
         let turn_files = turn
@@ -6986,6 +7009,9 @@ impl Guard {
                     turn: turn.clone().map(Box::new),
                     message: format!("availability hold: {msg}"),
                 }
+            }
+            crate::files::PresignInputsError::Data(err) => {
+                NextTurnInputsError::Supervision(err.into())
             }
             crate::files::PresignInputsError::Other(msg) => NextTurnInputsError::Other(msg),
         })?;
@@ -7114,14 +7140,22 @@ impl Guard {
     }
 
     /// The org bucket the workspace objects live in.
-    async fn bucket(&self) -> Result<String, String> {
+    async fn bucket(&self) -> Result<String, SupError> {
         org_bucket(&self.deps, &self.row.org_id).await
     }
 
     /// Records a session state change on the session log and the outbox.
-    async fn emit(&self, conn: &mut sqlx::PgConnection, state: SessionState) -> Result<(), String> {
-        let (org, project, agent, session) =
-            (self.org()?, self.project()?, self.agent()?, self.session()?);
+    async fn emit(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        state: SessionState,
+    ) -> Result<(), SupError> {
+        let (org, project, agent, session) = (
+            self.org().map_err(SupError::Other)?,
+            self.project().map_err(SupError::Other)?,
+            self.agent().map_err(SupError::Other)?,
+            self.session().map_err(SupError::Other)?,
+        );
         sessions::append_event(
             conn,
             &session,
@@ -7130,26 +7164,19 @@ impl Guard {
                 &org, &project, &agent, &session,
             )),
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         Ok(())
     }
 
     /// Rereads the row, so a close or an upgrade lands before the next turn.
-    async fn reload(&mut self) -> Result<(), String> {
-        let session = self.session()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn reload(&mut self) -> Result<(), SupError> {
+        let session = self.session().map_err(SupError::Other)?;
+        let mut tx = self.deps.store.engine_tx().await?;
         let row = sessions::get(&mut tx, &session)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("session {session} is gone"))?;
+            .await?
+            .ok_or_else(|| SupError::Other(format!("session {session} is gone")))?;
         if row.lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
-            return Err(format!("session {session} lost its lease"));
+            return Err(SupError::Other(format!("session {session} lost its lease")));
         }
         if row.revision != self.pod_revision && self.row.pod_handle.is_none() {
             self.compiled = load_compiled(&mut tx, &row).await?;
@@ -7179,15 +7206,11 @@ impl Guard {
     }
 
     /// Live jobs or runnable deliveries pin the pod even when the parent is idle.
-    async fn jobs_pin(&self) -> Result<bool, String> {
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|err| err.to_string())?;
-        let pinned = crate::session::jobs::pins_hot(&mut tx, &self.session()?).await?;
-        tx.commit().await.map_err(|err| err.to_string())?;
+    async fn jobs_pin(&self) -> Result<bool, SupError> {
+        let mut tx = self.deps.store.engine_tx().await?;
+        let session = self.session().map_err(SupError::Other)?;
+        let pinned = crate::session::jobs::pins_hot(&mut tx, &session).await?;
+        tx.commit().await?;
         Ok(pinned)
     }
 
@@ -7211,7 +7234,7 @@ impl Guard {
         }
         .await;
         if let Err(err) = result {
-            warn!(%session, error = %err, "releasing the session lease failed");
+            warn!(%session, error = %SupError::from(err), "releasing the session lease failed");
         }
     }
 
@@ -7417,17 +7440,10 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
     crate::completion::settle_session_spend(deps, session, true).await;
     let cleanup = async {
         let workload = Workload::Session(session.clone());
-        let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
-        deps.broker
-            .revoke(&mut tx, &workload)
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::set_pod_handle(&mut tx, session, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        sessions::set_grants_expires_at(&mut tx, session, None)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut tx = deps.store.engine_tx().await?;
+        deps.broker.revoke(&mut tx, &workload).await?;
+        sessions::set_pod_handle(&mut tx, session, None).await?;
+        sessions::set_grants_expires_at(&mut tx, session, None).await?;
         if finished
             && daimyo_store::grant_state::get_session(&mut tx, session)
                 .await
@@ -7437,8 +7453,8 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
         {
             let _ = daimyo_store::grant_state::mark_session_drained(&mut tx, session).await;
         }
-        tx.commit().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(())
+        tx.commit().await?;
+        Ok::<_, SupError>(())
     }
     .await;
     if let Err(err) = &cleanup {
@@ -7448,6 +7464,49 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
     finished && cleanup.is_ok()
 }
 
+/// Moves a single non-terminal turn row to a terminal failure state with
+/// `failure_message`, writing no rejected result payload, and returns any
+/// admitted child calls to settle after commit.
+async fn fail_turn_row(
+    conn: &mut sqlx::PgConnection,
+    turn: &tasks::TaskRow,
+    failure_message: &str,
+) -> Result<Vec<TaskId>, SupError> {
+    let task = turn.task_id().map_err(|e| SupError::Other(e.to_string()))?;
+    let events = turn_events(turn).map_err(SupError::Other)?;
+    let mut state = turn.state;
+    let mut admitted = Vec::new();
+    while !state.is_terminal() {
+        let input = match state {
+            TaskState::Pending => TaskInput::Admit,
+            TaskState::Admitted => TaskInput::Launched,
+            TaskState::Starting | TaskState::Running => TaskInput::AgentFailed,
+            TaskState::Canceling => TaskInput::CancelDone { deadline: false },
+            _ => break,
+        };
+        let (to, reason) =
+            next_state(state, input).map_err(|err| SupError::Other(err.to_string()))?;
+        let transitioned = tasks::transition(
+            conn,
+            &task,
+            state,
+            to,
+            reason,
+            TaskPatch {
+                failure_message: to.is_terminal().then(|| failure_message.to_owned()),
+                ended: to.is_terminal(),
+                ..TaskPatch::default()
+            },
+            events.state(to, reason),
+            &events.state_subject(),
+        )
+        .await?;
+        admitted.extend(transitioned.admitted_calls);
+        state = to;
+    }
+    Ok(admitted)
+}
+
 /// Ends every open turn of a closing session, in the caller's transaction
 /// (§11a.2): queued turns are canceled before they launch, in-flight ones
 /// pass through `canceling` to `canceled`. Returns the ended turns, to be
@@ -7455,25 +7514,36 @@ async fn tear_down_pod(deps: &EngineDeps, session: &SessionId, pod_handle: Optio
 pub(super) async fn end_open_turns(
     conn: &mut sqlx::PgConnection,
     session: &SessionId,
-) -> Result<Vec<TaskId>, String> {
-    let turns = sessions::turns(conn, session)
-        .await
-        .map_err(|e| e.to_string())?;
+) -> Result<Vec<TaskId>, SupError> {
+    let (ended, _admitted) = end_open_turns_with_message(conn, session, None).await?;
+    Ok(ended)
+}
+
+/// [`end_open_turns`] recording an optional fixed, content-free
+/// `failure_message` on each ended turn and returning admitted child calls.
+async fn end_open_turns_with_message(
+    conn: &mut sqlx::PgConnection,
+    session: &SessionId,
+    failure_message: Option<&str>,
+) -> Result<(Vec<TaskId>, Vec<TaskId>), SupError> {
+    let turns = sessions::turns(conn, session).await?;
     let mut ended = Vec::new();
+    let mut admitted = Vec::new();
     for turn in turns {
         if turn.state.is_terminal() {
             continue;
         }
-        let task = turn.task_id().map_err(|e| e.to_string())?;
-        let events = turn_events(&turn)?;
+        let task = turn.task_id().map_err(|e| SupError::Other(e.to_string()))?;
+        let events = turn_events(&turn).map_err(SupError::Other)?;
         let mut state = turn.state;
         while !state.is_terminal() {
             let input = match state {
                 TaskState::Canceling => TaskInput::CancelDone { deadline: false },
                 _ => TaskInput::Cancel { deadline: false },
             };
-            let (to, reason) = next_state(state, input).map_err(|err| err.to_string())?;
-            tasks::transition(
+            let (to, reason) =
+                next_state(state, input).map_err(|err| SupError::Other(err.to_string()))?;
+            let transitioned = tasks::transition(
                 conn,
                 &task,
                 state,
@@ -7481,18 +7551,22 @@ pub(super) async fn end_open_turns(
                 reason,
                 TaskPatch {
                     ended: to.is_terminal(),
+                    failure_message: to
+                        .is_terminal()
+                        .then(|| failure_message.map(str::to_owned))
+                        .flatten(),
                     ..TaskPatch::default()
                 },
                 events.state(to, reason),
                 &events.state_subject(),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
+            admitted.extend(transitioned.admitted_calls);
             state = to;
         }
         ended.push(task);
     }
-    Ok(ended)
+    Ok((ended, admitted))
 }
 
 /// Finishes what a committed close left (§11a.2): the pod and sandboxes are
@@ -7529,7 +7603,35 @@ async fn release(deps: &Arc<EngineDeps>, session: &SessionId, ended: &[TaskId]) 
 /// Releases resources for every committed close, even a cold session with
 /// no pod. Concurrent API and supervisor callers may repeat sandbox cleanup;
 /// the cleaner is idempotent, independently of which caller takes the pod.
+///
+/// Refuses to tear down pods or delete workspace PVCs unless the session row
+/// is durably in [`SessionState::Closed`].
 async fn release_closed_resources(deps: &EngineDeps, session: &SessionId) {
+    let is_closed = match deps.store.engine_conn().await {
+        Ok(mut conn) => match sessions::get(&mut conn, session).await {
+            Ok(Some(row)) if row.state == SessionState::Closed => true,
+            Ok(Some(row)) => {
+                warn!(
+                    %session,
+                    state = ?row.state,
+                    "refusing to release closed-session resources for non-closed session"
+                );
+                false
+            }
+            Ok(None) => false,
+            Err(err) => {
+                warn!(%session, error = %SupError::from(err), "reading session state before resource cleanup failed");
+                false
+            }
+        },
+        Err(err) => {
+            warn!(%session, error = %SupError::from(err), "acquiring connection before resource cleanup failed");
+            false
+        }
+    };
+    if !is_closed {
+        return;
+    }
     release_pod(deps, session).await;
     // Cooling, a vanished pod and a rewind use tear_down_pod instead: the
     // sandboxes outlive the pod and only closing authorizes their removal.
@@ -7548,18 +7650,26 @@ async fn release_workspace_volume(deps: &EngineDeps, session: &SessionId) {
                 row
             }
             Err(err) => {
-                warn!(%session, error = %err, "reading closed session for workspace cleanup failed");
+                warn!(%session, error = %SupError::from(err), "reading closed session for workspace cleanup failed");
                 return;
             }
         },
         Err(err) => {
-            warn!(%session, error = %err, "opening transaction for workspace cleanup failed");
+            warn!(%session, error = %SupError::from(err), "opening transaction for workspace cleanup failed");
             return;
         }
     };
     let Some(row) = row else {
         return;
     };
+    if row.state != SessionState::Closed {
+        warn!(
+            %session,
+            state = ?row.state,
+            "refusing to delete workspace volume for non-closed session"
+        );
+        return;
+    }
     let Ok(org) = row.org() else {
         return;
     };
@@ -7595,13 +7705,13 @@ async fn release_workspace_volume(deps: &EngineDeps, session: &SessionId) {
                         referenced
                     }
                     Err(err) => {
-                        warn!(%session, snapshot = %snap, error = %err, "checking snapshot references failed; preserving snapshot");
+                        warn!(%session, snapshot = %snap, error = %SupError::from(err), "checking snapshot references failed; preserving snapshot");
                         true
                     }
                 }
             }
             Err(err) => {
-                warn!(%session, snapshot = %snap, error = %err, "opening tx for snapshot reference check failed; preserving snapshot");
+                warn!(%session, snapshot = %snap, error = %SupError::from(err), "opening tx for snapshot reference check failed; preserving snapshot");
                 true
             }
         };
@@ -7619,7 +7729,7 @@ async fn release_workspace_volume(deps: &EngineDeps, session: &SessionId) {
         && let Ok(mut tx) = deps.store.engine_tx().await
     {
         if let Err(err) = sessions::clear_workspace_volume(&mut tx, session).await {
-            warn!(%session, error = %err, "clearing closed session workspace columns failed");
+            warn!(%session, error = %SupError::from(err), "clearing closed session workspace columns failed");
         } else {
             let _ = tx.commit().await;
         }
@@ -7640,12 +7750,12 @@ async fn release_pod(deps: &EngineDeps, session: &SessionId) {
         Ok(mut tx) => match sessions::take_pod_handle(&mut tx, session).await {
             Ok(handle) => tx.commit().await.ok().and(handle),
             Err(err) => {
-                warn!(%session, error = %err, "taking the closed session's pod failed");
+                warn!(%session, error = %SupError::from(err), "taking the closed session's pod failed");
                 None
             }
         },
         Err(err) => {
-            warn!(%session, error = %err, "taking the closed session's pod failed");
+            warn!(%session, error = %SupError::from(err), "taking the closed session's pod failed");
             None
         }
     };
@@ -7681,7 +7791,7 @@ async fn sync_pod_memory(deps: &EngineDeps, row: &sessions::SessionRow, handle: 
     let compiled = match deps.store.engine_tx().await {
         Ok(mut tx) => load_compiled(&mut tx, row).await,
         Err(err) => {
-            warn!(session = %row.id, error = %err, "memory sync skipped: no transaction");
+            warn!(session = %row.id, error = %SupError::from(err), "memory sync skipped: no transaction");
             return;
         }
     };
@@ -7712,7 +7822,7 @@ async fn save_workspace(
     deps: &EngineDeps,
     row: &sessions::SessionRow,
     handle: &Handle,
-) -> Result<Option<(String, i32)>, String> {
+) -> Result<Option<(String, i32)>, SupError> {
     if row.workspace_pvc.is_some() {
         sync_pod_memory(deps, row, handle).await;
         return Ok(None);
@@ -7722,7 +7832,9 @@ async fn save_workspace(
     };
     use crate::metrics::SnapshotFailureReason;
 
-    let failed = |reason, error| snapshot_failure(&deps.metrics, &row.org_id, reason, error);
+    let failed = |reason, error| {
+        SupError::Other(snapshot_failure(&deps.metrics, &row.org_id, reason, error))
+    };
     sync_pod_memory(deps, row, handle).await;
     let session = row
         .session_id()
@@ -7734,9 +7846,14 @@ async fn save_workspace(
         session.as_ref(),
         u64::try_from(seq).unwrap_or(0),
     );
-    let bucket = org_bucket(deps, &row.org_id)
-        .await
-        .map_err(|err| failed(SnapshotFailureReason::Bucket, err))?;
+    let bucket = org_bucket(deps, &row.org_id).await.map_err(|err| {
+        snapshot_failure(
+            &deps.metrics,
+            &row.org_id,
+            SnapshotFailureReason::Bucket,
+            err,
+        )
+    })?;
     let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
     let url = workspace
         .presign_put(&bucket, &key, PRESIGN_TTL)
@@ -7770,7 +7887,14 @@ async fn save_workspace(
                     result.journal_position,
                 )
                 .await
-                .map_err(|err| failed(SnapshotFailureReason::Record, err))
+                .map_err(|err| {
+                    snapshot_failure(
+                        &deps.metrics,
+                        &row.org_id,
+                        SnapshotFailureReason::Record,
+                        err,
+                    )
+                })
             }
             None => Err(failed(
                 SnapshotFailureReason::Result,
@@ -7797,12 +7921,12 @@ async fn save_workspace(
 }
 
 /// Count failures without changing the error or the supervisor's retry path.
-fn snapshot_failure(
+fn snapshot_failure<T>(
     metrics: &crate::metrics::Metrics,
     org: &str,
     reason: crate::metrics::SnapshotFailureReason,
-    error: String,
-) -> String {
+    error: T,
+) -> T {
     metrics.observe_snapshot_failure(org, reason);
     error
 }
@@ -7837,8 +7961,8 @@ async fn record_workspace(
     seq: i32,
     bytes: u64,
     position: Option<daimyo_archive::journal::JournalPosition>,
-) -> Result<(), String> {
-    let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
+) -> Result<(), SupError> {
+    let mut tx = deps.store.engine_tx().await?;
     sessions::set_workspace(
         &mut tx,
         session,
@@ -7846,21 +7970,19 @@ async fn record_workspace(
         seq,
         Some(i64::try_from(bytes).unwrap_or(i64::MAX)),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
     let watermark = position
         .map(|position| {
             daimyo_store::jsonb::encode(&json!({"workspace": key, "position": position}))
         })
-        .transpose()
-        .map_err(|e| e.to_string())?;
+        .transpose()?;
     sqlx::query("UPDATE sessions SET workspace_journal_position = $2 WHERE id = $1")
         .bind(session.as_str())
         .bind(watermark)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-    tx.commit().await.map_err(|e| e.to_string())
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 fn snapshot_covers(
@@ -7882,11 +8004,10 @@ fn snapshot_covers(
 }
 
 /// The bucket an org's workspace objects live in.
-async fn org_bucket(deps: &EngineDeps, org: &str) -> Result<String, String> {
-    let mut tx = deps.store.engine_tx().await.map_err(|e| e.to_string())?;
+pub(crate) async fn org_bucket(deps: &EngineDeps, org: &str) -> Result<String, SupError> {
+    let mut tx = deps.store.engine_tx().await?;
     let row = daimyo_store::orgs::get(&mut tx, org)
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
         .ok_or_else(|| "org is gone".to_owned())?;
     let spec: daimyo_types::crd::OrgSpec =
         serde_json::from_value(row.spec).map_err(|e| e.to_string())?;
@@ -7938,12 +8059,11 @@ fn delivery_id(turn: &tasks::TaskRow) -> Result<String, String> {
 async fn load_compiled(
     conn: &mut sqlx::PgConnection,
     row: &sessions::SessionRow,
-) -> Result<CompiledRevision, String> {
+) -> Result<CompiledRevision, SupError> {
     let stored = revisions::get(conn, &row.org_id, &row.agent, &row.revision)
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
         .ok_or_else(|| format!("revision {} of {} is gone", row.revision, row.agent))?;
-    serde_json::from_value(stored.compiled).map_err(|e| e.to_string())
+    serde_json::from_value(stored.compiled).map_err(|e| e.to_string().into())
 }
 
 fn chrono_duration(duration: Duration) -> chrono::Duration {
@@ -8039,7 +8159,7 @@ impl SessionLinkLookup for sqlx::PgConnection {
             Ok(Some(parent)) => Some((parent.forked_from, parent.parent_session)),
             Ok(None) => None,
             Err(err) => {
-                warn!(ancestor = %id, error = %err, "failed to load ancestor session for cache affinity");
+                warn!(ancestor = %id, error = %SupError::from(err), "failed to load ancestor session for cache affinity");
                 None
             }
         }
@@ -8476,6 +8596,30 @@ mod tests {
         assert_eq!(
             super::resolve_cache_affinity(&mut lookup, "deep-40", Some("deep-39"), None).await,
             Some("deep-8".to_owned())
+        );
+    }
+
+    #[test]
+    fn sup_error_preserves_data_error_without_raw_message() {
+        let collision = super::SupError::from(daimyo_store::StoreError::JsonbKeyCollision);
+        assert!(matches!(
+            collision,
+            super::SupError::Data(daimyo_store::DataError::JsonbKeyCollision)
+        ));
+        assert_eq!(
+            collision.to_string(),
+            "replacing NUL characters made two object keys collide"
+        );
+
+        let pool_timeout =
+            super::SupError::from(daimyo_store::StoreError::Sql(sqlx::Error::PoolTimedOut));
+        assert!(matches!(pool_timeout, super::SupError::Other(_)));
+
+        let sqlstate = daimyo_store::DataError::SqlState("22P05".to_owned());
+        assert_eq!(sqlstate.sqlstate(), Some("22P05"));
+        assert_eq!(
+            sqlstate.safe_message(),
+            "the database rejected session data (SQLSTATE 22P05)"
         );
     }
 }

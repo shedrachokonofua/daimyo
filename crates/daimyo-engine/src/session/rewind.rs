@@ -597,35 +597,39 @@ async fn cut_manifest(
 /// The only publisher. A failed PUT or lost process rolls the claim back.
 /// The supervisor, a request replay and the periodic sweep all converge here.
 pub(super) async fn finish_restore(deps: &EngineDeps, id: &str) -> Result<(), Problem> {
-    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    if let Some(work) = execution::take_restore(&mut tx, id)
-        .await
-        .map_err(unavailable)?
-    {
+    finish_restore_checked(deps, id).await.map_err(unavailable)
+}
+
+pub(super) async fn finish_restore_checked(
+    deps: &EngineDeps,
+    id: &str,
+) -> Result<(), super::SupError> {
+    let mut tx = deps.store.engine_tx().await?;
+    if let Some(work) = execution::take_restore(&mut tx, id).await? {
         match work {
             WorkspaceRestore::Manifest { bucket, key, body } => {
                 let archive = deps
                     .archive
                     .as_ref()
-                    .ok_or_else(|| unavailable("workspace archive unavailable"))?;
+                    .ok_or_else(|| "workspace archive unavailable".to_owned())?;
                 journal::write_object(
                     archive.stores(),
                     &bucket,
                     &key,
-                    serde_json::to_vec(&body).map_err(unavailable)?.into(),
+                    serde_json::to_vec(&body).map_err(|e| e.to_string())?.into(),
                 )
                 .await
-                .map_err(unavailable)?;
+                .map_err(|e| e.to_string())?;
             }
             WorkspaceRestore::Retire { namespace, pvc } => {
                 deps.backend
                     .delete_workspace_pvc(&namespace, &pvc)
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
-    tx.commit().await.map_err(unavailable)
+    tx.commit().await.map_err(super::SupError::from)
 }
 
 pub(super) async fn recover(deps: &EngineDeps) {

@@ -238,36 +238,54 @@ pub(crate) async fn close_host(
     host_kind: &str,
     host_id: &str,
 ) -> Result<(), Problem> {
+    close_host_store(conn, host_kind, host_id)
+        .await
+        .map_err(|err| match err {
+            CloseError::Store(e) => unavailable(e),
+            CloseError::Host(p) => *p,
+        })
+}
+
+pub(crate) enum CloseError {
+    Store(daimyo_store::StoreError),
+    Host(Box<Problem>),
+}
+impl From<Problem> for CloseError {
+    fn from(p: Problem) -> Self {
+        Self::Host(Box::new(p))
+    }
+}
+impl From<daimyo_store::StoreError> for CloseError {
+    fn from(e: daimyo_store::StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+pub(crate) async fn close_host_store(
+    conn: &mut PgConnection,
+    host_kind: &str,
+    host_id: &str,
+) -> Result<(), CloseError> {
     // Stores scoped to the host close with it and lose every grant (#22):
     // the epoch bump retires the engine's, and the database's are revoked
     // here (they outlived the store before; found by the `grants` model).
-    let closed = daimyo_store::data_stores::close_scope(conn, host_kind, host_id)
-        .await
-        .map_err(unavailable)?;
+    let closed = daimyo_store::data_stores::close_scope(conn, host_kind, host_id).await?;
     if !closed.is_empty() && crate::stores::cedar::detect(conn).await.cedar {
         for (org, store) in &closed {
-            crate::stores::cedar::revoke_store(conn, org, store, None).await?;
+            crate::stores::cedar::revoke_store_checked(conn, org, store, None)
+                .await
+                .map_err(daimyo_store::StoreError::from)?;
         }
     }
-    let Some(instance) = machines::get_by_host(conn, host_kind, host_id)
-        .await
-        .map_err(unavailable)?
-    else {
+    let Some(instance) = machines::get_by_host(conn, host_kind, host_id).await? else {
         return Ok(());
     };
-    let Some(mut instance) = machines::lock(conn, &instance.id)
-        .await
-        .map_err(unavailable)?
-    else {
+    let Some(mut instance) = machines::lock(conn, &instance.id).await? else {
         return Ok(());
     };
     // A full inbox of parked events must not hide the closing signal.
-    machines::reject_pending(conn, &instance.id, "host closing")
-        .await
-        .map_err(unavailable)?;
-    machines::cancel_dispatch(conn, &instance.id, None)
-        .await
-        .map_err(unavailable)?;
+    machines::reject_pending(conn, &instance.id, "host closing").await?;
+    machines::cancel_dispatch(conn, &instance.id, None).await?;
     // A supervised child may capture results during shutdown, but must
     // never start another entry action from the closing notification.
     if instance.status == "active" && instance.def["version"] != 2 {
@@ -285,8 +303,7 @@ pub(crate) async fn close_host(
         )
         .await?;
         instance.version = machines::get(conn, &instance.id)
-            .await
-            .map_err(unavailable)?
+            .await?
             .map_or(instance.version, |i| i.version);
         let mut host = load_host(conn, &instance).await?;
         let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
@@ -296,8 +313,7 @@ pub(crate) async fn close_host(
         let principal: Principal =
             serde_json::from_value(instance.principal.clone()).map_err(internal)?;
         let items: Vec<InboxItem> = machines::pending(conn, &instance.id, PENDING_LIMIT)
-            .await
-            .map_err(unavailable)?
+            .await?
             .iter()
             .filter_map(to_item)
             .collect();
@@ -323,16 +339,12 @@ pub(crate) async fn close_host(
     }
     // Any item still pending (for example an unhandled external/closing) will
     // never be evaluated once the host closes.
-    machines::reject_pending(conn, &instance.id, "host closing")
-        .await
-        .map_err(unavailable)?;
+    machines::reject_pending(conn, &instance.id, "host closing").await?;
     let mut extra = Outbox {
         seq: instance.journal_seq,
     };
     release_leases(conn, &instance, &mut extra, None, None).await?;
-    machines::close(conn, host_kind, host_id)
-        .await
-        .map_err(unavailable)?;
+    machines::close(conn, host_kind, host_id).await?;
     // Closed first, so the machine hears none of its cancellations.
     cancel_for(conn, &instance.id, "machine_closed").await?;
     Ok(())

@@ -1158,6 +1158,8 @@ pub async fn persist_pinned_inputs(
 /// Failure while presigning or verifying pinned task inputs (§8.6, §11c.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresignInputsError {
+    /// The database rejected a pinned input.
+    Data(daimyo_store::DataError),
     /// A required pinned input is missing, released without a consumer pin, or
     /// fails byte/index digest verification; launch MUST be refused with
     /// [`daimyo_types::task::FailureReason::AvailabilityHold`].
@@ -1169,6 +1171,7 @@ pub enum PresignInputsError {
 impl std::fmt::Display for PresignInputsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Data(error) => f.write_str(&error.safe_message()),
             Self::AvailabilityHold(msg) => write!(f, "availability hold: {msg}"),
             Self::Other(msg) => f.write_str(msg),
         }
@@ -1324,15 +1327,19 @@ pub async fn presign_inputs_for_task_with_inherited(
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut verified_slots: Vec<serde_json::Value> = Vec::new();
 
+    let classify = |error: crate::session::SupError| match error {
+        crate::session::SupError::Data(err) => PresignInputsError::Data(err),
+        crate::session::SupError::Other(msg) => PresignInputsError::Other(msg),
+    };
     if has_file_sets {
         let tid = fs_task_id.ok_or_else(|| {
             PresignInputsError::AvailabilityHold(
                 "cannot stage fileSet inputs without a pinned task id".to_owned(),
             )
         })?;
-        let bucket = org_bucket(deps, org)
+        let bucket = crate::session::org_bucket(deps, org.as_str())
             .await
-            .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
+            .map_err(classify)?;
         let archive = deps.archive.as_ref().ok_or_else(|| {
             PresignInputsError::Other("file storage is not configured".to_owned())
         })?;
@@ -1344,14 +1351,14 @@ pub async fn presign_inputs_for_task_with_inherited(
                 .store
                 .engine_tx()
                 .await
-                .map_err(|err| PresignInputsError::Other(err.to_string()))?;
+                .map_err(|err| classify(err.into()))?;
             let pinned_row = daimyo_store::file_sets::get_task_pinned_inputs(
                 &mut tx,
                 org.as_str(),
                 tid.as_str(),
             )
             .await
-            .map_err(|err| PresignInputsError::Other(err.to_string()))?
+            .map_err(|err| classify(err.into()))?
             .ok_or_else(|| {
                 PresignInputsError::AvailabilityHold(format!(
                     "missing pinned file-set selection for task {tid}"
@@ -1382,7 +1389,7 @@ pub async fn presign_inputs_for_task_with_inherited(
                 let fs_row =
                     daimyo_store::file_sets::get_file_set(&mut tx, org.as_str(), &sel.file_set_id)
                         .await
-                        .map_err(|err| PresignInputsError::Other(err.to_string()))?
+                        .map_err(|err| classify(err.into()))?
                         .ok_or_else(|| {
                             PresignInputsError::AvailabilityHold(format!(
                                 "pinned file set {} no longer exists",
@@ -1397,7 +1404,7 @@ pub async fn presign_inputs_for_task_with_inherited(
                         tid.as_str(),
                     )
                     .await
-                    .map_err(|err| PresignInputsError::Other(err.to_string()))?;
+                    .map_err(|err| classify(err.into()))?;
                     if !pinned {
                         return Err(PresignInputsError::AvailabilityHold(format!(
                             "file set {} was released and is not pinned for task {tid}",
@@ -1491,8 +1498,10 @@ pub async fn presign_inputs_for_task_with_inherited(
     }
 
     if has_raw_inputs {
-        let store = object_store(deps, org)
+        let bucket = crate::session::org_bucket(deps, org.as_str())
             .await
+            .map_err(classify)?;
+        let store = bucket_store(deps, &bucket)
             .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
         for input in &inputs {
             if input.file_set.is_some() {
