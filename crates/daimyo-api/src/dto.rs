@@ -966,6 +966,35 @@ pub struct ApprovalDoc {
     /// When the approval was created.
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
+    /// The machine that owns a `machine` approval. Present only in a swarm
+    /// listing, for a caller who may read the swarm and that machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_host: Option<MachineHostDoc>,
+}
+
+/// The durable owner of a machine approval. All fields are nonempty.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineHostDoc {
+    /// `session` or `swarm`.
+    pub kind: String,
+    /// The hosting session or swarm.
+    pub id: String,
+    /// The durable machine instance.
+    pub instance_id: String,
+    /// The approval's opaque correlation key.
+    pub key: String,
+}
+
+impl std::fmt::Debug for MachineHostDoc {
+    /// Leaves out the correlation key, so that it cannot reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineHostDoc")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("instance_id", &self.instance_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Query parameters of `GET /v1/workflow-runs`.

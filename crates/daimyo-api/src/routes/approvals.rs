@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use daimyo_types::problem::{Problem, ProblemKind};
 
-use crate::dto::{ApprovalDoc, ListApprovalsQuery, Page, ResolveApprovalRequest};
+use crate::dto::{ApprovalDoc, ListApprovalsQuery, MachineHostDoc, Page, ResolveApprovalRequest};
 use crate::extract::{Json, Path, Query};
 use crate::state::ApiState;
 
@@ -149,5 +149,11 @@ fn task_doc(view: &daimyo_workflow::ApprovalView) -> ApprovalDoc {
         resolved_by: view.resolved_by.clone(),
         expires_at: view.expires_at,
         created_at: view.created_at,
+        machine_host: view.machine_host.as_ref().map(|host| MachineHostDoc {
+            kind: host.kind.clone(),
+            id: host.id.clone(),
+            instance_id: host.instance_id.clone(),
+            key: host.key.clone(),
+        }),
     }
 }
