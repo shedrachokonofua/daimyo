@@ -205,6 +205,7 @@ async fn held_up(fault: Fault, phase: Phase, another_replica: bool) {
     line.mode.store(UP, Ordering::SeqCst);
 
     let row = harness.terminal(&task).await;
+    poll_count(|| backend.count("finish"), 1).await;
     // Whoever still believes in the task would act in this time.
     tokio::time::sleep(LEASE * 2).await;
     first.stop().await;

@@ -742,14 +742,16 @@ impl Harness {
 
     /// Waits for a task to reach a terminal state and be cleaned up.
     ///
-    /// The engine commits the terminal transition and only then revokes the
-    /// grants and finishes the backend instance, so a test that asserts on the
-    /// cleanup must wait for the revocation to land, not just the state. The
-    /// row's lease columns are printed on failure: they say which replica held
-    /// the task and whether adoption could see it.
+    /// The engine commits the terminal transition, then revokes the grants,
+    /// then finishes the backend instance. This returns when the state is
+    /// terminal and the revocation has landed. It does not wait for `finish`:
+    /// a test that asserts on that call must wait for it before it stops the
+    /// engine, which can otherwise abort the settle in between. The row's
+    /// lease columns are printed on failure: they say which replica held the
+    /// task and whether adoption could see it.
     async fn terminal(&self, task: &TaskId) -> TaskRow {
-        // 30 s: on a loaded host the settle steps (ledger, revocation, finish,
-        // each taking its own pool connection) take seconds, not milliseconds.
+        // 30 s: on a loaded host the settle steps (ledger, revocation, each
+        // taking its own pool connection) take seconds, not milliseconds.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let row = self.row(task).await;
@@ -1243,6 +1245,7 @@ async fn happy_path_succeeds_with_relayed_events_and_cleanup() {
 
     let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
+    poll_backend(&harness.backend, "finish", 1).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
@@ -1668,6 +1671,7 @@ async fn schema_invalid_result_fails_with_reason_schema() {
 
     let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
     let row = harness.terminal(&created.id).await;
+    poll_backend(&harness.backend, "finish", 1).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
@@ -1697,6 +1701,7 @@ async fn blocked_result_becomes_needs_review() {
 
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
+    poll_count(|| backend.count("finish"), 1).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
@@ -1737,6 +1742,7 @@ async fn agent_failure_becomes_failed_with_reason_agent_error() {
 
     let (engine, shutdown) = start_engine(deps);
     let row = harness.terminal(&created.id).await;
+    poll_count(|| backend.count("finish"), 1).await;
     shutdown.cancel();
     engine.await.expect("engine stops");
 
@@ -2853,6 +2859,7 @@ async fn killing_the_engine_mid_task_lets_another_replica_finish_it() {
     // different owner than the adopter's.
     let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
     let row = harness.terminal(&created.id).await;
+    poll_backend(&harness.backend, "finish", 1).await;
     second_shutdown.cancel();
     second.await.expect("engine stops");
 
@@ -3082,6 +3089,7 @@ async fn an_adopted_task_stores_each_agent_event_once() {
 
     let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
     let row = harness.terminal(&created.id).await;
+    poll_backend(&harness.backend, "finish", 1).await;
     second_shutdown.cancel();
     second.await.expect("engine stops");
 
@@ -3301,6 +3309,7 @@ async fn a_vanished_backend_instance_ends_the_task_in_lost() {
 
     let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
     let row = harness.terminal(&created.id).await;
+    poll_backend(&harness.backend, "finish", 1).await;
     second_shutdown.cancel();
     second.await.expect("engine stops");
 
