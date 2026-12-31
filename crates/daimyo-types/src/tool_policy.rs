@@ -91,6 +91,10 @@ pub struct ToolPolicyEntry {
     /// `"allow"`, `"deny"` or `"ask"`; required for `auto`, ignored otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// Explicit read-only classification authorizing unattended probes on `mcp`
+    /// grants. Discovery annotations from `tools/list` never authorize a read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// An `mcp` grant's `tools` entry (§9.1, §9.4).
@@ -123,6 +127,7 @@ impl McpTool {
                 name: name.clone(),
                 policy: ToolPolicy::Allow,
                 when: None,
+                read_only: false,
             },
             McpTool::Entry(entry) => entry.clone(),
         }
@@ -152,7 +157,87 @@ impl schemars::JsonSchema for McpTool {
     /// compiles the revision.
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "An mcp grant's `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).",
+            "description": "An mcp grant's `tools` entry: a tool name or glob (allowed), or `{name, policy, when?, readOnly?}` (§9.4).",
+            "x-kubernetes-preserve-unknown-fields": true,
+        })
+    }
+}
+
+/// One event permission entry on an `mcp` grant (separate from tool permissions).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpEventPermissionEntry {
+    /// Event name or glob pattern matching upstream catalog event names.
+    pub name: String,
+    /// `allow` or `deny` (`ask`/`auto` are refused for unattended event consumption).
+    #[serde(default = "default_event_allow")]
+    pub policy: ToolPolicy,
+    /// Optional required argument constraints; every listed key must equal the requested value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<std::collections::BTreeMap<String, Value>>,
+}
+
+fn default_event_allow() -> ToolPolicy {
+    ToolPolicy::Allow
+}
+
+/// An `mcp` grant's `events` entry. Unlike `tools`, omitting `events` grants
+/// zero event permissions (fail closed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpEventPermission {
+    /// Plain event name or glob pattern, allowed.
+    Plain(String),
+    /// Structured event permission with policy and optional argument constraints.
+    Entry(McpEventPermissionEntry),
+}
+
+impl McpEventPermission {
+    /// Event name or glob pattern.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Plain(name) => name,
+            Self::Entry(entry) => &entry.name,
+        }
+    }
+
+    /// Returns this entry normalized as [`McpEventPermissionEntry`].
+    pub fn entry(&self) -> McpEventPermissionEntry {
+        match self {
+            Self::Plain(name) => McpEventPermissionEntry {
+                name: name.clone(),
+                policy: ToolPolicy::Allow,
+                arguments: None,
+            },
+            Self::Entry(entry) => entry.clone(),
+        }
+    }
+
+    /// Whether this permission matches `event` and satisfies any argument constraints.
+    pub fn matches(&self, event: &str, args: &Map<String, Value>) -> bool {
+        let entry = self.entry();
+        if !glob_matches(&entry.name, event) {
+            return false;
+        }
+        if let Some(required) = &entry.arguments {
+            for (k, want) in required {
+                if args.get(k) != Some(want) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl schemars::JsonSchema for McpEventPermission {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("McpEventPermission")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "An mcp grant's `events` entry: an event name or glob, or `{name, policy?, arguments?}`.",
             "x-kubernetes-preserve-unknown-fields": true,
         })
     }
@@ -177,6 +262,7 @@ impl HarnessToolPolicy {
             name: group.to_owned(),
             policy: self.policy,
             when: self.when.clone(),
+            read_only: false,
         }
     }
 }

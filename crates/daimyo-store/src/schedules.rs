@@ -64,6 +64,69 @@ pub struct ScheduleRow {
     pub memory: serde_json::Value,
 }
 
+/// Returns `(target_session, target_swarm, policy)` for one schedule row
+/// without disturbing cached `.sqlx` queries over `ScheduleRow`.
+pub async fn get_extra_targets(
+    conn: &mut PgConnection,
+    org_id: &str,
+    kind: &str,
+    owner: &str,
+    name: &str,
+) -> Result<(
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+)> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT target_session, target_swarm, policy FROM schedules \
+         WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(owner)
+    .bind(name)
+    .fetch_optional(conn)
+    .await?;
+    Ok(match row {
+        Some(r) => (
+            r.get("target_session"),
+            r.get("target_swarm"),
+            r.get("policy"),
+        ),
+        None => (None, None, None),
+    })
+}
+
+/// Persists optional keyed session/swarm target and heartbeat policy on a schedule row.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_extra_targets(
+    conn: &mut PgConnection,
+    org_id: &str,
+    kind: &str,
+    owner: &str,
+    name: &str,
+    target_session: Option<&serde_json::Value>,
+    target_swarm: Option<&serde_json::Value>,
+    policy: Option<&serde_json::Value>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE schedules \
+         SET target_session = $5, target_swarm = $6, policy = $7, updated_at = now() \
+         WHERE org_id = $1 AND kind = $2 AND owner = $3 AND name = $4",
+    )
+    .bind(org_id)
+    .bind(kind)
+    .bind(owner)
+    .bind(name)
+    .bind(target_session)
+    .bind(target_swarm)
+    .bind(policy)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// A schedule entry the controller mirrors from a CR.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewSchedule {

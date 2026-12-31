@@ -221,6 +221,8 @@ pub enum KeyedSessionOutcome {
 /// Request to schedule a durable `session_alarm` timer (SPEC-0005 Stage 2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSessionAlarm {
+    /// Optional stable alarm name; replaces any open alarm with the same name.
+    pub name: Option<String>,
     /// Seconds from now until the alarm fires (mutually exclusive with `fire_at`).
     pub delay_seconds: Option<u64>,
     /// Absolute UTC timestamp when the alarm fires (mutually exclusive with `delay_seconds`).
@@ -1989,26 +1991,67 @@ impl Sessions {
             "message": req.message,
             "payload": req.payload,
         });
-        timers::insert_with_payload(
-            &mut tx,
-            &alarm_id,
-            &row.org_id,
-            due_at,
-            timers::KIND_SESSION_ALARM,
-            id.as_str(),
-            Some(&stored_payload),
-        )
-        .await
-        .map_err(unavailable)?;
+        let inserted = if let Some(raw_name) = req.name.as_deref() {
+            if let Err(err) = daimyo_types::trigger_source::validate_subscription_name(raw_name) {
+                return Err(Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("invalid alarm name: {err}")));
+            }
+            let (row, _replaced) = timers::upsert_named_session_alarm(
+                &mut tx,
+                &alarm_id,
+                &row.org_id,
+                due_at,
+                id.as_str(),
+                raw_name,
+                &stored_payload,
+            )
+            .await
+            .map_err(unavailable)?;
+            row
+        } else {
+            timers::insert_with_payload(
+                &mut tx,
+                &alarm_id,
+                &row.org_id,
+                due_at,
+                timers::KIND_SESSION_ALARM,
+                id.as_str(),
+                Some(&stored_payload),
+            )
+            .await
+            .map_err(unavailable)?;
+            timers::get(&mut tx, &alarm_id)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| unavailable("inserted alarm vanished"))?
+        };
         daimyo_store::log_wake::notify_work(&mut tx, "timers")
             .await
             .map_err(unavailable)?;
-        let inserted = timers::get(&mut tx, &alarm_id)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| unavailable("inserted alarm vanished"))?;
         tx.commit().await.map_err(unavailable)?;
         alarm_view_from_row(id, &inserted)
+    }
+
+    /// Cancels an open named `session_alarm` timer by name.
+    pub async fn cancel_alarm_by_name(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        name: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_session_alarm(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+        let canceled = timers::cancel_session_alarm_by_name(&mut tx, id.as_str(), name)
+            .await
+            .map_err(unavailable)?;
+        if !canceled {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("no open alarm named {name:?} on session {id}")));
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
     }
 
     /// Lists open (unfired, uncanceled) `session_alarm` timers for `id`, soonest first.

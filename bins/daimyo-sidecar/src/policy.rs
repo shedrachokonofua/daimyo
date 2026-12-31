@@ -356,6 +356,7 @@ mod tests {
             name: name.to_owned(),
             policy,
             when: None,
+            read_only: false,
         }
     }
 
@@ -364,6 +365,7 @@ mod tests {
             name: name.to_owned(),
             policy: ToolPolicy::Auto,
             when: Some(when.to_owned()),
+            read_only: false,
         }
     }
 
@@ -609,6 +611,7 @@ mod tests {
             name: "bash".into(),
             policy: ToolPolicy::Auto,
             when: None,
+            read_only: false,
         };
         let gate = PolicyGate::from_grants(&grants(policies(Vec::new(), vec![entry]), None))
             .expect("a gate");

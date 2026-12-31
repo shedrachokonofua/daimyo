@@ -28,6 +28,7 @@
 mod approvals;
 mod attach;
 pub mod calls;
+pub mod continuation;
 mod delivery;
 pub mod history;
 pub mod prepare;

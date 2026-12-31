@@ -219,6 +219,7 @@ async fn readiness_implies_the_policy_decision_endpoint_answers() {
             name: "bash".into(),
             policy: ToolPolicy::Deny,
             when: None,
+            read_only: false,
         }],
         approval_timeout_secs: 600,
         context: ToolPolicyContext {

@@ -2375,6 +2375,27 @@ pub async fn delete_swarm_trigger(
     }
 }
 
+/// `POST /v1/swarms/{id}/machine/continue`: explicit continuation across Machine lifetimes.
+pub async fn continue_swarm_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<daimyo_engine::machine_host::continuation::ContinueMachineRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .continue_machine(&principal, &id, &body)
+        .await
+    {
+        Ok(report) => (StatusCode::CREATED, Json(report)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// `POST /v1/swarms/{id}/machine/explain`: the swarm machine's dry run
 /// (see the session route of the same name; an `external` probe also
 /// reports whether the named trigger subscription takes the event).

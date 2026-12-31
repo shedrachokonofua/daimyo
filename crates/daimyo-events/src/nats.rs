@@ -371,7 +371,7 @@ fn owned_settings_match(current: &Config, wanted: &Config) -> bool {
         && current.duplicate_window == wanted.duplicate_window
 }
 
-fn stream_missing(err: &async_nats::jetstream::context::GetStreamError) -> bool {
+pub(crate) fn stream_missing(err: &async_nats::jetstream::context::GetStreamError) -> bool {
     match err.kind() {
         async_nats::jetstream::context::GetStreamErrorKind::JetStream(js) => {
             js.error_code() == async_nats::jetstream::ErrorCode::STREAM_NOT_FOUND

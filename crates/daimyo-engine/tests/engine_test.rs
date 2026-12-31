@@ -4190,6 +4190,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                         "browser_open".to_owned(),
                     )]),
                     files: None,
+                    events: None,
                 }),
                 s3: None,
                 tunnel: None,

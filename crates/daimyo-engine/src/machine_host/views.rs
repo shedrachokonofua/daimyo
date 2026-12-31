@@ -329,8 +329,20 @@ pub(crate) async fn view_of(
     let unapplied = machines::unapplied_effects(conn, &instance.id)
         .await
         .map_err(unavailable)?;
+    let mut supervision = daimyo_store::supervision::health(conn, &instance.id)
+        .await
+        .map_err(unavailable)?;
+    if let (Some(target), Ok(extra)) = (
+        supervision.as_object_mut(),
+        super::continuation::health_metadata(conn, instance, Utc::now()).await,
+    ) && let Some(extra_map) = extra.as_object()
+    {
+        for (k, v) in extra_map {
+            target.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
     Ok(MachineView {
-        supervision:daimyo_store::supervision::health(conn,&instance.id).await.map_err(unavailable)?,
+        supervision,
         instance_id: instance.id.clone(),
         session_id: instance.host_id.clone(),
         status: instance.status.clone(),

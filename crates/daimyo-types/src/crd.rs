@@ -1181,6 +1181,75 @@ pub struct McpGrant {
     /// instead of as base64 inside the call. A Daimyo convention, not MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<McpFileRule>>,
+    /// Explicit SEP-3415 event permissions, separate from `tools`.
+    /// Omitting `events` grants zero event permissions (fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<crate::tool_policy::McpEventPermission>>,
+}
+
+impl McpGrant {
+    /// Returns `true` iff this grant explicitly allows consuming `event` with `args`.
+    ///
+    /// Denies fail closed over allows; omitting `events` permits nothing.
+    pub fn allows_event(&self, event: &str, args: &serde_json::Map<String, Value>) -> bool {
+        let Some(entries) = &self.events else {
+            return false;
+        };
+        let mut allowed = false;
+        for perm in entries {
+            if perm.matches(event, args) {
+                match perm.entry().policy {
+                    crate::tool_policy::ToolPolicy::Deny
+                    | crate::tool_policy::ToolPolicy::Ask
+                    | crate::tool_policy::ToolPolicy::Auto => return false,
+                    crate::tool_policy::ToolPolicy::Allow => allowed = true,
+                }
+            }
+        }
+        allowed
+    }
+
+    /// Validates that `tool` is explicitly authorized for unattended read-only
+    /// probing on this grant.
+    ///
+    /// Requires an explicit matching `tools` entry with `policy: allow`, no
+    /// `when` guard, and `readOnly: true`. Discovery annotations from
+    /// `tools/list` are never consulted.
+    pub fn is_unattended_read_tool(&self, tool: &str) -> Result<(), &'static str> {
+        let Some(entries) = &self.tools else {
+            return Err("mcp grant has no explicit tool allowlist or readOnly classification");
+        };
+        let mut matched_read_only = false;
+        for item in entries {
+            let entry = item.entry();
+            if !crate::tool_policy::glob_matches(&entry.name, tool) {
+                continue;
+            }
+            match entry.policy {
+                crate::tool_policy::ToolPolicy::Deny => return Err("mcp tool is denied"),
+                crate::tool_policy::ToolPolicy::Ask => {
+                    return Err("mcp tool requires approval and cannot run unattended");
+                }
+                crate::tool_policy::ToolPolicy::Auto => {
+                    return Err("mcp tool has dynamic policy and cannot run unattended");
+                }
+                crate::tool_policy::ToolPolicy::Allow => {
+                    if entry.when.is_some() {
+                        return Err("mcp tool has conditional guard and cannot run unattended");
+                    }
+                    if !entry.read_only {
+                        return Err("mcp tool is not explicitly classified readOnly: true");
+                    }
+                    matched_read_only = true;
+                }
+            }
+        }
+        if matched_read_only {
+            Ok(())
+        } else {
+            Err("mcp tool is not allowed by grant")
+        }
+    }
 }
 
 /// The access an s3 prefix grants (section 9.1). write includes read.
@@ -1321,7 +1390,7 @@ impl ScheduleOverlap {
 }
 
 /// One cron schedule on an agent or a workflow (section 12.6).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleSpec {
     /// Schedule name, unique within its owner.
@@ -1351,6 +1420,15 @@ pub struct ScheduleSpec {
     /// schedule names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<crate::memory::MemoryMount>,
+    /// Route scheduled wakes into the same keyed session used by event triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionTargetSpec>,
+    /// Route scheduled wakes into a standing or keyed runtime swarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmTriggerTarget>,
+    /// Optional heartbeat/budget/pre-admission-check policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::trigger_source::HeartbeatPolicy>,
 }
 
 impl ScheduleSpec {
@@ -1530,11 +1608,15 @@ pub struct SwarmTriggerTarget {
     pub to: Vec<String>,
 }
 
-/// A trigger starting tasks (or waking a keyed session/swarm) from NATS events (§6.1, SPEC-0005).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// A trigger starting tasks (or waking a keyed session/swarm) from events (§6.1, SPEC-0005).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TriggerSpec {
-    /// NATS subject to listen on.
-    pub subject: String,
+    /// NATS subject shorthand (mutually exclusive with `source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Typed event or observed-read source (mutually exclusive with `subject`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::trigger_source::TriggerSource>,
     /// CEL filter deciding whether to start a task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -1554,6 +1636,25 @@ pub struct TriggerSpec {
     /// Route matching events into a standing or keyed runtime swarm (SPEC-0005 Stage 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmTriggerTarget>,
+    /// Optional heartbeat, inactivity, budget, and pre-admission check policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<crate::trigger_source::HeartbeatPolicy>,
+}
+
+impl TriggerSpec {
+    /// Resolves the mutually exclusive `subject` shorthand vs typed `source`.
+    pub fn resolved_source(&self) -> Result<crate::trigger_source::TriggerSource, String> {
+        crate::trigger_source::resolve_source(self.subject.as_deref(), self.source.as_ref())
+    }
+
+    /// Returns the NATS subject pattern when this trigger uses a NATS source.
+    pub fn nats_subject(&self) -> Option<&str> {
+        match (&self.subject, &self.source) {
+            (Some(s), None) => Some(s.as_str()),
+            (None, Some(src)) => src.nats_subject(),
+            _ => None,
+        }
+    }
 }
 
 /// Which revision an endpoint routes to (§6.1).
@@ -2133,6 +2234,7 @@ impl HarnessTools {
                         name: (*group).to_owned(),
                         policy: crate::tool_policy::ToolPolicy::Allow,
                         when: None,
+                        read_only: false,
                     },
                 })
             })
@@ -3838,17 +3940,20 @@ spec:
                 ToolPolicyEntry {
                     name: "bash".into(),
                     policy: crate::tool_policy::ToolPolicy::Allow,
-                    when: None
+                    when: None,
+                    read_only: false,
                 },
                 ToolPolicyEntry {
                     name: "files".into(),
                     policy: crate::tool_policy::ToolPolicy::Allow,
-                    when: None
+                    when: None,
+                    read_only: false,
                 },
                 ToolPolicyEntry {
                     name: "web".into(),
                     policy: crate::tool_policy::ToolPolicy::Allow,
-                    when: None
+                    when: None,
+                    read_only: false,
                 },
             ],
             "enabled `true` groups are allow entries"
@@ -4248,6 +4353,40 @@ impl WorkflowSpec {
             if let Some(key) = &trigger.key {
                 out.push((format!("triggers[{index}].key"), key.as_str()));
             }
+            if let Some(crate::trigger_source::TriggerSource::ObservedRead(obs)) = &trigger.source {
+                out.push((
+                    format!("triggers[{index}].source.identity"),
+                    obs.identity.as_str(),
+                ));
+                if let Some(project) = &obs.project {
+                    out.push((
+                        format!("triggers[{index}].source.project"),
+                        project.as_str(),
+                    ));
+                }
+            }
+            if let Some(hb) = &trigger.heartbeat {
+                if let Some(check) = &hb.check {
+                    out.push((
+                        format!("triggers[{index}].heartbeat.check.predicate"),
+                        check.predicate.as_str(),
+                    ));
+                }
+                if let Some(inact) = &hb.inactivity {
+                    if let Some(filter) = &inact.progress.filter {
+                        out.push((
+                            format!("triggers[{index}].heartbeat.inactivity.progress.filter"),
+                            filter.as_str(),
+                        ));
+                    }
+                    if let Some(recheck) = &inact.recheck {
+                        out.push((
+                            format!("triggers[{index}].heartbeat.inactivity.recheck.predicate"),
+                            recheck.predicate.as_str(),
+                        ));
+                    }
+                }
+            }
         }
         for (index, schedule) in self.schedules.iter().enumerate() {
             if let Some(input) = &schedule.input {
@@ -4278,6 +4417,33 @@ impl WorkflowSpec {
     /// Returns the first shape error, naming the step path it was found at.
     pub fn validate(&self) -> Result<(), String> {
         for (index, trigger) in self.triggers.iter().enumerate() {
+            let source = trigger
+                .resolved_source()
+                .map_err(|err| format!("triggers[{index}]: {err}"))?;
+            if matches!(
+                source,
+                crate::trigger_source::TriggerSource::McpEvent(_)
+                    | crate::trigger_source::TriggerSource::ObservedRead(_)
+            ) {
+                return Err(format!(
+                    "triggers[{index}]: MCP and observedRead sources are not supported on Workflow triggers (no agent grant binding)"
+                ));
+            }
+            if source.nats_subject().is_some() && trigger.heartbeat.is_some() {
+                return Err(format!(
+                    "triggers[{index}].heartbeat: heartbeat policy is not supported on NATS workflow triggers"
+                ));
+            }
+            let issues = crate::trigger_source::validate_source_syntax(&source);
+            if let Some(first) = issues.into_iter().next() {
+                return Err(format!("triggers[{index}]: {first}"));
+            }
+            if let Some(hb) = &trigger.heartbeat {
+                let issues = crate::trigger_source::validate_heartbeat_policy(hb);
+                if let Some(first) = issues.into_iter().next() {
+                    return Err(format!("triggers[{index}].heartbeat: {first}"));
+                }
+            }
             if trigger.on_overlap == Some(TriggerOverlap::Signal)
                 && (trigger.key.is_none()
                     || trigger.signal_name.as_deref().is_none_or(str::is_empty))
@@ -4507,15 +4673,19 @@ pub enum TriggerOverlap {
     Queue,
 }
 
-/// A trigger starting a workflow run from a NATS event (§11.2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// A trigger starting a workflow run from an event (§11.2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowTrigger {
     /// Inbox name used on overlap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_name: Option<String>,
-    /// NATS subject to listen on.
-    pub subject: String,
+    /// NATS subject shorthand (mutually exclusive with `source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Typed event or observed-read source (mutually exclusive with `subject`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::trigger_source::TriggerSource>,
     /// CEL filter deciding whether to start a workflow run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -4539,12 +4709,29 @@ pub struct WorkflowTrigger {
     /// (default 50 when `batchWindow` is set; must be 1..=500).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_max_events: Option<u32>,
+    /// Optional heartbeat, inactivity, budget, and pre-admission check policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<crate::trigger_source::HeartbeatPolicy>,
 }
 
 impl WorkflowTrigger {
     /// Effective maximum events per batch, defaulting to [`DEFAULT_BATCH_MAX_EVENTS`].
     pub fn max_batch_events(&self) -> u32 {
         self.batch_max_events.unwrap_or(DEFAULT_BATCH_MAX_EVENTS)
+    }
+
+    /// Resolves the mutually exclusive `subject` shorthand vs typed `source`.
+    pub fn resolved_source(&self) -> Result<crate::trigger_source::TriggerSource, String> {
+        crate::trigger_source::resolve_source(self.subject.as_deref(), self.source.as_ref())
+    }
+
+    /// Returns the NATS subject pattern when this trigger uses a NATS source.
+    pub fn nats_subject(&self) -> Option<&str> {
+        match (&self.subject, &self.source) {
+            (Some(s), None) => Some(s.as_str()),
+            (None, Some(src)) => src.nats_subject(),
+            _ => None,
+        }
     }
 }
 
@@ -5188,6 +5375,16 @@ impl StepKind {
                 if let Some(filter) = &step.filter {
                     out.push((format!("{path}.waitEvent.filter"), filter.as_str()));
                 }
+                if let Some(crate::trigger_source::TriggerSource::ObservedRead(obs)) = &step.source
+                {
+                    out.push((
+                        format!("{path}.waitEvent.source.identity"),
+                        obs.identity.as_str(),
+                    ));
+                    if let Some(project) = &obs.project {
+                        out.push((format!("{path}.waitEvent.source.project"), project.as_str()));
+                    }
+                }
             }
             Self::Timer(step) => {
                 if let Some(until) = &step.until {
@@ -5640,7 +5837,17 @@ fn validate_kind(
             }
             Ok(())
         }
-        StepKind::Approval(_) | StepKind::WaitEvent(_) | StepKind::Timer(_) => Ok(()),
+        StepKind::Approval(_) | StepKind::Timer(_) => Ok(()),
+        StepKind::WaitEvent(wait) => {
+            let source = wait
+                .resolved_source()
+                .map_err(|err| format!("{path}.waitEvent: {err}"))?;
+            let issues = crate::trigger_source::validate_source_syntax(&source);
+            if let Some(first) = issues.into_iter().next() {
+                return Err(format!("{path}.waitEvent: {first}"));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -5706,13 +5913,33 @@ pub struct ApprovalStep {
 }
 
 /// A `waitEvent` step (§11.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WaitEventStep {
-    /// NATS subject to wait on.
-    pub subject: String,
+    /// NATS subject shorthand (mutually exclusive with `source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Typed event or observed-read source (mutually exclusive with `subject`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::trigger_source::TriggerSource>,
     /// CEL filter the event must match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
+}
+
+impl WaitEventStep {
+    /// Resolves the mutually exclusive `subject` shorthand vs typed `source`.
+    pub fn resolved_source(&self) -> Result<crate::trigger_source::TriggerSource, String> {
+        crate::trigger_source::resolve_source(self.subject.as_deref(), self.source.as_ref())
+    }
+
+    /// Returns the NATS subject pattern when this step uses a NATS source.
+    pub fn nats_subject(&self) -> Option<&str> {
+        match (&self.subject, &self.source) {
+            (Some(s), None) => Some(s.as_str()),
+            (None, Some(src)) => src.nats_subject(),
+            _ => None,
+        }
+    }
 }
 
 /// A `timer` step: wait for a duration or until a CEL timestamp (§11.1).

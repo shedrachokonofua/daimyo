@@ -193,6 +193,47 @@ pub fn jitter_delay(identity: &str, slot: DateTime<Utc>, jitter_secs: u64) -> Du
     Duration::seconds((mixed % jitter_secs) as i64)
 }
 
+/// Evaluates whether `now` falls within an IANA-timezone active window.
+///
+/// `days` uses ISO weekday numbering (`1` = Monday .. `7` = Sunday); empty
+/// matches every day. When `start == end` the whole day is active; when
+/// `start > end` the window spans midnight.
+pub fn active_hours_contains(
+    timezone: &str,
+    days: &[u8],
+    start_minutes: u32,
+    end_minutes: u32,
+    now: DateTime<Utc>,
+) -> Result<bool, CronError> {
+    use chrono::{Datelike, Timelike};
+    let tz: Tz = timezone
+        .parse()
+        .map_err(|_| CronError::Timezone(timezone.to_owned()))?;
+    let local = now.with_timezone(&tz);
+    if !days.is_empty() {
+        let iso_day = local.weekday().number_from_monday() as u8;
+        if !days.contains(&iso_day) {
+            return Ok(false);
+        }
+    }
+    let current = local.hour() * 60 + local.minute();
+    if start_minutes == end_minutes {
+        Ok(true)
+    } else if start_minutes < end_minutes {
+        Ok(current >= start_minutes && current < end_minutes)
+    } else {
+        Ok(current >= start_minutes || current < end_minutes)
+    }
+}
+
+/// Validates that `timezone` is a known IANA timezone.
+pub fn validate_timezone(timezone: &str) -> Result<(), CronError> {
+    timezone
+        .parse::<Tz>()
+        .map(|_| ())
+        .map_err(|_| CronError::Timezone(timezone.to_owned()))
+}
+
 /// A small stable hash, so jitter does not depend on a `HashMap` hasher.
 fn fnv(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -211,6 +252,45 @@ mod tests {
         DateTime::parse_from_rfc3339(text)
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn active_hours_handles_timezones_days_and_overnight_windows() {
+        // 2026-07-06 is Monday; 14:00Z is 10:00 EDT in America/New_York.
+        let monday_10am_edt = at("2026-07-06T14:00:00Z");
+        assert!(
+            active_hours_contains(
+                "America/New_York",
+                &[1, 2, 3, 4, 5],
+                9 * 60,
+                17 * 60,
+                monday_10am_edt
+            )
+            .unwrap()
+        );
+        assert!(
+            !active_hours_contains(
+                "America/New_York",
+                &[6, 7],
+                9 * 60,
+                17 * 60,
+                monday_10am_edt
+            )
+            .unwrap()
+        );
+        // Overnight window 22:00..06:00 UTC.
+        assert!(
+            active_hours_contains("UTC", &[], 22 * 60, 6 * 60, at("2026-07-06T23:30:00Z")).unwrap()
+        );
+        assert!(
+            active_hours_contains("UTC", &[], 22 * 60, 6 * 60, at("2026-07-07T02:00:00Z")).unwrap()
+        );
+        assert!(
+            !active_hours_contains("UTC", &[], 22 * 60, 6 * 60, at("2026-07-06T12:00:00Z"))
+                .unwrap()
+        );
+        assert!(validate_timezone("America/New_York").is_ok());
+        assert!(validate_timezone("Not/A_Zone").is_err());
     }
 
     #[test]

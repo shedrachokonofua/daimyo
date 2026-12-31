@@ -2052,6 +2052,68 @@ impl Swarms {
             .await
     }
 
+    /// `POST /v1/swarms/{id}/machine/continue`: explicitly transfers ownership
+    /// to an authorized successor swarm machine without renewing expired
+    /// authority or resetting budgets (P2).
+    pub async fn continue_machine(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        req: &machine_host::continuation::ContinueMachineRequest,
+    ) -> Result<machine_host::continuation::ContinueMachineReport, Problem> {
+        let target_id: SwarmId = req.target_host_id.parse().map_err(|_| {
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("targetHostId must be a valid swarm id")
+        })?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let pred_swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(
+            &self.deps,
+            principal,
+            Action::SwarmManage,
+            &pred_swarm,
+            &caller,
+        )
+        .await?;
+        let target_swarm = lock_swarm(&mut tx, &target_id).await?;
+        authorize_swarm(
+            &self.deps,
+            principal,
+            Action::SwarmManage,
+            &target_swarm,
+            &caller,
+        )
+        .await?;
+        let predecessor = machine_host::instance_of_host(&mut tx, HOST, pred_swarm.id.as_str())
+            .await?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("swarm {id} runs no machine"))
+            })?;
+        if target_swarm.project != predecessor.project {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("successor swarm must belong to the same project"));
+        }
+        if target_swarm.state.as_str() != "open" {
+            return Err(
+                Problem::new(ProblemKind::Conflict).with_detail("successor swarm must be open")
+            );
+        }
+        let report = machine_host::continuation::continue_machine(
+            &mut tx,
+            &predecessor,
+            target_id.as_str(),
+            principal,
+            &predecessor.ceiling,
+            req.lifetime_at,
+            chrono::Utc::now(),
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(report)
+    }
+
     /// `GET /v1/swarms/{id}/machine`.
     pub async fn machine(
         &self,

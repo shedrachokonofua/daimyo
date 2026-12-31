@@ -1687,6 +1687,7 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
             &h.owner(),
             &s.id,
             &CreateSessionAlarm {
+                name: None,
                 delay_seconds: Some(2),
                 fire_at: None,
                 message: "too soon".into(),
@@ -1713,6 +1714,7 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
             &self_workload,
             &s.id,
             &CreateSessionAlarm {
+                name: None,
                 delay_seconds: Some(60),
                 fire_at: None,
                 message: "check post-merge health".into(),
@@ -1726,6 +1728,7 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
             &h.owner(),
             &s.id,
             &CreateSessionAlarm {
+                name: None,
                 delay_seconds: Some(120),
                 fire_at: None,
                 message: "second alarm".into(),
@@ -1751,6 +1754,7 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
             &ext_workload,
             &s.id,
             &CreateSessionAlarm {
+                name: None,
                 delay_seconds: Some(60),
                 fire_at: None,
                 message: "blocked".into(),
@@ -6234,8 +6238,11 @@ async fn swarm_machines_subscribe_to_external_triggers_and_explain_them() {
         .expect("bootstrapped with a trigger");
     let trigger = |subject: String, filter: Option<&str>| {
         daimyo_engine::machine_host::triggers::TriggerSubscription {
-            subject,
+            subject: Some(subject),
+            source: None,
             filter: filter.map(str::to_owned),
+            policy: None,
+            expires_at: None,
         }
     };
     // Validation: another org's subjects, bad CEL.

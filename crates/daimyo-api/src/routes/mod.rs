@@ -25,6 +25,7 @@ pub mod schedules;
 pub mod scripts;
 pub mod session_files;
 pub mod sessions;
+pub mod subscriptions;
 pub mod swarms;
 pub mod tasks;
 pub mod token;
@@ -151,6 +152,10 @@ fn authenticated_routes(
             post(sessions::explain_machine),
         )
         .route(
+            "/v1/sessions/{id}/machine/continue",
+            post(sessions::continue_machine),
+        )
+        .route(
             "/v1/sessions/{id}/machine/triggers/{name}",
             axum::routing::put(sessions::put_machine_trigger)
                 .delete(sessions::delete_machine_trigger),
@@ -168,13 +173,51 @@ fn authenticated_routes(
             post(swarms::explain_swarm_machine),
         )
         .route(
+            "/v1/swarms/{id}/machine/continue",
+            post(swarms::continue_swarm_machine),
+        )
+        .route(
             "/v1/sessions/{id}/alarms",
             post(sessions::create_alarm).get(sessions::list_alarms),
+        )
+        .route(
+            "/v1/sessions/{id}/alarms/by-name/{name}",
+            axum::routing::delete(sessions::cancel_alarm_by_name),
         )
         .route(
             "/v1/sessions/{id}/alarms/{alarm_id}",
             axum::routing::delete(sessions::cancel_alarm),
         )
+        .route("/v1/subscriptions", get(subscriptions::list_subscriptions))
+        .route(
+            "/v1/subscriptions/by-name/{name}",
+            axum::routing::put(subscriptions::put_subscription),
+        )
+        .route(
+            "/v1/subscriptions/{id}",
+            get(subscriptions::get_subscription).delete(subscriptions::delete_subscription),
+        )
+        .route(
+            "/v1/subscriptions/{id}/pause",
+            post(subscriptions::pause_subscription),
+        )
+        .route(
+            "/v1/subscriptions/{id}/resume",
+            post(subscriptions::resume_subscription),
+        )
+        .route(
+            "/v1/subscriptions/{id}/evaluate",
+            post(subscriptions::evaluate_subscription_now),
+        )
+        .route(
+            "/v1/subscriptions/{id}/findings",
+            get(subscriptions::list_subscription_findings),
+        )
+        .route(
+            "/v1/subscriptions/{id}/explain",
+            post(subscriptions::explain_subscription),
+        )
+        .route("/v1/triggers/explain", post(subscriptions::explain_trigger))
         .route("/v1/sessions/{id}/jobs", get(sessions::list_jobs))
         .route("/v1/sessions/{id}/job-events", post(sessions::report_job))
         .route(

@@ -337,6 +337,7 @@ fn entry(name: &str, policy: ToolPolicy) -> McpTool {
         name: name.to_owned(),
         policy,
         when: None,
+        read_only: false,
     })
 }
 
@@ -710,6 +711,7 @@ async fn an_org_deny_beats_an_agent_allow() {
             name: "*delete*".into(),
             policy: ToolPolicy::Deny,
             when: None,
+            read_only: false,
         }],
         // The grant allowlists all three and allows the delete tool; the
         // org's `*delete*` denial must still win (§9.4).
@@ -1000,6 +1002,7 @@ fn a_replaced_grants_file_changes_the_next_decision() {
             name: "fake_lookup".to_owned(),
             policy: ToolPolicy::Deny,
             when: None,
+            read_only: false,
         }],
         Some(vec![entry("fake_lookup", ToolPolicy::Ask)]),
     );

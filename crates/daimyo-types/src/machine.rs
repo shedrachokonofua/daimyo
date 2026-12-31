@@ -872,6 +872,11 @@ pub struct CallAction {
     /// MCP tool, within the grant's tools and the state's `tools`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// Explicit read-only declaration for MCP calls under version 2 supervision.
+    /// Runtime dispatch independently verifies `readOnly: true` and `policy: allow`
+    /// on the `McpGrant`; discovery annotations alone never authorize a read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// CEL for the MCP arguments object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
@@ -1194,14 +1199,17 @@ pub struct UseAction {
     pub args: BTreeMap<String, String>,
 }
 
-/// Durable polling interval with capped exponential backoff.
+/// Durable polling interval with capped exponential backoff or fixed cadence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Every {
-    /// First interval.
+    /// First interval (or fixed interval when `fixed` is `true`).
     pub after: Duration,
-    /// Maximum interval.
+    /// Maximum interval (must be `>= after` and `<= 1d`).
     pub cap: Duration,
+    /// When `true`, repeat on the fixed `after` cadence without exponential backoff or jitter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
 }
 
 /// External target contract.

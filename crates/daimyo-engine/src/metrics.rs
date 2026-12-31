@@ -351,6 +351,11 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Returns the shared Prometheus registry so sibling runners register on `/metrics`.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
     /// Registers every §15.4 instrument on a fresh registry.
     pub fn new() -> Self {
         let registry = Registry::new();

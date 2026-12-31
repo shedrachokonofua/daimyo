@@ -68,6 +68,7 @@ pub(super) const EVENT_TASK: &str = "task.events";
 pub(super) const EVENT_SESSION: &str = "session.events";
 pub(super) const EVENT_WORKFLOW: &str = "workflow.events";
 pub(super) const EVENT_APPROVAL: &str = "approval.events";
+pub(super) const EVENT_MACHINE: &str = "machine.events";
 
 /// Builds a SEP-3415 `NotFound` (`-32023`) error.
 pub(super) fn err_not_found(message: impl Into<String>, kind: &str) -> ErrorData {
@@ -317,6 +318,34 @@ pub(super) fn event_catalog() -> Vec<Value> {
             },
             "payloadSchema": cloud_event_payload
         }),
+        json!({
+            "name": EVENT_MACHINE,
+            "description": "Authorized emitted machine events and findings for a session or swarm machine.",
+            "delivery": delivery,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": {
+                        "type": "string",
+                        "description": "ULID of the session running the machine (mutually exclusive with swarmId)."
+                    },
+                    "swarmId": {
+                        "type": "string",
+                        "description": "ULID of the swarm running the machine (mutually exclusive with sessionId)."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional emitted event name filter."
+                    },
+                    "findingKey": {
+                        "type": "string",
+                        "description": "Optional finding key filter."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "payloadSchema": cloud_event_payload
+        }),
     ]
 }
 
@@ -361,6 +390,12 @@ pub(super) enum EventSpec {
         org: OrgName,
         assignee: Option<String>,
     },
+    Machine {
+        session_id: Option<SessionId>,
+        swarm_id: Option<daimyo_types::ids::SwarmId>,
+        name: Option<String>,
+        finding_key: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -387,6 +422,19 @@ struct ApprovalEventArgs {
     org: OrgName,
     #[serde(default)]
     assignee: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MachineEventArgs {
+    #[serde(default)]
+    session_id: Option<SessionId>,
+    #[serde(default)]
+    swarm_id: Option<daimyo_types::ids::SwarmId>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    finding_key: Option<String>,
 }
 
 /// Validates event name against the catalog and deserializes its typed `arguments`.
@@ -449,6 +497,26 @@ pub(super) fn parse_event_spec(name: &str, arguments: Value) -> Result<EventSpec
                 assignee: args.assignee,
             })
         }
+        EVENT_MACHINE => {
+            let args: MachineEventArgs = serde_json::from_value(arguments).map_err(|err| {
+                ErrorData::invalid_params(
+                    format!("invalid arguments for {EVENT_MACHINE}: {err}"),
+                    None,
+                )
+            })?;
+            if args.session_id.is_some() == args.swarm_id.is_some() {
+                return Err(ErrorData::invalid_params(
+                    "machine.events requires exactly one of sessionId or swarmId",
+                    None,
+                ));
+            }
+            Ok(EventSpec::Machine {
+                session_id: args.session_id,
+                swarm_id: args.swarm_id,
+                name: args.name,
+                finding_key: args.finding_key,
+            })
+        }
         _ => Err(err_not_found(format!("unknown event {name:?}"), "event")),
     }
 }
@@ -476,6 +544,10 @@ pub(super) enum ResolvedEventSource {
         subject_prefix: String,
         assignees: Option<Vec<String>>,
     },
+    Machine {
+        resolved: daimyo_workflow::native_events::ResolvedNativeSource,
+        target_id: String,
+    },
 }
 
 impl ResolvedEventSource {
@@ -485,6 +557,7 @@ impl ResolvedEventSource {
             Self::Session { .. } => "session",
             Self::Workflow { .. } => "workflow",
             Self::Approval { .. } => "approval",
+            Self::Machine { .. } => "machine",
         }
     }
 
@@ -494,6 +567,7 @@ impl ResolvedEventSource {
             Self::Session { session_id } => session_id.to_string(),
             Self::Workflow { run_id, .. } => run_id.clone(),
             Self::Approval { org, .. } => org.to_string(),
+            Self::Machine { target_id, .. } => target_id.clone(),
         }
     }
 }
@@ -582,6 +656,57 @@ pub(super) async fn authorize_and_resolve(
                 org: org.clone(),
                 subject_prefix: approval_subject_prefix(org.as_str()),
                 assignees,
+            })
+        }
+        EventSpec::Machine {
+            session_id,
+            swarm_id,
+            name,
+            finding_key,
+        } => {
+            let authorizer = state
+                .engine
+                .authz
+                .authorizer(principal.org())
+                .await
+                .map_err(problem_to_event_error)?;
+            let src = daimyo_types::trigger_source::NativeEventSource {
+                event: daimyo_types::trigger_source::NativeEventKind::MachineEvents,
+                task_id: None,
+                session_id: session_id.as_ref().map(ToString::to_string),
+                workflow_run_id: None,
+                swarm_id: swarm_id.as_ref().map(ToString::to_string),
+                org: None,
+                assignee: None,
+                name: name.clone(),
+                finding_key: finding_key.clone(),
+            };
+            let resolved = daimyo_workflow::native_events::authorize_native_source(
+                state.store(),
+                &authorizer,
+                principal,
+                &src,
+            )
+            .await
+            .map_err(|err| match err {
+                daimyo_workflow::native_events::NativeEventError::Forbidden(m) => {
+                    err_forbidden(m, None)
+                }
+                daimyo_workflow::native_events::NativeEventError::NotFound(m) => {
+                    err_not_found(m, "machine")
+                }
+                daimyo_workflow::native_events::NativeEventError::Invalid(m)
+                | daimyo_workflow::native_events::NativeEventError::InvalidCursor(m) => {
+                    ErrorData::invalid_params(m, None)
+                }
+                daimyo_workflow::native_events::NativeEventError::Unavailable(m) => {
+                    ErrorData::internal_error(m, None)
+                }
+            })?;
+            let target_id = resolved.cursor_target();
+            Ok(ResolvedEventSource::Machine {
+                resolved,
+                target_id,
             })
         }
     }
@@ -750,6 +875,17 @@ pub(super) async fn head_sequence(
         } => daimyo_store::outbox::head_id_by_subject_prefix(&mut tx, org.as_str(), subject_prefix)
             .await
             .map_err(|err| ErrorData::internal_error(format!("database error: {err}"), None))?,
+        ResolvedEventSource::Machine { resolved, .. } => {
+            drop(tx);
+            let (_, seq) = daimyo_workflow::native_events::head_native_cursor(
+                state.store(),
+                Some(&state.nats),
+                resolved,
+            )
+            .await
+            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+            return Ok(seq);
+        }
     };
     Ok(seq)
 }
@@ -772,11 +908,11 @@ pub(super) async fn advance_cursor_for_max_age(
     let mut truncated = false;
     loop {
         let raw = fetch_raw_batch(state, principal, source, cursor, 200).await?;
-        if raw.is_empty() {
+        if raw.events.is_empty() && raw.scanned_seq <= cursor {
             break;
         }
         let mut saw_recent = false;
-        for occ in raw {
+        for occ in raw.events {
             if occ.timestamp < floor {
                 cursor = occ.seq;
                 truncated = true;
@@ -784,6 +920,9 @@ pub(super) async fn advance_cursor_for_max_age(
                 saw_recent = true;
                 break;
             }
+        }
+        if !saw_recent && raw.scanned_seq > cursor {
+            cursor = raw.scanned_seq;
         }
         if saw_recent {
             break;
@@ -814,12 +953,24 @@ pub(super) async fn fetch_page(
     loop {
         let batch_limit = ((max_events - events.len()) + 1).clamp(16, 256) as i64;
         let raw = fetch_raw_batch(state, principal, source, scan_seq, batch_limit).await?;
-        if raw.is_empty() {
-            break;
+        if raw.truncated {
+            truncated = true;
         }
-        let full_batch = raw.len() as i64 >= batch_limit;
-        for occ in raw {
-            scan_seq = occ.seq;
+        let progressed = raw.scanned_seq > scan_seq;
+        if raw.scanned_seq > scan_seq {
+            scan_seq = raw.scanned_seq;
+        }
+        if raw.events.is_empty() {
+            if !progressed || !raw.has_more {
+                break;
+            }
+            continue;
+        }
+        let full_batch = raw.has_more || raw.events.len() as i64 >= batch_limit;
+        for occ in raw.events {
+            if occ.seq > scan_seq {
+                scan_seq = occ.seq;
+            }
             if let Some(floor_ts) = floor
                 && occ.timestamp < floor_ts
             {
@@ -854,13 +1005,32 @@ pub(super) async fn fetch_page(
     })
 }
 
+struct RawEventBatch {
+    events: Vec<EventOccurrence>,
+    scanned_seq: i64,
+    truncated: bool,
+    has_more: bool,
+}
+
+impl RawEventBatch {
+    fn from_events(events: Vec<EventOccurrence>, after_seq: i64) -> Self {
+        let scanned_seq = events.last().map(|e| e.seq).unwrap_or(after_seq);
+        Self {
+            events,
+            scanned_seq,
+            truncated: false,
+            has_more: false,
+        }
+    }
+}
+
 async fn fetch_raw_batch(
     state: &ApiState,
     principal: &Principal,
     source: &ResolvedEventSource,
     after_seq: i64,
     limit: i64,
-) -> Result<Vec<EventOccurrence>, ErrorData> {
+) -> Result<RawEventBatch, ErrorData> {
     match source {
         ResolvedEventSource::Task { task_id, .. } => {
             let mut tx =
@@ -873,10 +1043,12 @@ async fn fetch_raw_batch(
                     .map_err(|err| {
                         ErrorData::internal_error(format!("database error: {err}"), None)
                     })?;
-            Ok(rows
-                .into_iter()
-                .map(|row| cloud_event_to_occurrence(EVENT_TASK, row.sequence, row.event))
-                .collect())
+            Ok(RawEventBatch::from_events(
+                rows.into_iter()
+                    .map(|row| cloud_event_to_occurrence(EVENT_TASK, row.sequence, row.event))
+                    .collect(),
+                after_seq,
+            ))
         }
         ResolvedEventSource::Session { session_id } => {
             let (_, rows) = daimyo_engine::session::session_log_page(
@@ -887,13 +1059,15 @@ async fn fetch_raw_batch(
             )
             .await
             .map_err(problem_to_event_error)?;
-            Ok(rows
-                .into_iter()
-                .map(|ce| {
-                    let seq = ce.sequence;
-                    cloud_event_to_occurrence(EVENT_SESSION, seq, ce)
-                })
-                .collect())
+            Ok(RawEventBatch::from_events(
+                rows.into_iter()
+                    .map(|ce| {
+                        let seq = ce.sequence;
+                        cloud_event_to_occurrence(EVENT_SESSION, seq, ce)
+                    })
+                    .collect(),
+                after_seq,
+            ))
         }
         ResolvedEventSource::Workflow {
             org,
@@ -919,7 +1093,7 @@ async fn fetch_raw_batch(
                     out.push(cloud_event_to_occurrence(EVENT_WORKFLOW, row.sequence, ce));
                 }
             }
-            Ok(out)
+            Ok(RawEventBatch::from_events(out, after_seq))
         }
         ResolvedEventSource::Approval {
             org,
@@ -941,7 +1115,11 @@ async fn fetch_raw_batch(
             .map_err(|err| ErrorData::internal_error(format!("database error: {err}"), None))?;
             let mut parsed: Vec<(i64, CloudEvent, Option<String>)> = Vec::with_capacity(rows.len());
             let mut approval_ids = Vec::new();
+            let mut scanned_seq = after_seq;
             for row in rows {
+                if row.id > scanned_seq {
+                    scanned_seq = row.id;
+                }
                 if let Ok(ce) = serde_json::from_value::<CloudEvent>(row.event) {
                     let approval_id = ce.data.get("id").and_then(Value::as_str).map(str::to_owned);
                     if let Some(ref id) = approval_id {
@@ -996,7 +1174,46 @@ async fn fetch_raw_batch(
                     out.push(cloud_event_to_occurrence(EVENT_APPROVAL, outbox_id, ce));
                 }
             }
-            Ok(out)
+            Ok(RawEventBatch {
+                events: out,
+                scanned_seq,
+                truncated: false,
+                has_more: false,
+            })
+        }
+        ResolvedEventSource::Machine { resolved, .. } => {
+            let cursor = daimyo_workflow::native_events::encode_cursor(
+                resolved.cursor_kind(),
+                &resolved.cursor_target(),
+                after_seq,
+            );
+            let authorizer = state
+                .engine
+                .authz
+                .authorizer(principal.org())
+                .await
+                .map_err(problem_to_event_error)?;
+            let page = daimyo_workflow::native_events::read_native_page(
+                state.store(),
+                Some(&state.nats),
+                &authorizer,
+                principal,
+                resolved,
+                Some(&cursor),
+                limit.clamp(1, MAX_POLL_EVENTS as i64) as usize,
+            )
+            .await
+            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+            Ok(RawEventBatch {
+                events: page
+                    .events
+                    .into_iter()
+                    .map(|occ| cloud_event_to_occurrence(EVENT_MACHINE, occ.sequence, occ.event))
+                    .collect(),
+                scanned_seq: page.cursor_seq,
+                truncated: page.cursor_expired || page.truncated,
+                has_more: page.has_more,
+            })
         }
     }
 }
@@ -1156,9 +1373,9 @@ async fn handle_stream(
         ResolvedEventSource::Session { session_id } => {
             LogWake::session(state.store(), session_id.as_str())
         }
-        ResolvedEventSource::Workflow { .. } | ResolvedEventSource::Approval { .. } => {
-            LogWake::work(state.store(), "outbox")
-        }
+        ResolvedEventSource::Workflow { .. }
+        | ResolvedEventSource::Approval { .. }
+        | ResolvedEventSource::Machine { .. } => LogWake::work(state.store(), "outbox"),
     };
 
     let (mut current_seq, truncated) = match requested_after {

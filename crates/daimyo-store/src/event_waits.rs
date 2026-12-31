@@ -195,3 +195,134 @@ pub async fn delete_open_for_run(conn: &mut PgConnection, workflow_run_id: &str)
     .await?;
     Ok(())
 }
+
+/// Inserts an open event wait backed by a typed `TriggerSource` and optional
+/// runtime `subscription_id` (released when the wait matches, times out, or cancels).
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_with_source(
+    conn: &mut PgConnection,
+    id: &str,
+    org_id: &str,
+    subject: &str,
+    source: &serde_json::Value,
+    subscription_id: Option<&str>,
+    filter: Option<&str>,
+    workflow_run_id: &str,
+    step_path: &str,
+    deadline: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let filter = crate::jsonb::text_opt(filter);
+    sqlx::query(
+        "INSERT INTO event_waits ( \
+            id, org_id, subject, source, subscription_id, filter, workflow_run_id, step_path, deadline \
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(id)
+    .bind(org_id)
+    .bind(subject)
+    .bind(source)
+    .bind(subscription_id)
+    .bind(filter.as_deref())
+    .bind(workflow_run_id)
+    .bind(step_path)
+    .bind(deadline)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Locks and returns one open event wait by ID.
+pub async fn get_open_by_id(conn: &mut PgConnection, id: &str) -> Result<Option<EventWaitRow>> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT id, org_id, subject, filter, workflow_run_id, step_path, \
+                deadline, matched_at, created_at \
+         FROM event_waits \
+         WHERE id = $1 AND matched_at IS NULL \
+         FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|row| EventWaitRow {
+        id: row.get("id"),
+        org_id: row.get("org_id"),
+        subject: row.get("subject"),
+        filter: row.get("filter"),
+        workflow_run_id: row.get("workflow_run_id"),
+        step_path: row.get("step_path"),
+        deadline: row.get("deadline"),
+        matched_at: row.get("matched_at"),
+        created_at: row.get("created_at"),
+    }))
+}
+
+/// Lists open event waits whose `subject` contains NATS wildcards (`*` or `>`)
+/// in `org_id` so wildcard waits match alongside exact waits.
+pub async fn list_open_wildcard_for_org(
+    conn: &mut PgConnection,
+    org_id: &str,
+) -> Result<Vec<EventWaitRow>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT id, org_id, subject, filter, workflow_run_id, step_path, \
+                deadline, matched_at, created_at \
+         FROM event_waits \
+         WHERE org_id = $1 AND matched_at IS NULL \
+           AND (position('*' IN subject) > 0 OR position('>' IN subject) > 0) \
+         ORDER BY created_at \
+         FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| EventWaitRow {
+            id: row.get("id"),
+            org_id: row.get("org_id"),
+            subject: row.get("subject"),
+            filter: row.get("filter"),
+            workflow_run_id: row.get("workflow_run_id"),
+            step_path: row.get("step_path"),
+            deadline: row.get("deadline"),
+            matched_at: row.get("matched_at"),
+            created_at: row.get("created_at"),
+        })
+        .collect())
+}
+
+/// Marks a wait matched, records `matched_event_id`, and returns any linked
+/// `subscription_id` so the caller can release/delete it cleanly.
+pub async fn mark_matched_returning_subscription(
+    conn: &mut PgConnection,
+    id: &str,
+    event_id: &str,
+) -> Result<Option<Option<String>>> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "UPDATE event_waits \
+         SET matched_at = now(), matched_event_id = $2 \
+         WHERE id = $1 AND matched_at IS NULL \
+         RETURNING subscription_id",
+    )
+    .bind(id)
+    .bind(event_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|r| r.get("subscription_id")))
+}
+
+/// Returns linked `subscription_id`s for all still-open waits of a workflow run.
+pub async fn open_subscription_ids_for_run(
+    conn: &mut PgConnection,
+    workflow_run_id: &str,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT subscription_id FROM event_waits \
+         WHERE workflow_run_id = $1 AND matched_at IS NULL AND subscription_id IS NOT NULL",
+    )
+    .bind(workflow_run_id)
+    .fetch_all(conn)
+    .await?)
+}

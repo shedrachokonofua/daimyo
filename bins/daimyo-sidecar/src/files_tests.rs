@@ -1051,6 +1051,7 @@ async fn policy_fixture(write: ToolPolicy) -> (Fixture, Arc<Api>) {
             name: name.to_owned(),
             policy,
             when: None,
+            read_only: false,
         })
     };
     let mut grants = grants(

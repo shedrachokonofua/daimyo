@@ -22,6 +22,49 @@ pub use daimyo_expr::CEL_INVALID_REASON as CEL_INVALID;
 pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
     let mut conditions = Vec::new();
     for (index, trigger) in agent.triggers.iter().enumerate() {
+        match trigger.resolved_source() {
+            Ok(source) => {
+                for issue in daimyo_types::trigger_source::validate_source_syntax(&source) {
+                    conditions.push(cel_invalid(format!("triggers[{index}]: {issue}")));
+                }
+                let mut src_cels = Vec::new();
+                source.cel_expressions(&format!("triggers[{index}].source"), &mut src_cels);
+                for (path, expr) in src_cels {
+                    if let Err(err) = Expr::compile(&expr) {
+                        conditions
+                            .push(cel_invalid(format!("{path} expression is invalid: {err}")));
+                    }
+                }
+            }
+            Err(err) => conditions.push(cel_invalid(format!("triggers[{index}]: {err}"))),
+        }
+        if let Some(hb) = &trigger.heartbeat {
+            if trigger
+                .resolved_source()
+                .is_ok_and(|s| s.nats_subject().is_some())
+            {
+                conditions.push(cel_invalid(format!(
+                    "triggers[{index}].heartbeat is not supported on NATS agent triggers"
+                )));
+            }
+            for issue in daimyo_types::trigger_source::validate_heartbeat_policy(hb) {
+                conditions.push(cel_invalid(format!("triggers[{index}].heartbeat: {issue}")));
+            }
+            if let Some(hours) = &hb.active_hours
+                && let Err(err) = daimyo_cron::validate_timezone(&hours.timezone)
+            {
+                conditions.push(cel_invalid(format!(
+                    "triggers[{index}].heartbeat.activeHours.timezone: {err}"
+                )));
+            }
+            let mut hb_cels = Vec::new();
+            hb.cel_expressions(&format!("triggers[{index}].heartbeat"), &mut hb_cels);
+            for (path, expr) in hb_cels {
+                if let Err(err) = Expr::compile(&expr) {
+                    conditions.push(cel_invalid(format!("{path} expression is invalid: {err}")));
+                }
+            }
+        }
         if let Some(filter) = &trigger.filter
             && let Err(err) = Expr::compile(filter)
         {
@@ -71,6 +114,58 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
         }
     }
     for (index, schedule) in agent.schedules.iter().enumerate() {
+        if schedule.session.is_some() && schedule.swarm.is_some() {
+            conditions.push(cel_invalid(format!(
+                "schedules[{index}] cannot set both `session` and `swarm`"
+            )));
+        }
+        if let Some(session) = &schedule.session
+            && let Err(err) = Expr::compile(&session.key)
+        {
+            conditions.push(cel_invalid(format!(
+                "schedules[{index}].session.key expression is invalid: {err}"
+            )));
+        }
+        if let Some(swarm) = &schedule.swarm {
+            if swarm.id.is_some() == swarm.key.is_some() {
+                conditions.push(cel_invalid(format!(
+                    "schedules[{index}].swarm must set exactly one of `id` or `key`"
+                )));
+            }
+            if let Some(id_expr) = &swarm.id
+                && let Err(err) = Expr::compile(id_expr)
+            {
+                conditions.push(cel_invalid(format!(
+                    "schedules[{index}].swarm.id expression is invalid: {err}"
+                )));
+            }
+            if let Some(key_expr) = &swarm.key
+                && let Err(err) = Expr::compile(key_expr)
+            {
+                conditions.push(cel_invalid(format!(
+                    "schedules[{index}].swarm.key expression is invalid: {err}"
+                )));
+            }
+        }
+        if let Some(policy) = &schedule.policy {
+            for issue in daimyo_types::trigger_source::validate_heartbeat_policy(policy) {
+                conditions.push(cel_invalid(format!("schedules[{index}].policy: {issue}")));
+            }
+            if let Some(hours) = &policy.active_hours
+                && let Err(err) = daimyo_cron::validate_timezone(&hours.timezone)
+            {
+                conditions.push(cel_invalid(format!(
+                    "schedules[{index}].policy.activeHours.timezone: {err}"
+                )));
+            }
+            let mut pol_cels = Vec::new();
+            policy.cel_expressions(&format!("schedules[{index}].policy"), &mut pol_cels);
+            for (path, expr) in pol_cels {
+                if let Err(err) = Expr::compile(&expr) {
+                    conditions.push(cel_invalid(format!("{path} expression is invalid: {err}")));
+                }
+            }
+        }
         if let Some(input) = &schedule.input
             && let Err(err) = Expr::compile(input)
         {

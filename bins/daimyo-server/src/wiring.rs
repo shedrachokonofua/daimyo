@@ -679,6 +679,36 @@ async fn start(
             }
         });
 
+        // Durable observation runner (P0.1–P1.2): native lifecycle events,
+        // startup & periodic approval reconciliation, MCP SEP-3415 event
+        // streams/polls, observed HTTP/MCP diff readers, inactivity clocks,
+        // and bounded reader sharing.
+        let obs_workflow = workflow_deps.clone();
+        let obs_authz = authz_source(store.share());
+        let obs_nats = Some(nats.clone());
+        let obs_http = obs_workflow.http.clone();
+        let obs_secrets = obs_workflow.secrets.clone();
+        let obs_issuer = obs_workflow.task_issuer.clone();
+        let obs_metrics =
+            daimyo_workflow::ObservationMetrics::register(Some(deps.metrics.registry()));
+        spawn_supervised(tasks, "observation runner", shutdown, move |shutdown| {
+            let runner =
+                daimyo_workflow::ObservationRunner::new(daimyo_workflow::ObservationDeps {
+                    workflow: obs_workflow.clone(),
+                    authz: obs_authz.clone(),
+                    nats: obs_nats.clone(),
+                    http: obs_http.clone(),
+                    secrets: obs_secrets.clone(),
+                    task_issuer: obs_issuer.clone(),
+                    metrics: obs_metrics.clone(),
+                    backstop: work_backstop,
+                });
+            async move {
+                runner.run(shutdown).await;
+                Ok(())
+            }
+        });
+
         // The broker sweeper (§9.3) under `LockKey::Sweeps`: revokes
         // expired/terminal grants, finishes backend resources of terminal tasks
         // whose finish did not complete, and reconciles provisional ledger

@@ -535,6 +535,126 @@ fn check_mcp_tool_allowed(grant: &McpGrant, tool: &str, grant_name: &str) -> Res
     Ok(())
 }
 
+/// Validates that `tool` on `grant` is explicitly permitted for unattended
+/// read-only execution (`policy: allow`, no `when`, explicit `readOnly: true`).
+pub fn check_mcp_unattended_read(
+    grant: &McpGrant,
+    tool: &str,
+    grant_name: &str,
+) -> Result<(), String> {
+    grant
+        .is_unattended_read_tool(tool)
+        .map_err(|reason| format!("mcp tool {grant_name}.{tool} refused: {reason}"))
+}
+
+/// Executes an approved unattended read (`ObservedReader::Http` GET/HEAD/OPTIONS
+/// or `ObservedReader::Mcp` with explicit `readOnly: true` on the `McpGrant`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_observed_read(
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
+    grants: &[GrantSpec],
+    reader: &daimyo_types::trigger_source::ObservedReader,
+    timeout: Duration,
+    step_path: &str,
+) -> Result<Value, CallFailure> {
+    use daimyo_types::trigger_source::ObservedReader;
+    let resolved = match reader {
+        ObservedReader::Http {
+            grant,
+            method,
+            path,
+            headers,
+        } => {
+            let verb = method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+            if !matches!(verb.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                return Err(Refused(format!(
+                    "{step_path}: observed HTTP read refuses method {verb}"
+                )));
+            }
+            ResolvedCall {
+                grant: grant.clone(),
+                method: Some(verb),
+                path: Some(path.clone()),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                body: None,
+                tool: None,
+                arguments: None,
+            }
+        }
+        ObservedReader::Mcp {
+            grant,
+            tool,
+            arguments,
+        } => {
+            let mcp = grants
+                .iter()
+                .find(|g| g.name == *grant)
+                .and_then(|g| g.mcp.as_ref())
+                .ok_or_else(|| {
+                    Refused(format!(
+                        "{step_path}: mcp grant {grant:?} not found or revoked"
+                    ))
+                })?;
+            check_mcp_unattended_read(mcp, tool, grant).map_err(Refused)?;
+            ResolvedCall {
+                grant: grant.clone(),
+                method: None,
+                path: None,
+                headers: Default::default(),
+                body: None,
+                tool: Some(tool.clone()),
+                arguments: Some(Value::Object(arguments.clone())),
+            }
+        }
+    };
+    let exec = execute_resolved(
+        http,
+        secrets,
+        org_openbao_path,
+        task_issuer,
+        identity,
+        grants,
+        &resolved,
+        timeout,
+        step_path,
+    )
+    .await?;
+    Ok(exec.output)
+}
+
+/// Resolves authentication headers for an outbound MCP event stream/poll request,
+/// reusing the same secret/OAuth2/task-token authorization rules as `tools/call`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_grant_auth(
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
+    auth: Option<&GrantAuth>,
+    grant_name: &str,
+    timeout: Duration,
+) -> Result<Option<(HeaderName, HeaderValue)>, String> {
+    resolve_auth(
+        http,
+        secrets,
+        org_openbao_path,
+        task_issuer,
+        identity,
+        auth,
+        grant_name,
+        timeout,
+    )
+    .await
+}
+
 /// Maximum timeout applied to an OAuth 2.0 `client_credentials` token request.
 const OAUTH2_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1426,6 +1546,7 @@ mod tests {
                         }),
                         tools: Some(vec!["clickstack_*".into()]),
                         files: None,
+                        events: None,
                     }),
                     s3: None,
                     tunnel: None,
@@ -1443,6 +1564,7 @@ mod tests {
                         auth: None,
                         tools: None,
                         files: None,
+                        events: None,
                     }),
                     s3: None,
                     tunnel: None,

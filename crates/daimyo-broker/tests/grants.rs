@@ -243,6 +243,7 @@ fn mcp_secret_grant() -> GrantSpec {
             }),
             tools: Some(vec!["browser_open".into(), "browser_scrape".into()]),
             files: None,
+            events: None,
         }),
         s3: None,
         tunnel: None,
@@ -266,6 +267,7 @@ fn mcp_task_token_grant() -> GrantSpec {
             }),
             tools: None,
             files: None,
+            events: None,
         }),
         s3: None,
         tunnel: None,
@@ -287,6 +289,7 @@ fn mcp_unauthenticated_grant() -> GrantSpec {
             auth: None,
             tools: Some(vec!["scrape".into(), "search_web".into()]),
             files: None,
+            events: None,
         }),
         s3: None,
         tunnel: None,
@@ -1456,6 +1459,7 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
             }),
             tools: None,
             files: None,
+            events: None,
         });
         broker
             .mint(&store, &task, None, &[grant], &parse("shape"), None)

@@ -319,11 +319,16 @@ pub(crate) fn explain_event_wait(
         checks.push(check);
         failed
     };
+    let matched = if wait.subject.contains('*') || wait.subject.contains('>') {
+        daimyo_machine::triggers::subject_matches(&wait.subject, subject)
+    } else {
+        wait.subject == subject
+    };
     let stop = push(Check::new(
         "subject",
-        wait.subject == subject,
-        if wait.subject == subject {
-            format!("`{subject}`")
+        matched,
+        if matched {
+            format!("`{subject}` (matches `{}`)", wait.subject)
         } else {
             format!("waits on `{}`, event arrives on `{subject}`", wait.subject)
         },

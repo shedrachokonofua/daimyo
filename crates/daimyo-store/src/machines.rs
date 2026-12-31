@@ -364,8 +364,9 @@ pub async fn deliver(
     // two deliveries of one key both miss, and the second then fails on the
     // unique constraint instead of returning the first receipt
     // (INV-INBOX-2; found by the `inbox` model).
-    sqlx::query("SELECT 1 FROM machine_instances WHERE id = $1 FOR UPDATE")
+    sqlx::query("SELECT 1 FROM machine_instances WHERE id = $1 AND org_id = $2 FOR UPDATE")
         .bind(instance_id)
+        .bind(org_id)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| StoreError::NotFound {
@@ -390,9 +391,10 @@ pub async fn deliver(
     }
     let seq: i64 = sqlx::query_scalar(
         "UPDATE machine_instances SET next_seq = next_seq + 1, needs_pump = true, updated_at = now() \
-         WHERE id = $1 RETURNING next_seq - 1",
+         WHERE id = $1 AND org_id = $2 RETURNING next_seq - 1",
     )
     .bind(instance_id)
+    .bind(org_id)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| StoreError::NotFound {

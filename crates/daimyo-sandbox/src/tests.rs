@@ -1730,6 +1730,7 @@ fn has_remote_browser_grant_matches_tunnel_and_browser_mcp_grants_only() {
             auth: None,
             tools,
             files: None,
+            events: None,
         }),
         ..base(name)
     };
@@ -1765,6 +1766,7 @@ fn has_remote_browser_grant_matches_tunnel_and_browser_mcp_grants_only() {
             name: "browser_snapshot".to_owned(),
             policy: ToolPolicy::Ask,
             when: None,
+            read_only: false,
         })])
     )]));
 
@@ -1779,6 +1781,7 @@ fn has_remote_browser_grant_matches_tunnel_and_browser_mcp_grants_only() {
             name: "*".to_owned(),
             policy: ToolPolicy::Deny,
             when: None,
+            read_only: false,
         })])
     )]));
     assert!(!manifest::has_remote_browser_grant(&[mcp(
@@ -1787,6 +1790,7 @@ fn has_remote_browser_grant_matches_tunnel_and_browser_mcp_grants_only() {
             name: "open_browser_sandbox".to_owned(),
             policy: ToolPolicy::Deny,
             when: None,
+            read_only: false,
         })])
     )]));
     assert!(!manifest::has_remote_browser_grant(&[mcp(

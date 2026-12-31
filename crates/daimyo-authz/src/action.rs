@@ -16,6 +16,10 @@ pub enum Action {
     AgentInvoke,
     /// `agent::read` — read an agent's configuration.
     AgentRead,
+    /// `agent::use_grants` — borrow an agent's credentials for unattended
+    /// observation subscriptions (`grantsFrom`). No baseline policy permits it
+    /// for users or services; org Policy must grant it explicitly.
+    AgentUseGrants,
     /// `agent::create` - create an agent inside a project.
     AgentCreate,
     /// `agent::update` - update an agent's configuration.
@@ -167,6 +171,7 @@ impl Action {
             Self::ProjectDelete => "project::delete",
             Self::AgentInvoke => "agent::invoke",
             Self::AgentRead => "agent::read",
+            Self::AgentUseGrants => "agent::use_grants",
             Self::AgentCreate => "agent::create",
             Self::AgentUpdate => "agent::update",
             Self::AgentDelete => "agent::delete",

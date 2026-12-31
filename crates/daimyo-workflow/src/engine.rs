@@ -221,9 +221,19 @@ impl WorkflowEngine {
     ) -> Result<usize, Problem> {
         let value = serde_json::to_value(event).map_err(into_problem)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let waits = event_waits::list_open_by_subject(&mut tx, subject)
+        let mut waits = event_waits::list_open_by_subject(&mut tx, subject)
             .await
             .map_err(into_problem)?;
+        let wildcard_waits = event_waits::list_open_wildcard_for_org(&mut tx, org.as_str())
+            .await
+            .map_err(into_problem)?;
+        for wait in wildcard_waits {
+            if daimyo_machine::triggers::subject_matches(&wait.subject, subject)
+                && !waits.iter().any(|w| w.id == wait.id)
+            {
+                waits.push(wait);
+            }
+        }
         let mut matched = 0;
         for wait in waits {
             if wait.org_id != org.as_str() {
@@ -244,11 +254,16 @@ impl WorkflowEngine {
                     continue;
                 }
             }
-            if !event_waits::mark_matched(&mut tx, &wait.id)
-                .await
-                .map_err(into_problem)?
-            {
+            let Some(linked_sub) =
+                event_waits::mark_matched_returning_subscription(&mut tx, &wait.id, &event.id)
+                    .await
+                    .map_err(into_problem)?
+            else {
                 continue;
+            };
+            if let Some(sub_id) = linked_sub {
+                let _ =
+                    daimyo_store::event_subscriptions::delete_by_id_if_wait(&mut tx, &sub_id).await;
             }
             if complete_wait(&mut tx, &wait, &value).await? {
                 workflow_runs::flag_for_advance(&mut tx, &wait.workflow_run_id)
@@ -259,6 +274,60 @@ impl WorkflowEngine {
         }
         tx.commit().await.map_err(into_problem)?;
         Ok(matched)
+    }
+
+    /// Completes a specific typed-source `waitEvent` row by `wait_id` (C5),
+    /// releasing its linked `event_subscriptions` row atomically.
+    pub async fn on_typed_event_wait(
+        &self,
+        org: &OrgName,
+        wait_id: &str,
+        event: &CloudEvent,
+    ) -> Result<bool, Problem> {
+        let value = serde_json::to_value(event).map_err(into_problem)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let Some(wait) = event_waits::get_open_by_id(&mut tx, wait_id)
+            .await
+            .map_err(into_problem)?
+        else {
+            return Ok(false);
+        };
+        if wait.org_id != org.as_str() {
+            return Ok(false);
+        }
+        match filter_matches(&wait, &value) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                warn!(
+                    wait = %wait.id,
+                    run = %wait.workflow_run_id,
+                    step = %wait.step_path,
+                    event = %event.id,
+                    %error,
+                    "typed event wait filter failed; treated as no match"
+                );
+                return Ok(false);
+            }
+        }
+        let Some(linked_sub) =
+            event_waits::mark_matched_returning_subscription(&mut tx, &wait.id, &event.id)
+                .await
+                .map_err(into_problem)?
+        else {
+            return Ok(false);
+        };
+        if let Some(sub_id) = linked_sub {
+            let _ = daimyo_store::event_subscriptions::delete_by_id_if_wait(&mut tx, &sub_id).await;
+        }
+        let completed = complete_wait(&mut tx, &wait, &value).await?;
+        if completed {
+            workflow_runs::flag_for_advance(&mut tx, &wait.workflow_run_id)
+                .await
+                .map_err(into_problem)?;
+        }
+        tx.commit().await.map_err(into_problem)?;
+        Ok(completed)
     }
 }
 
@@ -2451,15 +2520,189 @@ async fn start_step(
             let deadline = step
                 .timeout
                 .map(|timeout| Utc::now() + timeout.to_time_delta());
-            insert_event_wait(
-                conn,
-                run,
-                path,
-                &wait.subject,
-                wait.filter.as_deref(),
-                deadline,
-            )
-            .await?;
+            let resolved = wait
+                .resolved_source()
+                .map_err(|err| Problem::new(ProblemKind::InvalidInput).with_detail(err))?;
+            match &resolved {
+                daimyo_types::trigger_source::TriggerSource::Nats { subject } => {
+                    insert_event_wait(conn, run, path, subject, wait.filter.as_deref(), deadline)
+                        .await?;
+                }
+                other => {
+                    if matches!(
+                        other,
+                        daimyo_types::trigger_source::TriggerSource::McpEvent(_)
+                            | daimyo_types::trigger_source::TriggerSource::ObservedRead(_)
+                    ) {
+                        return Err(StartError::from(
+                            Problem::new(ProblemKind::InvalidInput).with_detail(
+                                "waitEvent MCP/observedRead sources require an explicit agent grant binding",
+                            ),
+                        ));
+                    }
+                    let wait_id = ulid::Ulid::generate().to_string();
+                    let sub_id = ulid::Ulid::generate().to_string();
+                    let synthetic_subject = format!("daimyo.{}.obs.wait.{wait_id}", run.org_id);
+                    let src_json = serde_json::to_value(other).map_err(into_problem)?;
+                    let org: OrgName = run
+                        .org_id
+                        .parse()
+                        .map_err(|_| Problem::new(ProblemKind::Internal).with_detail("bad org"))?;
+                    let owner_principal = if let Some(uid) = run.principal.strip_prefix("user:") {
+                        Principal::User {
+                            org,
+                            id: uid.to_owned(),
+                            groups: Vec::new(),
+                        }
+                    } else {
+                        Principal::Service {
+                            org,
+                            id: run.principal.clone(),
+                        }
+                    };
+                    let owner_json =
+                        serde_json::to_value(&owner_principal).map_err(into_problem)?;
+                    let reader_key = daimyo_store::event_subscriptions::compute_reader_key(
+                        &run.org_id,
+                        &run.principal,
+                        &src_json,
+                        "wait_event",
+                        "incremental",
+                    );
+                    let target_ref = json!({
+                        "workflowRunId": run.id,
+                        "stepPath": path,
+                        "waitId": wait_id,
+                        "subject": synthetic_subject,
+                    });
+                    let wait_sub_name = format!("wait-{}", wait_id.to_ascii_lowercase());
+                    let upsert_res = daimyo_store::event_subscriptions::upsert(
+                        conn,
+                        &daimyo_store::event_subscriptions::UpsertEventSubscription {
+                            id: &sub_id,
+                            org_id: &run.org_id,
+                            project: &run.project,
+                            name: &wait_sub_name,
+                            owner_sub: &run.principal,
+                            owner_principal: &owner_json,
+                            created_by: &run.principal,
+                            target_kind: "wait_event",
+                            target_ref: &target_ref,
+                            target_ref_key: &wait_id,
+                            source: &src_json,
+                            reader_key: &reader_key,
+                            filter: wait.filter.as_deref(),
+                            input_expr: None,
+                            policy: None,
+                            expires_at: deadline,
+                            next_check_at: Some(Utc::now()),
+                            expected_revision: None,
+                            bound_agent: None,
+                            bound_task_id: None,
+                            max_per_owner: 10_000,
+                            max_per_agent: None,
+                        },
+                    )
+                    .await
+                    .map_err(into_problem)?;
+                    match upsert_res {
+                        daimyo_store::event_subscriptions::UpsertResult::Saved { .. } => {}
+                        daimyo_store::event_subscriptions::UpsertResult::RevisionConflict {
+                            actual,
+                        } => {
+                            return Err(StartError::from(
+                                Problem::new(ProblemKind::Conflict).with_detail(format!(
+                                    "waitEvent subscription revision conflict ({actual})"
+                                )),
+                            ));
+                        }
+                        daimyo_store::event_subscriptions::UpsertResult::LimitReached => {
+                            return Err(StartError::from(
+                                Problem::new(ProblemKind::Conflict)
+                                    .with_detail("waitEvent subscription limit reached"),
+                            ));
+                        }
+                    }
+                    // Capture the exact head cursor at wait creation time for
+                    // PostgreSQL-backed task streams so events arriving before
+                    // the first ObservationRunner tick are never missed (N-5 / H-13).
+                    // If the task is already terminal and an event matches the
+                    // wait filter, rewind right before that event so tick 1 wakes.
+                    if let daimyo_types::trigger_source::TriggerSource::Native(native) = other
+                        && native.event == daimyo_types::trigger_source::NativeEventKind::TaskEvents
+                        && let Some(raw_tid) = native.task_id.as_deref()
+                        && let Ok(task_id) = raw_tid.parse::<daimyo_types::ids::TaskId>()
+                    {
+                        let head_seq = daimyo_store::task_events::head_sequence(conn, &task_id)
+                            .await
+                            .map_err(into_problem)?;
+                        let mut start_seq = head_seq;
+                        if let Some(task_row) = daimyo_store::tasks::get(conn, &task_id)
+                            .await
+                            .map_err(into_problem)?
+                            && task_row.state.is_terminal()
+                        {
+                            let rows =
+                                daimyo_store::task_events::list_after(conn, &task_id, Some(0), 500)
+                                    .await
+                                    .map_err(into_problem)?;
+                            let compiled_filter = wait
+                                .filter
+                                .as_deref()
+                                .and_then(|f| daimyo_expr::Expr::compile(f).ok());
+                            for r in rows.iter().rev() {
+                                if r.event.r#type == "daimyo.task.state.v1" {
+                                    let matches_filter = match &compiled_filter {
+                                        None => true,
+                                        Some(expr) => {
+                                            let ev_json = serde_json::to_value(&r.event)
+                                                .unwrap_or(Value::Null);
+                                            let scope =
+                                                daimyo_expr::Scope::new().with_event(ev_json);
+                                            expr.eval_bool(&scope, "waitEvent.filter")
+                                                .unwrap_or(false)
+                                        }
+                                    };
+                                    if matches_filter {
+                                        start_seq = (r.sequence - 1).max(0);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let initial_cursor = crate::native_events::encode_cursor(
+                            "task",
+                            task_id.as_str(),
+                            start_seq,
+                        );
+                        sqlx::query(
+                            "UPDATE event_subscriptions \
+                             SET cursor = $2, checkpoint_established = true, updated_at = now() \
+                             WHERE id = $1",
+                        )
+                        .bind(&sub_id)
+                        .bind(&initial_cursor)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(into_problem)?;
+                    }
+                    let _ = daimyo_store::log_wake::notify_work(conn, "observations").await;
+                    event_waits::insert_with_source(
+                        conn,
+                        &wait_id,
+                        &run.org_id,
+                        &synthetic_subject,
+                        &src_json,
+                        Some(&sub_id),
+                        wait.filter.as_deref(),
+                        &run.id,
+                        path,
+                        deadline,
+                    )
+                    .await
+                    .map_err(into_problem)?;
+                }
+            }
             insert_step(
                 conn,
                 run,
@@ -3479,6 +3722,12 @@ async fn cancel_children(
     run: &WorkflowRunRow,
     orphans: &mut Vec<Orphan>,
 ) -> Result<Vec<String>, Problem> {
+    let linked = event_waits::open_subscription_ids_for_run(conn, &run.id)
+        .await
+        .map_err(into_problem)?;
+    for sub_id in linked {
+        let _ = daimyo_store::event_subscriptions::delete_by_id_if_wait(conn, &sub_id).await;
+    }
     event_waits::delete_open_for_run(conn, &run.id)
         .await
         .map_err(into_problem)?;

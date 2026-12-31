@@ -137,6 +137,7 @@ entity Swarm in [Org, Project] = {
 action
   "agent::invoke",
   "agent::read",
+  "agent::use_grants",
   "task::read",
   "task::cancel",
   "workflow::start",

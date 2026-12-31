@@ -380,6 +380,13 @@ pub enum Effect {
         fence: Option<String>,
         /// The `callEnded` event's name.
         name: String,
+        /// Explicit read-only declaration for unattended MCP probes under v2.
+        #[serde(
+            default,
+            rename = "readOnly",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        read_only: bool,
         /// The resolved request (`grant`, `method`, `path`, `headers`,
         /// `body`, `tool`, `arguments`).
         request: Value,
@@ -2208,18 +2215,20 @@ pub fn recovery_probes(
         if let Action::Call(a) = action
             && a.every.is_some()
         {
-            if a.tool.is_some()
-                || a.mutation.is_some()
-                || !matches!(
+            let http_read = a.tool.is_none()
+                && matches!(
                     a.method
                         .as_deref()
                         .unwrap_or("GET")
                         .to_ascii_uppercase()
                         .as_str(),
                     "GET" | "HEAD" | "OPTIONS"
-                )
-            {
-                return Err("recovery probes must be HTTP reads".into());
+                );
+            let mcp_read = a.tool.is_some() && a.read_only && a.mutation.is_none();
+            if a.mutation.is_some() || (!http_read && !mcp_read) {
+                return Err(
+                    "recovery probes must be HTTP reads or explicitly readOnly MCP calls".into(),
+                );
             }
             probes.push(call(def, a, &scope, host, &snap.state)?);
         }
@@ -2324,12 +2333,16 @@ fn call(
     };
     Ok(Effect::Call {
         mutation,
-        every: a
-            .every
-            .as_ref()
-            .map(|r| json!({"after":r.after.as_secs(),"cap":r.cap.as_secs()})),
+        every: a.every.as_ref().map(|r| {
+            if r.fixed {
+                json!({"after": r.after.as_secs(), "cap": r.cap.as_secs(), "fixed": true})
+            } else {
+                json!({"after": r.after.as_secs(), "cap": r.cap.as_secs()})
+            }
+        }),
         fence: a.fence.clone(),
         name: a.name.clone().unwrap_or_else(|| a.grant.clone()),
+        read_only: a.tool.is_some() && a.read_only && a.mutation.is_none(),
         request,
         timeout_secs: a
             .timeout

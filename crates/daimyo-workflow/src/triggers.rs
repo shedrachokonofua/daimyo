@@ -555,7 +555,8 @@ impl TriggerConsumer {
         .bind(org.as_str())
         .fetch_all(&mut *conn)
         .await?;
-        let machines = daimyo_store::machine_triggers::active(&mut conn, org.as_str()).await?;
+        let machines =
+            daimyo_store::machine_triggers::active_nats_all(&mut conn, org.as_str()).await?;
         drop(conn);
         let mut loaded = LoadedTriggers {
             machines,
@@ -599,7 +600,10 @@ impl TriggerConsumer {
         // crash redelivers onto the same idempotency key (§20).
         for (agent, project, specs) in &triggers.agents {
             for trigger in specs {
-                if !subject_matches(&trigger.subject, subject) {
+                if !trigger
+                    .nats_subject()
+                    .is_some_and(|pat| subject_matches(pat, subject))
+                {
                     continue;
                 }
                 match self
@@ -617,7 +621,10 @@ impl TriggerConsumer {
         let mut flush_now = false;
         for (name, project, specs) in &triggers.workflows {
             for (trigger_index, trigger) in specs.iter().enumerate() {
-                if !subject_matches(&trigger.subject, subject) {
+                if !trigger
+                    .nats_subject()
+                    .is_some_and(|pat| subject_matches(pat, subject))
+                {
                     continue;
                 }
                 if !trigger_filter(&trigger.filter, &event) {
@@ -771,6 +778,14 @@ impl TriggerConsumer {
         {
             return Handling::Retry(format!("machine subscriptions: {err}"));
         }
+        // Runtime NATS event_subscriptions (H17): fan out matching occurrences
+        // with durable delivery deduplication before acknowledging JetStream.
+        if let Err(err) = self
+            .deliver_to_event_subscriptions(org, subject, &event)
+            .await
+        {
+            return Handling::Retry(format!("runtime nats subscriptions: {err}"));
+        }
         // Event waits and running `swarm` steps last: matches flag their
         // workflow runs idempotently, so redelivery is safe.
         let engine = WorkflowEngine::new(self.deps.clone());
@@ -841,6 +856,16 @@ impl TriggerConsumer {
                     continue;
                 }
             }
+            let hop = event_json
+                .get("data")
+                .and_then(|d| d.get("hop"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as i32;
+            if hop >= crate::observation::MAX_CAUSAL_HOP {
+                warn!(org = %org, instance = %sub.instance_id, subscription = %sub.name,
+                      hop, "machine trigger dropped: causal hop limit exceeded");
+                continue;
+            }
             let item = daimyo_store::machines::NewItem {
                 id: ulid::Ulid::generate().to_string(),
                 kind: daimyo_types::machine::EventKind::External
@@ -853,12 +878,241 @@ impl TriggerConsumer {
                     .to_owned(),
                 trust: "external".to_owned(),
                 sender: Some(format!("trigger:{subject}")),
-                hop: 0,
+                hop: hop + 1,
                 dedupe_key: Some(daimyo_machine::triggers::dedupe_key(&sub.name, &event.id)),
             };
             daimyo_store::machines::deliver(&mut tx, &sub.instance_id, org.as_str(), &item).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Enqueues a live NATS event on `subject` into matching active/degraded
+    /// `event_subscriptions` rows with `source.kind == "nats"` as durable
+    /// `pending` intents drained by `ObservationRunner` (C-1, H-2, H-3, H-4).
+    ///
+    /// Isolates per-subscription filter/input errors so one bad subscription
+    /// never blocks other subscriptions, `event_waits`, or swarm wakes, and
+    /// routes policy (`cooldown`, `activeHours`, `check`, budgets), `workflow`
+    /// targets, machine reauthorization, and retries through one engine.
+    async fn deliver_to_event_subscriptions(
+        &self,
+        org: &OrgName,
+        subject: &str,
+        event: &CloudEvent,
+    ) -> Result<(), String> {
+        let subs = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            daimyo_store::event_subscriptions::list_active_nats_for_org(&mut conn, org.as_str())
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if subs.is_empty() {
+            return Ok(());
+        }
+        let ev_json = serde_json::to_value(event).unwrap_or(Value::Null);
+        let hop = ev_json
+            .get("data")
+            .and_then(|d| d.get("hop"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32;
+        if hop >= crate::observation::MAX_CAUSAL_HOP {
+            return Ok(());
+        }
+        for sub in subs {
+            let Some(pat) = sub.source.get("subject").and_then(Value::as_str) else {
+                continue;
+            };
+            if !subject_matches(pat, subject) {
+                continue;
+            }
+            let target_kind = sub.target_kind.as_str();
+            let is_machine = matches!(target_kind, "session_machine" | "swarm_machine");
+            // Track inactivity progress/terminal signals on matching NATS events
+            // BEFORE filter suppression so healthy busy NATS sources never false-escalate (N-6).
+            if let Some(ref pol_val) = sub.policy
+                && let Ok(policy) = serde_json::from_value::<
+                    daimyo_types::trigger_source::HeartbeatPolicy,
+                >(pol_val.clone())
+                && let Some(inact) = &policy.inactivity
+                && sub.inactivity_state != "terminal"
+            {
+                let self_sender = format!("observations/{}", sub.id);
+                if inact.progress.is_terminal(event) {
+                    if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                        let _ = sqlx::query(
+                            "UPDATE event_subscriptions \
+                             SET inactivity_state = 'terminal', inactivity_deadline_at = NULL, \
+                                 active_incident_key = NULL, updated_at = now() \
+                             WHERE id = $1 AND inactivity_state <> 'terminal'",
+                        )
+                        .bind(&sub.id)
+                        .execute(&mut *conn)
+                        .await;
+                    }
+                } else if crate::observation::is_qualifying_progress(
+                    &inact.progress,
+                    event,
+                    Some(subject),
+                    Some(&self_sender),
+                ) {
+                    let deadline = event.time + inact.threshold.to_time_delta();
+                    if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                        let _ = sqlx::query(
+                            "UPDATE event_subscriptions \
+                             SET last_progress_at = GREATEST(COALESCE(last_progress_at, $2), $2), \
+                                 inactivity_deadline_at = GREATEST(COALESCE(inactivity_deadline_at, $3), $3), \
+                                 inactivity_state = 'armed', active_incident_key = NULL, \
+                                 updated_at = now() \
+                             WHERE id = $1 AND inactivity_state <> 'terminal'",
+                        )
+                        .bind(&sub.id)
+                        .bind(event.time)
+                        .bind(deadline)
+                        .execute(&mut *conn)
+                        .await;
+                    }
+                }
+            }
+            if let Some(filter) = &sub.filter {
+                let mut scope = daimyo_expr::Scope::new().with_event(ev_json.clone());
+                if is_machine
+                    && let Some(inst_id) = sub.target_ref.get("instanceId").and_then(Value::as_str)
+                    && let Ok(mut conn) = self.deps.store.engine_conn().await
+                    && let Ok(Some((data, input))) =
+                        daimyo_store::machine_triggers::scope_of(&mut conn, inst_id).await
+                {
+                    scope.add("data", data);
+                    scope.add("input", input);
+                }
+                match daimyo_expr::Expr::compile(filter)
+                    .and_then(|e| e.eval_bool(&scope, "subscription.filter"))
+                {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) => {
+                        warn!(
+                            org = %org,
+                            subscription = %sub.id,
+                            error = %err,
+                            "runtime NATS subscription filter error; recording and continuing"
+                        );
+                        if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                            let _ = daimyo_store::event_subscriptions::record_delivery_once(
+                                &mut conn,
+                                &sub.org_id,
+                                &sub.id,
+                                sub.generation,
+                                &format!("nats:{pat}"),
+                                &event.id,
+                                event.time,
+                                "suppressed_filter",
+                                Some(&format!("filter error: {err}")),
+                                None,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let input = if let Some(expr_src) = &sub.input_expr {
+                match daimyo_expr::Expr::compile(expr_src).and_then(|e| {
+                    let scope = daimyo_expr::Scope::new().with_event(ev_json.clone());
+                    e.eval(&scope, "subscription.input")
+                }) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(
+                            org = %org,
+                            subscription = %sub.id,
+                            error = %err,
+                            "runtime NATS subscription inputExpr error; recording and continuing"
+                        );
+                        if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                            let _ = daimyo_store::event_subscriptions::record_delivery_once(
+                                &mut conn,
+                                &sub.org_id,
+                                &sub.id,
+                                sub.generation,
+                                &format!("nats:{pat}"),
+                                &event.id,
+                                event.time,
+                                "failed",
+                                Some(&format!("inputExpr error: {err}")),
+                                None,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                ev_json.clone()
+            };
+            let source_key = format!("nats:{pat}");
+            let payload = json!({
+                "subject": subject,
+                "event": ev_json,
+                "input": input,
+            });
+            // Reload once if the subscription's generation changed mid-delivery
+            // so concurrent edits never silently drop an event.
+            let mut active_gen = sub.generation;
+            for attempt in 0..2 {
+                let mut tx = self
+                    .deps
+                    .store
+                    .engine_tx()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !daimyo_store::event_subscriptions::is_fenced_live(&mut tx, &sub.id, active_gen)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    if attempt == 0
+                        && let Some(reloaded) =
+                            daimyo_store::event_subscriptions::get(&mut tx, &sub.id)
+                                .await
+                                .map_err(|e| e.to_string())?
+                        && matches!(reloaded.status.as_str(), "active" | "degraded")
+                        && reloaded
+                            .source
+                            .get("subject")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| subject_matches(p, subject))
+                    {
+                        active_gen = reloaded.generation;
+                        tx.commit().await.map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    break;
+                }
+                let inserted = daimyo_store::event_subscriptions::record_pending_delivery(
+                    &mut tx,
+                    &sub.org_id,
+                    &sub.id,
+                    active_gen,
+                    &source_key,
+                    &event.id,
+                    event.time,
+                    "delivered",
+                    &payload,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                if inserted.is_some() {
+                    let _ = daimyo_store::log_wake::notify_work(&mut tx, "observations").await;
+                }
+                tx.commit().await.map_err(|e| e.to_string())?;
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -1100,9 +1354,16 @@ fn detail(problem: Problem) -> String {
 }
 
 fn batch_principal(org: &OrgName, trigger: &WorkflowTrigger) -> Principal {
+    let fallback = trigger
+        .resolved_source()
+        .map(|s| s.identity_key())
+        .unwrap_or_else(|_| "unknown".to_owned());
     Principal::Service {
         org: org.clone(),
-        id: format!("trigger:{}", trigger.subject),
+        id: format!(
+            "trigger:{}",
+            trigger.nats_subject().unwrap_or(fallback.as_str())
+        ),
     }
 }
 
@@ -1165,7 +1426,8 @@ fn retryable(problem: &Problem) -> bool {
 }
 
 /// Whether `pattern` (a NATS subject with `*`/`>` wildcards) matches `subject`.
-fn subject_matches(pattern: &str, subject: &str) -> bool {
+/// Matches a NATS subject pattern (`*`, `>`) against an authenticated transport subject.
+pub fn subject_matches(pattern: &str, subject: &str) -> bool {
     daimyo_machine::triggers::subject_matches(pattern, subject)
 }
 
@@ -1378,7 +1640,8 @@ mod tests {
             }),
         );
         let mk = |key: Option<&str>| daimyo_types::crd::WorkflowTrigger {
-            subject: "daimyo.seven30.ext.grafana".to_owned(),
+            subject: Some("daimyo.seven30.ext.grafana".to_owned()),
+            source: None,
             filter: None,
             input: None,
             key: key.map(str::to_owned),
@@ -1387,6 +1650,7 @@ mod tests {
             cooldown: Some(daimyo_types::crd::Duration::from_secs(600)),
             batch_window: None,
             batch_max_events: None,
+            heartbeat: None,
         };
 
         assert_eq!(trigger_key(&mk(None), &event).unwrap(), None);
@@ -1420,7 +1684,8 @@ mod tests {
             created_at: Utc::now(),
         };
         let default_trigger = daimyo_types::crd::WorkflowTrigger {
-            subject: "daimyo.seven30.ext.grafana".to_owned(),
+            subject: Some("daimyo.seven30.ext.grafana".to_owned()),
+            source: None,
             filter: None,
             input: None,
             key: None,
@@ -1429,6 +1694,7 @@ mod tests {
             cooldown: None,
             batch_window: Some(daimyo_types::crd::Duration::from_secs(30)),
             batch_max_events: None,
+            heartbeat: None,
         };
         let default_out = batch_trigger_input(&default_trigger, &batch).unwrap();
         assert_eq!(default_out["key"], "HighCPU");

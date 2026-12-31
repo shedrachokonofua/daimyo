@@ -283,6 +283,9 @@ pub enum SessionStateFilter {
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionAlarmRequest {
+    /// Optional stable alarm name; replaces any open alarm with the same name.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Seconds from now until the alarm fires (5..=2592000; mutually exclusive with `fireAt`).
     #[serde(default)]
     pub delay_seconds: Option<u64>,
@@ -1625,6 +1628,7 @@ pub async fn create_alarm(
     Json(body): Json<CreateSessionAlarmRequest>,
 ) -> Response {
     let req = CreateSessionAlarm {
+        name: body.name,
         delay_seconds: body.delay_seconds,
         fire_at: body.fire_at,
         message: body.message,
@@ -2007,16 +2011,62 @@ pub async fn explain_machine(
     }
 }
 
-/// Body of `PUT …/triggers/{name}`: an external trigger subscription.
+/// `DELETE /v1/sessions/{id}/alarms/by-name/{name}`.
+pub async fn cancel_alarm_by_name(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, name)): Path<(SessionId, String)>,
+) -> Response {
+    match state
+        .sessions()
+        .cancel_alarm_by_name(&principal, &session, &name)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}/machine/continue`.
+pub async fn continue_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    Json(body): Json<daimyo_engine::machine_host::continuation::ContinueMachineRequest>,
+) -> Response {
+    match state
+        .sessions()
+        .continue_machine(&principal, &session, &body)
+        .await
+    {
+        Ok(report) => (StatusCode::CREATED, Json(report)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `PUT …/triggers/{name}`: an external or typed trigger subscription.
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TriggerSubscriptionRequest {
     /// NATS subject pattern under `daimyo.<org>.ext.` (`*`, `>` wildcards).
-    pub subject: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Typed event or observed-read source (mutually exclusive with `subject`).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub source: Option<daimyo_types::trigger_source::TriggerSource>,
     /// CEL over `event` (the CloudEvent), `data` and `input`, e.g.
-    /// `event.data.repo in data.repos`; every event on the subject when absent.
+    /// `event.data.repo in data.repos`; every event on the source when absent.
     #[serde(default)]
     pub filter: Option<String>,
+    /// Optional heartbeat, inactivity, budget, and pre-admission check policy.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub policy: Option<daimyo_types::trigger_source::HeartbeatPolicy>,
+    /// Optional hard expiry deadline (never silently renewed).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<TriggerSubscriptionRequest>
@@ -2025,7 +2075,10 @@ impl From<TriggerSubscriptionRequest>
     fn from(r: TriggerSubscriptionRequest) -> Self {
         Self {
             subject: r.subject,
+            source: r.source,
             filter: r.filter,
+            policy: r.policy,
+            expires_at: r.expires_at,
         }
     }
 }

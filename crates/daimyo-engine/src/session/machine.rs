@@ -105,9 +105,59 @@ impl super::Sessions {
         name: &str,
         req: &crate::machine_host::triggers::TriggerSubscription,
     ) -> Result<daimyo_store::machine_triggers::Subscription, Problem> {
-        let (_, instance) = self
+        let (sess_row, instance) = self
             .machine_row(principal, id, daimyo_authz::Action::SessionUse)
             .await?;
+        if let Some(src) = &req.source
+            && matches!(
+                src,
+                daimyo_types::trigger_source::TriggerSource::McpEvent(_)
+                    | daimyo_types::trigger_source::TriggerSource::ObservedRead(_)
+            )
+        {
+            let org: daimyo_types::ids::OrgName = sess_row.org_id.parse().map_err(|_| {
+                Problem::new(daimyo_types::problem::ProblemKind::Internal).with_detail("bad org")
+            })?;
+            let project: daimyo_types::ids::ProjectName =
+                sess_row.project.parse().map_err(|_| {
+                    Problem::new(daimyo_types::problem::ProblemKind::Internal)
+                        .with_detail("bad project")
+                })?;
+            let agent: daimyo_types::ids::AgentName = sess_row.agent.parse().map_err(|_| {
+                Problem::new(daimyo_types::problem::ProblemKind::Internal).with_detail("bad agent")
+            })?;
+            let is_own_workload = matches!(
+                principal,
+                Principal::Workload {
+                    project: wp,
+                    agent: wa,
+                    ..
+                } if wp == &project && wa == &agent
+            );
+            if !is_own_workload {
+                let authorizer = self.deps.authz.authorizer(&org).await?;
+                let decision = authorizer.evaluate(&daimyo_authz::AuthzRequest {
+                    principal: principal.clone(),
+                    action: daimyo_authz::Action::AgentUseGrants,
+                    resource: daimyo_authz::Resource::Agent {
+                        org,
+                        project,
+                        agent,
+                    },
+                    context: daimyo_authz::AuthzContext::default(),
+                });
+                if !decision.allowed {
+                    return Err(
+                        Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied).with_detail(
+                            format!(
+                                "caller is not authorized for agent::use_grants on {:?}",
+                                sess_row.agent
+                            ),
+                        ),
+                    );
+                }
+            }
+        }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let sub =
             crate::machine_host::triggers::put_trigger_in(&mut tx, &instance, principal, name, req)
@@ -179,5 +229,131 @@ impl super::Sessions {
         .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(result)
+    }
+
+    /// `POST /v1/sessions/{id}/machine/continue`: explicitly transfers ownership
+    /// to an authorized successor session machine without renewing expired
+    /// authority or resetting budgets (P2).
+    pub async fn continue_machine(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &crate::machine_host::continuation::ContinueMachineRequest,
+    ) -> Result<crate::machine_host::continuation::ContinueMachineReport, Problem> {
+        let target_id: SessionId = req.target_host_id.parse().map_err(|_| {
+            Problem::new(daimyo_types::problem::ProblemKind::InvalidInput)
+                .with_detail("targetHostId must be a valid session id")
+        })?;
+        let (_, predecessor) = self
+            .machine_row(principal, id, daimyo_authz::Action::SessionUse)
+            .await?;
+        let (target_row, target_caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let row = load_row(&mut conn, &target_id).await?;
+            let caller = crate::admission::caller_context(&mut conn, principal).await;
+            (row, caller)
+        };
+        crate::session::authorize_session(
+            &self.deps,
+            principal,
+            daimyo_authz::Action::SessionUse,
+            &target_row,
+            &target_caller,
+        )
+        .await?;
+        if target_row.state == daimyo_types::session::SessionState::Closed {
+            return Err(Problem::new(daimyo_types::problem::ProblemKind::Conflict)
+                .with_detail("successor session is closed"));
+        }
+        if target_row.project != predecessor.project {
+            return Err(
+                Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied)
+                    .with_detail("successor session must belong to the same project"),
+            );
+        }
+        let pred_session: daimyo_store::sessions::SessionRow = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            load_row(&mut conn, id).await?
+        };
+        if target_row.agent != pred_session.agent {
+            return Err(
+                Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied)
+                    .with_detail("successor session must run the same agent as the predecessor"),
+            );
+        }
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        // Revalidate target session grant state before carrying forward machine ceiling.
+        let mut revalidated_ceiling = predecessor.ceiling.clone();
+        if let Some(gs) = daimyo_store::grant_state::get_session(&mut tx, &target_id)
+            .await
+            .map_err(unavailable)?
+        {
+            if gs.drain_state != daimyo_store::grant_state::GrantDrainState::Active {
+                return Err(
+                    Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied)
+                        .with_detail("successor session grants are revoked or draining"),
+                );
+            }
+            if let Some(effective) = gs.effective_grants
+                && let Some(obj) = revalidated_ceiling.as_object_mut()
+            {
+                let allowed_set: std::collections::HashSet<&str> =
+                    effective.iter().map(|g| g.name.as_str()).collect();
+                // Intersect `Capabilities.grants` (actually enforced by the machine host, N-9).
+                let narrowed_names: Vec<Value> = match obj.get("grants").and_then(Value::as_array) {
+                    Some(existing) => existing
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|n| allowed_set.contains(*n))
+                        .map(|n| Value::String(n.to_owned()))
+                        .collect(),
+                    None => effective
+                        .iter()
+                        .map(|g| Value::String(g.name.clone()))
+                        .collect(),
+                };
+                obj.insert("grants".into(), Value::Array(narrowed_names));
+                // Narrow `Capabilities.grantScope` against the successor's effective grants.
+                let narrowed_scope = match obj.get("grantScope") {
+                    Some(raw_scope) if !raw_scope.is_null() => {
+                        let existing_scope: Vec<daimyo_types::crd::GrantSpec> =
+                            serde_json::from_value(raw_scope.clone()).map_err(|e| {
+                                Problem::new(daimyo_types::problem::ProblemKind::Internal)
+                                    .with_detail(format!(
+                                        "predecessor ceiling grantScope unreadable: {e}"
+                                    ))
+                            })?;
+                        daimyo_types::grant_scope::narrow_grants(&effective, &existing_scope)
+                            .map_err(|detail| {
+                                Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied)
+                                    .with_detail(format!(
+                                        "predecessor grantScope exceeds successor session grants: {detail}"
+                                    ))
+                            })?
+                    }
+                    _ => effective,
+                };
+                obj.insert(
+                    "grantScope".into(),
+                    serde_json::to_value(narrowed_scope).map_err(|e| {
+                        Problem::new(daimyo_types::problem::ProblemKind::Internal)
+                            .with_detail(format!("failed encoding narrowed grantScope: {e}"))
+                    })?,
+                );
+                obj.remove("effectiveGrants");
+            }
+        }
+        let report = crate::machine_host::continuation::continue_machine(
+            &mut tx,
+            &predecessor,
+            target_id.as_str(),
+            principal,
+            &revalidated_ceiling,
+            req.lifetime_at,
+            chrono::Utc::now(),
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(report)
     }
 }

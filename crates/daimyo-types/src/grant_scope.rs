@@ -424,6 +424,20 @@ fn narrow_mcp(name: &str, parent: &McpGrant, child: &McpGrant) -> Result<(), Str
             }
         }
     }
+    if let Some(c_events) = &child.events {
+        let Some(p_events) = &parent.events else {
+            return Err(format!(
+                "mcp grant {name:?} cannot grant events absent from ceiling"
+            ));
+        };
+        for event in c_events {
+            if !p_events.contains(event) {
+                return Err(format!(
+                    "mcp grant {name:?} event entry widens or alters ceiling event policy"
+                ));
+            }
+        }
+    }
     if child.files != parent.files
         && let Some(c_files) = &child.files
     {

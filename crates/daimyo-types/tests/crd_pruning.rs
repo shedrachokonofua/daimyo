@@ -472,7 +472,8 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             decisions: vec!["accept".to_owned(), "reject".to_owned()],
         }),
         StepKind::WaitEvent(WaitEventStep {
-            subject: "daimyo.org.ext.ci".to_owned(),
+            subject: Some("daimyo.org.ext.ci".to_owned()),
+            source: None,
             filter: Some("true".to_owned()),
         }),
         StepKind::AcquireLease(daimyo_types::crd::WorkflowLeaseStep{resource:"repo/main".into(), release_on:Some(daimyo_types::crd::WorkflowLeaseRelease::Chain)}),

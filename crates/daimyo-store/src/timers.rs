@@ -304,3 +304,77 @@ pub async fn cancel_all_session_alarms(conn: &mut PgConnection, session_id: &str
     .await?;
     Ok(res.rows_affected())
 }
+
+/// Inserts or replaces a named open `session_alarm` timer atomically.
+///
+/// Reuses the existing `timers` table (`idx_timers_session_alarm_name`).
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_named_session_alarm(
+    conn: &mut PgConnection,
+    id: &str,
+    org_id: &str,
+    due_at: DateTime<Utc>,
+    session_id: &str,
+    name: &str,
+    payload: &serde_json::Value,
+) -> Result<(TimerRow, bool)> {
+    let canceled = sqlx::query(
+        "UPDATE timers SET canceled_at = now() \
+         WHERE kind = 'session_alarm' AND target_id = $1 AND name = $2 \
+           AND fired_at IS NULL AND canceled_at IS NULL",
+    )
+    .bind(session_id)
+    .bind(name)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+
+    let row = sqlx::query(
+        "INSERT INTO timers (id, org_id, due_at, kind, target_id, name, payload) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         RETURNING id, org_id, due_at, kind, target_id, payload, fired_at, canceled_at, created_at",
+    )
+    .bind(id)
+    .bind(org_id)
+    .bind(due_at)
+    .bind(KIND_SESSION_ALARM)
+    .bind(session_id)
+    .bind(name)
+    .bind(payload)
+    .fetch_one(conn)
+    .await?;
+    use sqlx::Row;
+    Ok((
+        TimerRow {
+            id: row.get("id"),
+            org_id: row.get("org_id"),
+            due_at: row.get("due_at"),
+            kind: row.get("kind"),
+            target_id: row.get("target_id"),
+            payload: row.get("payload"),
+            fired_at: row.get("fired_at"),
+            canceled_at: row.get("canceled_at"),
+            created_at: row.get("created_at"),
+        },
+        canceled,
+    ))
+}
+
+/// Cancels an open named `session_alarm` timer by name.
+pub async fn cancel_session_alarm_by_name(
+    conn: &mut PgConnection,
+    session_id: &str,
+    name: &str,
+) -> Result<bool> {
+    let res = sqlx::query(
+        "UPDATE timers SET canceled_at = now() \
+         WHERE kind = 'session_alarm' AND target_id = $1 AND name = $2 \
+           AND fired_at IS NULL AND canceled_at IS NULL",
+    )
+    .bind(session_id)
+    .bind(name)
+    .execute(conn)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}

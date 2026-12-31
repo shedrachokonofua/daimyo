@@ -304,6 +304,172 @@ async fn open_tail(
     Tail::open(stream, filter, DeliverPolicy::New).await
 }
 
+/// One retained event read from a JetStream stream (`TASKS-<org>` for machines).
+#[derive(Clone, Debug)]
+pub struct RetainedStreamEvent {
+    /// JetStream stream sequence.
+    pub sequence: u64,
+    /// Authenticated JetStream subject.
+    pub subject: String,
+    /// Decoded CloudEvent payload.
+    pub event: CloudEvent,
+}
+
+/// A bounded page returned by [`read_machines_after`].
+#[derive(Clone, Debug)]
+pub struct RetainedMachinePage {
+    /// Events strictly after the requested sequence.
+    pub events: Vec<RetainedStreamEvent>,
+    /// Last scanned JetStream stream sequence.
+    pub last_sequence: u64,
+    /// Stream head sequence at read time.
+    pub head_sequence: u64,
+    /// `true` when the stream's `first_sequence` passed `after + 1` (gap / cursor expiry!).
+    pub cursor_expired: bool,
+    /// `true` when more matching messages remain after this page.
+    pub has_more: bool,
+}
+
+/// Returns `(first_sequence, last_sequence)` of `<stream_kind>-<org>`.
+/// Maps ONLY `STREAM_NOT_FOUND` to `(0, 0)`; transient JetStream errors are propagated
+/// so callers never rewind a cursor to 0 on an outage.
+pub async fn stream_bounds(
+    nats: &NatsRouter,
+    org: &OrgName,
+    stream_kind: &str,
+) -> Result<(u64, u64)> {
+    let js = nats.for_org(org);
+    let mut stream = match js.get_stream(stream_name(org, stream_kind)).await {
+        Ok(s) => s,
+        Err(err) if crate::nats::stream_missing(&err) => return Ok((0, 0)),
+        Err(err) => return Err(Error::Nats(Box::new(err))),
+    };
+    let info = stream
+        .info()
+        .await
+        .map_err(|err| Error::Nats(Box::new(err)))?;
+    Ok((info.state.first_sequence, info.state.last_sequence))
+}
+
+/// Returns `(first_sequence, last_sequence)` of `TASKS-<org>` (`(0, 0)` only when missing).
+pub async fn tasks_stream_bounds(nats: &NatsRouter, org: &OrgName) -> Result<(u64, u64)> {
+    stream_bounds(nats, org, "TASKS").await
+}
+
+/// Reads a bounded page of retained CloudEvents matching `filter` from
+/// `<stream_kind>-<org>` strictly after `after_seq`.
+///
+/// Uses an unnamed ephemeral memory consumer (no permanent consumer per reader),
+/// reports `cursor_expired` explicitly when the stream floor passed
+/// `after_seq + 1`, and returns `last_sequence` for the last scanned message
+/// even if callers filter out payloads downstream.
+pub async fn read_stream_after(
+    nats: &NatsRouter,
+    org: &OrgName,
+    stream_kind: &str,
+    filter: &str,
+    after_seq: u64,
+    max_events: usize,
+) -> Result<RetainedMachinePage> {
+    let js = nats.for_org(org);
+    nats.ensure_streams(org).await?;
+    let mut stream = js
+        .get_stream(stream_name(org, stream_kind))
+        .await
+        .map_err(|err| Error::Nats(Box::new(err)))?;
+    let info = stream
+        .info()
+        .await
+        .map_err(|err| Error::Nats(Box::new(err)))?;
+    let first_seq = info.state.first_sequence;
+    let head_seq = info.state.last_sequence;
+    let limit = max_events.clamp(1, 500);
+
+    let cursor_expired = after_seq > 0 && first_seq > after_seq.saturating_add(1);
+    let start_seq = if after_seq == 0 {
+        first_seq.max(1)
+    } else {
+        after_seq.saturating_add(1).max(first_seq)
+    };
+    if head_seq == 0 || start_seq > head_seq {
+        return Ok(RetainedMachinePage {
+            events: Vec::new(),
+            last_sequence: after_seq.min(head_seq),
+            head_sequence: head_seq,
+            cursor_expired,
+            has_more: false,
+        });
+    }
+
+    let mut tail = Tail::open(
+        stream,
+        filter.to_owned(),
+        DeliverPolicy::ByStartSequence {
+            start_sequence: start_seq,
+        },
+    )
+    .await?;
+    let initial_pending = tail.pending;
+    let mut events = Vec::with_capacity(limit.min(64));
+    let mut last_seq = after_seq;
+    let mut pulled = 0u64;
+
+    while pulled < initial_pending && events.len() < limit {
+        match timeout(Duration::from_millis(500), tail.messages.next()).await {
+            Ok(Some(Ok(msg))) => {
+                pulled += 1;
+                let seq = msg.info().map(|i| i.stream_sequence).unwrap_or(0);
+                if seq > last_seq {
+                    last_seq = seq;
+                }
+                if let Ok(event) = serde_json::from_slice::<CloudEvent>(&msg.payload) {
+                    events.push(RetainedStreamEvent {
+                        sequence: seq,
+                        subject: msg.subject.to_string(),
+                        event,
+                    });
+                }
+            }
+            Ok(Some(Err(err))) => return Err(Error::Nats(Box::new(err))),
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    Ok(RetainedMachinePage {
+        events,
+        last_sequence: if initial_pending == 0 && head_seq > after_seq {
+            // No matching messages exist up to `head_seq`; advance so quiet
+            // filters do not later report a false `cursor_expired` when older
+            // unrelated messages age out of the stream.
+            head_seq
+        } else if last_seq == after_seq && pulled == 0 {
+            after_seq
+        } else {
+            last_seq
+        },
+        head_sequence: head_seq,
+        cursor_expired,
+        has_more: pulled < initial_pending,
+    })
+}
+
+/// Reads retained machine `emit` events for `host_id` from `TASKS-<org>`
+/// (`daimyo.<org>.machines.<host_id>`) strictly after `after_seq`.
+pub async fn read_machines_after(
+    nats: &NatsRouter,
+    org: &OrgName,
+    host_id: &str,
+    after_seq: u64,
+    max_events: usize,
+) -> Result<RetainedMachinePage> {
+    let filter = format!(
+        "daimyo.{}.machines.{}",
+        daimyo_types::events::subject_token(org.as_str()),
+        daimyo_types::events::subject_token(host_id)
+    );
+    read_stream_after(nats, org, "TASKS", &filter, after_seq, max_events).await
+}
+
 fn is_terminal_state(event: &CloudEvent) -> bool {
     if event.r#type != TASK_STATE_V1 {
         return false;

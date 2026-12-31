@@ -99,6 +99,9 @@ pub fn validate_schedule_resource(name: &str, spec: &ScheduleResourceSpec) -> Ve
         endpoint: spec.target.endpoint.clone(),
         overlap: spec.overlap,
         jitter: spec.jitter,
+        session: None,
+        swarm: None,
+        policy: None,
     };
     let mut result = conditions(&[nested], true);
     if spec
@@ -180,6 +183,9 @@ mod tests {
             endpoint: None,
             overlap: ScheduleOverlap::Skip,
             jitter: None,
+            session: None,
+            swarm: None,
+            policy: None,
         };
         let mut second = first.clone();
         assert!(

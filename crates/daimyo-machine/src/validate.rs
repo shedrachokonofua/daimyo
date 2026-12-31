@@ -838,7 +838,7 @@ fn check_action(
                     ),
                 );
             }
-            let read = a.tool.is_none()
+            let http_read = a.tool.is_none()
                 && matches!(
                     a.method
                         .as_deref()
@@ -847,22 +847,29 @@ fn check_action(
                         .as_str(),
                     "GET" | "HEAD" | "OPTIONS"
                 );
+            let mcp_read = a.tool.is_some() && a.read_only && a.mutation.is_none();
+            let read = http_read || mcp_read;
             if !def.supervised() && (a.mutation.is_some() || a.every.is_some()) {
                 f.error(at, "mutation and every require version 2");
             }
-            if def.supervised() && (read == a.mutation.is_some() || a.tool.is_some()) {
+            if def.supervised() && (read == a.mutation.is_some() || (a.tool.is_some() && !mcp_read))
+            {
                 f.error(
                     at,
-                    "version 2 supports HTTP reads and explicitly classified HTTP mutations",
+                    "version 2 supports HTTP reads, explicitly readOnly MCP calls, and explicitly classified HTTP mutations",
                 );
             }
             if let Some(rule) = &a.every
                 && (!read
                     || !at.contains(".enter[")
+                    || rule.after.as_secs() == 0
                     || rule.after.as_secs() > rule.cap.as_secs()
                     || rule.cap.as_secs() > 86400)
             {
-                f.error(at, "every requires an entry read with after <= cap <= 1d");
+                f.error(
+                    at,
+                    "every requires an entry read with 0 < after <= cap <= 1d",
+                );
             }
             if let Some(m) = &a.mutation {
                 f.cel(at, &m.resource);

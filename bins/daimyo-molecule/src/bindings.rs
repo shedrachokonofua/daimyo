@@ -3009,6 +3009,7 @@ mod tests {
                 name: "bash".to_owned(),
                 policy: ToolPolicy::Ask,
                 when: None,
+                read_only: false,
             }]);
             let controls = RunControl::new();
             (
@@ -3200,6 +3201,7 @@ mod tests {
                 name: "bash".to_owned(),
                 policy: ToolPolicy::Ask,
                 when: None,
+                read_only: false,
             });
         grants.replace(file);
         assert!(matches!(
@@ -4876,16 +4878,19 @@ mod tests {
                     name: "shop_submit_feedback".to_owned(),
                     policy: ToolPolicy::Deny,
                     when: None,
+                    read_only: false,
                 }),
                 McpTool::Entry(ToolPolicyEntry {
                     name: "instacart_place_order".to_owned(),
                     policy: ToolPolicy::Ask,
                     when: None,
+                    read_only: false,
                 }),
                 McpTool::Entry(ToolPolicyEntry {
                     name: "*".to_owned(),
                     policy: ToolPolicy::Allow,
                     when: None,
+                    read_only: false,
                 }),
             ]),
             files: None,

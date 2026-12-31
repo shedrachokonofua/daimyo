@@ -335,6 +335,11 @@ spec:
                       - ask
                       - auto
                       type: string
+                    readOnly:
+                      description: |-
+                        Explicit read-only classification authorizing unattended probes on `mcp`
+                        grants. Discovery annotations from `tools/list` never authorize a read.
+                      type: boolean
                     when:
                       description: |-
                         CEL over `{tool, args, agent, task, session, principal}` producing

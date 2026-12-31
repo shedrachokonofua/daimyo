@@ -40,6 +40,8 @@ pub enum Skip {
     Paused,
     /// The org's concurrent-task quota refused the run (§8.2).
     Quota,
+    /// Skipped by schedule policy (`expiresAt` or `activeHours`).
+    Policy,
     /// The declaration or its input could not be evaluated, or the run was
     /// refused.
     Error,
@@ -339,6 +341,7 @@ fn skip_result(skip: Skip) -> &'static str {
         Skip::Overlap => "skipped_overlap",
         Skip::Paused => "skipped_paused",
         Skip::Quota => "skipped_quota",
+        Skip::Policy => "skipped_policy",
         Skip::Error => "skipped_error",
     }
 }
@@ -474,6 +477,13 @@ async fn fire_one(
                 paused: 0,
             });
         }
+        Err(StartError::Policy(_reason)) => {
+            return Ok(Outcome {
+                fire: Fire::Skipped(Skip::Policy),
+                missed,
+                paused: 0,
+            });
+        }
         Err(StartError::Other(err)) => {
             // The slot is recorded and advances, so one bad slot cannot
             // stall the schedule (§12.6).
@@ -513,6 +523,8 @@ async fn fire_one(
 enum StartError {
     /// The org's concurrent-task quota refused the run (§8.2).
     Quota(String),
+    /// Skipped by configured schedule policy (`expiresAt` or `activeHours`).
+    Policy(String),
     /// Any other refusal, or a declaration that cannot start a run.
     Other(String),
 }
@@ -538,6 +550,45 @@ async fn start_run(
         schedule.kind, schedule.owner, schedule.name, slot_text
     );
     let trigger = TriggerInfo::new(TriggerKind::Schedule, principal.sub());
+    let (target_session_json, target_swarm_json, policy_json) = {
+        let mut conn = deps
+            .store
+            .engine_conn()
+            .await
+            .map_err(|err| StartError::Other(err.to_string()))?;
+        daimyo_store::schedules::get_extra_targets(
+            &mut conn,
+            &schedule.org_id,
+            &schedule.kind,
+            &schedule.owner,
+            &schedule.name,
+        )
+        .await
+        .map_err(|err| StartError::Other(err.to_string()))?
+    };
+    if let Some(pol_val) = policy_json {
+        let policy: daimyo_types::trigger_source::HeartbeatPolicy = serde_json::from_value(pol_val)
+            .map_err(|err| StartError::Other(format!("invalid schedule policy: {err}")))?;
+        if policy.expires_at.is_some_and(|exp| slot >= exp) {
+            return Err(StartError::Policy("schedule policy expired".to_owned()));
+        }
+        if let Some(hours) = &policy.active_hours {
+            let (start_m, end_m) = hours.bounds_minutes().map_err(StartError::Other)?;
+            let active = daimyo_cron::active_hours_contains(
+                &hours.timezone,
+                &hours.days,
+                start_m,
+                end_m,
+                slot,
+            )
+            .map_err(|err| StartError::Other(err.to_string()))?;
+            if !active {
+                return Err(StartError::Policy(
+                    "outside schedule policy activeHours".to_owned(),
+                ));
+            }
+        }
+    }
     if schedule.kind == KIND_WORKFLOW {
         let view = deps
             .workflows
@@ -560,23 +611,144 @@ async fn start_run(
             .operation
             .clone()
             .ok_or_else(|| format!("agent schedule {} has no operation", schedule.name))?;
+        let memory: Vec<daimyo_types::memory::MemoryMount> =
+            serde_json::from_value(schedule.memory.clone()).unwrap_or_else(|error| {
+                tracing::warn!(schedule = %schedule.name, %error, "the schedule's memory list does not read");
+                Vec::new()
+            });
+        let agent = AgentName::new(schedule.owner.clone()).map_err(|err| err.to_string())?;
+        let operation = OperationName::new(operation).map_err(|err| err.to_string())?;
+        if let Some(session_val) = target_session_json {
+            let session_spec: daimyo_types::crd::SessionTargetSpec =
+                serde_json::from_value(session_val).map_err(|err| err.to_string())?;
+            let expr = daimyo_expr::Expr::compile(&session_spec.key)
+                .map_err(|err| format!("schedule.session.key compile error: {err}"))?;
+            let mut scope = daimyo_expr::Scope::new();
+            scope.add("scheduledAt", serde_json::json!(slot.to_rfc3339()));
+            let eval_key = match expr.eval(&scope, "schedule.session.key") {
+                Ok(serde_json::Value::String(s)) if !s.trim().is_empty() => s,
+                Ok(other) => {
+                    return Err(StartError::Other(format!(
+                        "schedule.session.key produced {other}, expected non-empty string"
+                    )));
+                }
+                Err(err) => {
+                    return Err(StartError::Other(format!(
+                        "schedule.session.key eval error: {err}"
+                    )));
+                }
+            };
+            // Converge onto the same deterministic principal as event triggers
+            // targeting `(project, agent, key)` so cron and events share one session!
+            let session_principal = Principal::Service {
+                org: org.clone(),
+                id: format!("trigger:{project}/{agent}"),
+            };
+            let outcome = deps
+                .tasks
+                .start_session_turn(
+                    &session_principal,
+                    crate::launcher::SessionTurnRequest {
+                        org,
+                        project,
+                        agent,
+                        operation,
+                        endpoint: schedule.endpoint.clone(),
+                        key: eval_key,
+                        on_missing: session_spec.on_missing.unwrap_or_default(),
+                        on_closed: session_spec.on_closed.unwrap_or_default(),
+                        idle_ttl: session_spec.idle_ttl.map(|d| d.to_std()),
+                        max_lifetime: session_spec.max_lifetime.map(|d| d.to_std()),
+                        input,
+                        idempotency_key: key,
+                        trigger,
+                        memory,
+                    },
+                )
+                .await
+                .map_err(start_problem)?;
+            return Ok(match outcome {
+                crate::launcher::SessionTurnOutcome::Started(task) => task.id.to_string(),
+                crate::launcher::SessionTurnOutcome::Dropped { reason } => {
+                    return Err(StartError::Policy(format!(
+                        "session turn dropped: {reason}"
+                    )));
+                }
+            });
+        }
+        if let Some(swarm_val) = target_swarm_json {
+            let swarm_target: daimyo_types::crd::SwarmTriggerTarget =
+                serde_json::from_value(swarm_val).map_err(|err| err.to_string())?;
+            let mut scope = daimyo_expr::Scope::new();
+            scope.add("scheduledAt", serde_json::json!(slot.to_rfc3339()));
+            let swarm_id = swarm_target
+                .id
+                .as_deref()
+                .map(|raw| {
+                    let expr = daimyo_expr::Expr::compile(raw)
+                        .map_err(|err| format!("schedule.swarm.id compile error: {err}"))?;
+                    let val = expr
+                        .eval(&scope, "schedule.swarm.id")
+                        .map_err(|err| format!("schedule.swarm.id eval error: {err}"))?;
+                    let s = val
+                        .as_str()
+                        .ok_or_else(|| "schedule.swarm.id must evaluate to string".to_owned())?;
+                    s.parse::<daimyo_types::ids::SwarmId>()
+                        .map_err(|_| "invalid schedule swarm id".to_owned())
+                })
+                .transpose()?;
+            let swarm_key = swarm_target
+                .key
+                .as_deref()
+                .map(|raw| {
+                    let expr = daimyo_expr::Expr::compile(raw)
+                        .map_err(|err| format!("schedule.swarm.key compile error: {err}"))?;
+                    let val = expr
+                        .eval(&scope, "schedule.swarm.key")
+                        .map_err(|err| format!("schedule.swarm.key eval error: {err}"))?;
+                    val.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| "schedule.swarm.key must evaluate to string".to_owned())
+                })
+                .transpose()?;
+            let swarm_principal = Principal::Service {
+                org: org.clone(),
+                id: format!("trigger:{project}/{agent}"),
+            };
+            let posted = deps
+                .tasks
+                .post_swarm_trigger(
+                    &swarm_principal,
+                    crate::launcher::SwarmTriggerRequest {
+                        org,
+                        project,
+                        swarm_id,
+                        swarm_key,
+                        to: swarm_target.to,
+                        body: input.to_string(),
+                        metadata: Some(input),
+                        idempotency_key: key.clone(),
+                    },
+                )
+                .await
+                .map_err(start_problem)?;
+            if !posted {
+                return Err(StartError::Policy(
+                    "target swarm missing or closed".to_owned(),
+                ));
+            }
+            return Ok(format!("swarm:{key}"));
+        }
         let task = deps
             .tasks
             .start_task(
                 &principal,
                 CreateTaskRequest {
-                    // What the schedule names for its tasks; a row whose list
-                    // does not read fires with none, and says so.
-                    memory: serde_json::from_value(schedule.memory.clone()).unwrap_or_else(
-                        |error| {
-                            tracing::warn!(schedule = %schedule.name, %error, "the schedule's memory list does not read");
-                            Vec::new()
-                        },
-                    ),
+                    memory,
                     org,
                     project,
-                    agent: AgentName::new(schedule.owner.clone()).map_err(|err| err.to_string())?,
-                    operation: OperationName::new(operation).map_err(|err| err.to_string())?,
+                    agent,
+                    operation,
                     input,
                     endpoint: schedule.endpoint.clone(),
                     idempotency_key: key,

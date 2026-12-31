@@ -339,6 +339,31 @@ async fn run_one(
                         });
                     }
                 }
+                // Unattended MCP probes (readOnly v2 calls and `every` probes)
+                // must pass explicit grant-level readOnly classification.
+                if let Some(tool) = request["tool"].as_str()
+                    && (body["readOnly"].as_bool() == Some(true) || body.get("every").is_some())
+                {
+                    let Some(grant_name) = request["grant"].as_str() else {
+                        break 'dispatch Err(Refused(
+                            "unattended MCP call missing grant name".into(),
+                        ));
+                    };
+                    let Some(mcp) = grants
+                        .iter()
+                        .find(|g| g.name == grant_name)
+                        .and_then(|g| g.mcp.as_ref())
+                    else {
+                        break 'dispatch Err(Refused(format!(
+                            "mcp grant {grant_name:?} is revoked or unavailable"
+                        )));
+                    };
+                    if let Err(reason) = mcp.is_unattended_read_tool(tool) {
+                        break 'dispatch Err(Refused(format!(
+                            "mcp tool {grant_name}.{tool} refused for unattended read: {reason}"
+                        )));
+                    }
+                }
                 let request_future = executor.call(&call_caller, &grants, &request, timeout);
                 tokio::pin!(request_future);
                 loop {

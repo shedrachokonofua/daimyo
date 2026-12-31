@@ -46,6 +46,74 @@ pub fn validate(name: &str, subject: &str, filter: Option<&str>, prefix: &str) -
     out
 }
 
+/// Validates a machine trigger subscription supporting either the legacy
+/// `subject` shorthand or a typed [`daimyo_types::trigger_source::TriggerSource`].
+pub fn validate_typed(
+    name: &str,
+    subject: Option<&str>,
+    source: Option<&daimyo_types::trigger_source::TriggerSource>,
+    filter: Option<&str>,
+    policy: Option<&daimyo_types::trigger_source::HeartbeatPolicy>,
+    prefix: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Err(err) = daimyo_types::trigger_source::validate_subscription_name(name) {
+        out.push(format!("name: {err}"));
+    }
+    match daimyo_types::trigger_source::resolve_source(subject, source) {
+        Err(err) => out.push(err),
+        Ok(daimyo_types::trigger_source::TriggerSource::Nats { subject: pat }) => {
+            let tokens: Vec<&str> = pat.split('.').collect();
+            let well_formed = tokens.iter().all(|t| !t.is_empty())
+                && tokens
+                    .iter()
+                    .enumerate()
+                    .all(|(i, t)| *t != ">" || i == tokens.len() - 1)
+                && tokens
+                    .iter()
+                    .all(|t| matches!(*t, "*" | ">") || !t.contains(['*', '>']));
+            if !well_formed || !pat.starts_with(prefix) || pat.len() <= prefix.len() {
+                out.push(format!("subject: a NATS subject pattern under {prefix}"));
+            }
+        }
+        Ok(other) => {
+            out.extend(daimyo_types::trigger_source::validate_source_syntax(&other));
+            let mut cels = Vec::new();
+            other.cel_expressions("source", &mut cels);
+            for (path, expr) in cels {
+                if let Err(err) = Expr::compile(&expr) {
+                    out.push(format!("{path}: {err}"));
+                }
+            }
+        }
+    }
+    if let Some(filter) = filter
+        && let Err(e) = Expr::compile(filter)
+    {
+        out.push(format!("filter: {e}"));
+    }
+    if let Some(policy) = policy {
+        if daimyo_types::trigger_source::resolve_source(subject, source)
+            .is_ok_and(|s| s.nats_subject().is_some())
+        {
+            out.push(
+                "policy: heartbeat policy is not supported on NATS machine triggers".to_owned(),
+            );
+        }
+        out.extend(daimyo_types::trigger_source::validate_heartbeat_policy(
+            policy,
+        ));
+        let mut cels = Vec::new();
+        policy.cel_expressions("policy", &mut cels);
+        for (path, expr) in cels {
+            if let Err(err) = Expr::compile(&expr) {
+                out.push(format!("{path}: {err}"));
+            }
+        }
+    }
+    out
+}
+
 /// Whether `event` passes `filter` for a machine whose `data` and `input`
 /// are as given. No filter passes everything; a filter that does not
 /// evaluate to a boolean is an error (the event is not delivered).

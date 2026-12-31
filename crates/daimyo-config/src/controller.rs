@@ -350,6 +350,43 @@ async fn mirror_agent(
         &crate::schedules::entries(&agent.schedules, chrono::Utc::now()),
     )
     .await?;
+    for sched in &agent.schedules {
+        let sess_json = sched
+            .session
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        let swarm_json = sched
+            .swarm
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        let pol_json = sched
+            .policy
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        // Always write all three columns (including NULLs) so removing a target
+        // or policy in Git immediately clears the mirrored row (H22).
+        daimyo_store::schedules::set_extra_targets(
+            &mut tx,
+            org.as_str(),
+            daimyo_store::schedules::KIND_AGENT,
+            agent_name.as_str(),
+            &sched.name,
+            sess_json.as_ref(),
+            swarm_json.as_ref(),
+            pol_json.as_ref(),
+        )
+        .await?;
+    }
+    sync_agent_spec_triggers(&mut tx, org, agent_name.as_str(), agent).await?;
     if let (Some(bundle), Some(config_ref)) = (bundle, &agent.config) {
         mirror_versions(
             &mut tx,
@@ -3090,6 +3127,48 @@ pub async fn apply_workflow(
         &crate::schedules::entries(&workflow.spec.schedules, chrono::Utc::now()),
     )
     .await?;
+    for sched in &workflow.spec.schedules {
+        let sess_json = sched
+            .session
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        let swarm_json = sched
+            .swarm
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        let pol_json = sched
+            .policy
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        daimyo_store::schedules::set_extra_targets(
+            &mut tx,
+            org.as_str(),
+            daimyo_store::schedules::KIND_WORKFLOW,
+            &name,
+            &sched.name,
+            sess_json.as_ref(),
+            swarm_json.as_ref(),
+            pol_json.as_ref(),
+        )
+        .await?;
+    }
+    sync_workflow_spec_triggers(
+        &mut tx,
+        &org,
+        workflow.spec.project.as_str(),
+        &name,
+        &workflow.spec.triggers,
+    )
+    .await?;
     daimyo_store::workflows::upsert_with_readiness(
         &mut tx,
         org.as_str(),
@@ -3428,6 +3507,336 @@ where
 
 fn is_conflict(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(status) if status.code == 409)
+}
+
+/// Materializes non-NATS typed `Agent.spec.triggers` into `event_subscriptions`
+/// (and fences stale rows by retained ID so target/key edits never leave old
+/// rows active — H9; digests only the grant used by each trigger — H10).
+async fn sync_agent_spec_triggers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &OrgName,
+    agent_name: &str,
+    agent: &AgentSpec,
+) -> Result<(), ControllerError> {
+    let created_by = format!("controller:agent:{agent_name}");
+    let owner_sub = format!("trigger:{}/{}", agent.project, agent_name);
+    let owner_principal = daimyo_types::principal::Principal::Service {
+        org: org.clone(),
+        id: owner_sub.clone(),
+    };
+    let owner_json = serde_json::to_value(&owner_principal).map_err(|e| {
+        daimyo_store::StoreError::InvalidValue {
+            entity: "agent trigger principal",
+            value: e.to_string(),
+        }
+    })?;
+    let mut keep_ids = Vec::new();
+    let now = chrono::Utc::now();
+
+    for (idx, trigger) in agent.triggers.iter().enumerate() {
+        let resolved =
+            trigger
+                .resolved_source()
+                .map_err(|err| daimyo_store::StoreError::InvalidValue {
+                    entity: "agent trigger source",
+                    value: err,
+                })?;
+        if resolved.nats_subject().is_some() {
+            continue;
+        }
+        let src_json = serde_json::to_value(&resolved).map_err(|e| {
+            daimyo_store::StoreError::InvalidValue {
+                entity: "agent trigger source json",
+                value: e.to_string(),
+            }
+        })?;
+        let raw_name = format!("spec-{idx}-{}", trigger.operation);
+        let sub_name: String = raw_name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(64)
+            .collect();
+        let (target_kind, target_ref) = if let Some(ref session) = trigger.session {
+            (
+                "session",
+                serde_json::json!({
+                    "agent": agent_name,
+                    "operation": trigger.operation,
+                    "session": session,
+                    "grantsFrom": agent_name,
+                }),
+            )
+        } else if let Some(ref swarm) = trigger.swarm {
+            (
+                "swarm",
+                serde_json::json!({
+                    "agent": agent_name,
+                    "operation": trigger.operation,
+                    "swarm": swarm,
+                    "grantsFrom": agent_name,
+                }),
+            )
+        } else {
+            (
+                "agent_operation",
+                serde_json::json!({
+                    "agent": agent_name,
+                    "operation": trigger.operation,
+                    "grantsFrom": agent_name,
+                }),
+            )
+        };
+        let target_ref_key = daimyo_types::trigger_source::canonical_json_digest(&target_ref);
+        let policy_json = trigger
+            .heartbeat
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        let expires_at = trigger.heartbeat.as_ref().and_then(|h| h.expires_at);
+        // Digest only the grant(s) referenced by this trigger so unrelated grant edits
+        // never reset cursors or re-emit observed baselines (H10).
+        let used_grant_name = match &resolved {
+            daimyo_types::trigger_source::TriggerSource::McpEvent(ev) => Some(ev.grant.as_str()),
+            daimyo_types::trigger_source::TriggerSource::ObservedRead(obs) => match &obs.reader {
+                daimyo_types::trigger_source::ObservedReader::Mcp { grant, .. }
+                | daimyo_types::trigger_source::ObservedReader::Http { grant, .. } => {
+                    Some(grant.as_str())
+                }
+            },
+            _ => None,
+        };
+        let auth_eq = if let Some(gn) = used_grant_name {
+            let grant_val = agent
+                .grants
+                .iter()
+                .find(|g| g.name == gn)
+                .map(|g| serde_json::to_value(g).unwrap_or(serde_json::Value::Null))
+                .unwrap_or(serde_json::Value::Null);
+            let dg = daimyo_types::trigger_source::canonical_json_digest(&grant_val);
+            format!("{owner_sub}|{agent_name}|{dg}")
+        } else {
+            owner_sub.clone()
+        };
+        let reader_key = daimyo_store::event_subscriptions::compute_reader_key(
+            org.as_str(),
+            &auth_eq,
+            &src_json,
+            target_kind,
+            "incremental",
+        );
+        let sub_id = format!(
+            "spec_{}",
+            &daimyo_types::trigger_source::canonical_json_digest(&serde_json::json!([
+                org.as_str(),
+                created_by,
+                sub_name,
+                now.timestamp_nanos_opt().unwrap_or_default(),
+            ]))[..21]
+        );
+        match daimyo_store::event_subscriptions::upsert(
+            tx,
+            &daimyo_store::event_subscriptions::UpsertEventSubscription {
+                id: &sub_id,
+                org_id: org.as_str(),
+                project: agent.project.as_str(),
+                name: &sub_name,
+                owner_sub: &owner_sub,
+                owner_principal: &owner_json,
+                created_by: &created_by,
+                target_kind,
+                target_ref: &target_ref,
+                target_ref_key: &target_ref_key,
+                source: &src_json,
+                reader_key: &reader_key,
+                filter: trigger.filter.as_deref(),
+                input_expr: trigger.input.as_deref(),
+                policy: policy_json.as_ref(),
+                expires_at,
+                next_check_at: Some(now),
+                expected_revision: None,
+                bound_agent: Some(agent_name),
+                bound_task_id: None,
+                max_per_owner: 256,
+                max_per_agent: Some(256),
+            },
+        )
+        .await?
+        {
+            daimyo_store::event_subscriptions::UpsertResult::Saved { row, .. } => {
+                keep_ids.push(row.id);
+            }
+            daimyo_store::event_subscriptions::UpsertResult::LimitReached => {
+                return Err(daimyo_store::StoreError::InvalidValue {
+                    entity: "agent trigger subscription",
+                    value: "maximum runtime subscriptions reached for agent".to_owned(),
+                }
+                .into());
+            }
+            daimyo_store::event_subscriptions::UpsertResult::RevisionConflict { actual } => {
+                return Err(daimyo_store::StoreError::InvalidValue {
+                    entity: "agent trigger subscription",
+                    value: format!("revision conflict ({actual})"),
+                }
+                .into());
+            }
+        }
+    }
+    if !keep_ids.is_empty() {
+        let _ = daimyo_store::log_wake::notify_work(tx, "observations").await;
+    }
+    daimyo_store::event_subscriptions::delete_stale_controller_trigger_ids(
+        tx,
+        org.as_str(),
+        &created_by,
+        &keep_ids,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Materializes non-NATS typed `Workflow.spec.triggers` into `event_subscriptions`
+/// (preserving CEL `key`, `cooldown`, `onOverlap`, `signalName` — H1 — and
+/// fencing stale rows by retained ID — H9).
+async fn sync_workflow_spec_triggers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org: &OrgName,
+    project: &str,
+    workflow_name: &str,
+    triggers: &[daimyo_types::crd::WorkflowTrigger],
+) -> Result<(), ControllerError> {
+    let created_by = format!("controller:workflow:{workflow_name}");
+    let owner_sub = format!("trigger:workflow:{project}/{workflow_name}");
+    let owner_principal = daimyo_types::principal::Principal::Service {
+        org: org.clone(),
+        id: owner_sub.clone(),
+    };
+    let owner_json = serde_json::to_value(&owner_principal).map_err(|e| {
+        daimyo_store::StoreError::InvalidValue {
+            entity: "workflow trigger principal",
+            value: e.to_string(),
+        }
+    })?;
+    let mut keep_ids = Vec::new();
+    let now = chrono::Utc::now();
+
+    for (idx, trigger) in triggers.iter().enumerate() {
+        let resolved =
+            trigger
+                .resolved_source()
+                .map_err(|err| daimyo_store::StoreError::InvalidValue {
+                    entity: "workflow trigger source",
+                    value: err,
+                })?;
+        if resolved.nats_subject().is_some() {
+            continue;
+        }
+        let src_json = serde_json::to_value(&resolved).map_err(|e| {
+            daimyo_store::StoreError::InvalidValue {
+                entity: "workflow trigger source json",
+                value: e.to_string(),
+            }
+        })?;
+        let sub_name = format!("spec-{idx}");
+        let target_ref = serde_json::json!({
+            "workflow": workflow_name,
+            "key": trigger.key,
+            "signalName": trigger.signal_name,
+            "onOverlap": trigger.on_overlap,
+            "cooldown": trigger.cooldown,
+        });
+        let target_ref_key = daimyo_types::trigger_source::canonical_json_digest(&target_ref);
+        let policy_json = trigger
+            .heartbeat
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()
+            .flatten();
+        let expires_at = trigger.heartbeat.as_ref().and_then(|h| h.expires_at);
+        let reader_key = daimyo_store::event_subscriptions::compute_reader_key(
+            org.as_str(),
+            &owner_sub,
+            &src_json,
+            "workflow",
+            "incremental",
+        );
+        let sub_id = format!(
+            "spec_{}",
+            &daimyo_types::trigger_source::canonical_json_digest(&serde_json::json!([
+                org.as_str(),
+                created_by,
+                sub_name,
+                now.timestamp_nanos_opt().unwrap_or_default(),
+            ]))[..21]
+        );
+        match daimyo_store::event_subscriptions::upsert(
+            tx,
+            &daimyo_store::event_subscriptions::UpsertEventSubscription {
+                id: &sub_id,
+                org_id: org.as_str(),
+                project,
+                name: &sub_name,
+                owner_sub: &owner_sub,
+                owner_principal: &owner_json,
+                created_by: &created_by,
+                target_kind: "workflow",
+                target_ref: &target_ref,
+                target_ref_key: &target_ref_key,
+                source: &src_json,
+                reader_key: &reader_key,
+                filter: trigger.filter.as_deref(),
+                input_expr: trigger.input.as_deref(),
+                policy: policy_json.as_ref(),
+                expires_at,
+                next_check_at: Some(now),
+                expected_revision: None,
+                bound_agent: None,
+                bound_task_id: None,
+                max_per_owner: 256,
+                max_per_agent: None,
+            },
+        )
+        .await?
+        {
+            daimyo_store::event_subscriptions::UpsertResult::Saved { row, .. } => {
+                keep_ids.push(row.id);
+            }
+            daimyo_store::event_subscriptions::UpsertResult::LimitReached => {
+                return Err(daimyo_store::StoreError::InvalidValue {
+                    entity: "workflow trigger subscription",
+                    value: "maximum runtime subscriptions reached for workflow".to_owned(),
+                }
+                .into());
+            }
+            daimyo_store::event_subscriptions::UpsertResult::RevisionConflict { actual } => {
+                return Err(daimyo_store::StoreError::InvalidValue {
+                    entity: "workflow trigger subscription",
+                    value: format!("revision conflict ({actual})"),
+                }
+                .into());
+            }
+        }
+    }
+    if !keep_ids.is_empty() {
+        let _ = daimyo_store::log_wake::notify_work(tx, "observations").await;
+    }
+    daimyo_store::event_subscriptions::delete_stale_controller_trigger_ids(
+        tx,
+        org.as_str(),
+        &created_by,
+        &keep_ids,
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

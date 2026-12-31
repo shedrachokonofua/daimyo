@@ -413,6 +413,15 @@ spec:
                               - audience
                               type: object
                           type: object
+                        events:
+                          description: |-
+                            Explicit SEP-3415 event permissions, separate from `tools`.
+                            Omitting `events` grants zero event permissions (fail closed).
+                          items:
+                            description: 'An mcp grant''s `events` entry: an event name or glob, or `{name, policy?, arguments?}`.'
+                            x-kubernetes-preserve-unknown-fields: true
+                          nullable: true
+                          type: array
                         files:
                           description: |-
                             File rules (§9.6): per tool, how a file argument or a file result
@@ -523,7 +532,7 @@ spec:
                             no entry matches is denied and hidden. `None` forwards every tool,
                             each under the §9.4 default policy.
                           items:
-                            description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                            description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?, readOnly?}` (§9.4).'
                             x-kubernetes-preserve-unknown-fields: true
                           nullable: true
                           type: array
@@ -1113,6 +1122,219 @@ spec:
                       - skip
                       - allow
                       type: string
+                    policy:
+                      description: Optional heartbeat/budget/pre-admission-check policy.
+                      nullable: true
+                      properties:
+                        activeHours:
+                          description: Optional active window in an IANA timezone.
+                          nullable: true
+                          properties:
+                            days:
+                              description: ISO weekday numbers (`1` = Monday .. `7` = Sunday); empty means every day.
+                              items:
+                                format: uint8
+                                maximum: 255.0
+                                minimum: 0.0
+                                type: integer
+                              type: array
+                            end:
+                              description: Window end time `HH:MM` (exclusive).
+                              type: string
+                            start:
+                              description: Window start time `HH:MM` (inclusive).
+                              type: string
+                            timezone:
+                              description: IANA timezone (e.g. `America/New_York`, `UTC`).
+                              type: string
+                          required:
+                          - end
+                          - start
+                          - timezone
+                          type: object
+                        check:
+                          description: Optional read-and-predicate gate run before admitting a model turn.
+                          nullable: true
+                          properties:
+                            predicate:
+                              description: CEL predicate over `result` and `event`; `false` suppresses turn admission.
+                              type: string
+                            reader:
+                              description: Approved read-only HTTP or MCP reader.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            timeout:
+                              description: Timeout for the read (capped at 5m).
+                              nullable: true
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                          required:
+                          - predicate
+                          - reader
+                          type: object
+                        cooldown:
+                          description: Minimum interval between admitted deliveries/wakes.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        expiresAt:
+                          description: Absolute expiry timestamp; never silently renewed.
+                          format: date-time
+                          nullable: true
+                          type: string
+                        inactivity:
+                          description: Optional progress-driven inactivity escalation policy.
+                          nullable: true
+                          properties:
+                            escalationKey:
+                              description: Optional stable incident key prefix (defaults to subscription identity).
+                              nullable: true
+                              type: string
+                            progress:
+                              default: {}
+                              description: Events that count as forward progress (and terminal completion).
+                              properties:
+                                filter:
+                                  description: Optional CEL predicate over `event` deciding whether an occurrence is progress.
+                                  nullable: true
+                                  type: string
+                                ignoreSenders:
+                                  description: Senders whose events never count as progress (observer/monitor traffic).
+                                  items:
+                                    type: string
+                                  type: array
+                                kinds:
+                                  description: Event `type` values that qualify as progress (empty allows any non-noise type).
+                                  items:
+                                    type: string
+                                  type: array
+                                names:
+                                  description: Optional event `data.name` values that qualify as progress.
+                                  items:
+                                    type: string
+                                  type: array
+                                terminalKinds:
+                                  description: Event `type` values that mark work as finished/terminal (suppressing escalation).
+                                  items:
+                                    type: string
+                                  type: array
+                              type: object
+                            recheck:
+                              description: Optional read-and-predicate gate run before escalating.
+                              nullable: true
+                              properties:
+                                predicate:
+                                  description: CEL predicate over `result` and `event`; `false` suppresses turn admission.
+                                  type: string
+                                reader:
+                                  description: Approved read-only HTTP or MCP reader.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                timeout:
+                                  description: Timeout for the read (capped at 5m).
+                                  nullable: true
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                              required:
+                              - predicate
+                              - reader
+                              type: object
+                            threshold:
+                              description: Quiet period after the last qualifying progress before checking/escalating.
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                          required:
+                          - threshold
+                          type: object
+                        maxConcurrent:
+                          description: Maximum concurrent in-flight checks for this observer.
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        maxEscalations:
+                          description: Lifetime budget of escalations/turn admissions.
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        maxReads:
+                          description: Lifetime budget of upstream reads/checks.
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        missedDeadline:
+                          default: reconcileOnce
+                          description: What to do when a check deadline was missed across downtime.
+                          enum:
+                          - reconcileOnce
+                          - reportMissed
+                          type: string
+                        reconcileEvery:
+                          description: Periodic full snapshot reconciliation cadence for native approval/state sources.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                      type: object
+                    session:
+                      description: Route scheduled wakes into the same keyed session used by event triggers.
+                      nullable: true
+                      properties:
+                        idleTtl:
+                          description: Optional idle TTL override when creating a new session for `key`.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        key:
+                          description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                          type: string
+                        maxLifetime:
+                          description: Optional maximum lifetime override when creating a new session for `key`.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        onClosed:
+                          description: |-
+                            What to do when a keyed session or keyed swarm already exists for `key` but
+                            its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                          enum:
+                          - recreate
+                          - drop
+                          - reject
+                          nullable: true
+                          type: string
+                        onMissing:
+                          description: |-
+                            What to do when a keyed-session trigger or workflow step targets a key with
+                            no existing session (SPEC-0005 Stage 2).
+                          enum:
+                          - create
+                          - drop
+                          nullable: true
+                          type: string
+                      required:
+                      - key
+                      type: object
+                    swarm:
+                      description: Route scheduled wakes into a standing or keyed runtime swarm.
+                      nullable: true
+                      properties:
+                        id:
+                          description: CEL expression producing a standing swarm id (mutually exclusive with `key`).
+                          nullable: true
+                          type: string
+                        key:
+                          description: CEL expression producing a keyed swarm's `key` (mutually exclusive with `id`).
+                          nullable: true
+                          type: string
+                        to:
+                          default: []
+                          description: Recipient aliases (`["owner"]`, `[alias...]`, or `[]` for log-only).
+                          items:
+                            type: string
+                          type: array
+                      type: object
                     timezone:
                       description: IANA timezone the cron is evaluated in; UTC when absent.
                       nullable: true
@@ -1292,13 +1514,16 @@ spec:
                                         nullable: true
                                         properties:
                                           after:
-                                            description: First interval.
+                                            description: First interval (or fixed interval when `fixed` is `true`).
                                             pattern: ^[0-9]+(s|m|h|d)$
                                             type: string
                                           cap:
-                                            description: Maximum interval.
+                                            description: Maximum interval (must be `>= after` and `<= 1d`).
                                             pattern: ^[0-9]+(s|m|h|d)$
                                             type: string
+                                          fixed:
+                                            description: When `true`, repeat on the fixed `after` cadence without exponential backoff or jitter.
+                                            type: boolean
                                         required:
                                         - after
                                         - cap
@@ -1367,6 +1592,12 @@ spec:
                                           path prefixes.
                                         nullable: true
                                         type: string
+                                      readOnly:
+                                        description: |-
+                                          Explicit read-only declaration for MCP calls under version 2 supervision.
+                                          Runtime dispatch independently verifies `readOnly: true` and `policy: allow`
+                                          on the `McpGrant`; discovery annotations alone never authorize a read.
+                                        type: boolean
                                       retries:
                                         description: |-
                                           Attempts after the first on failure (default 2, at most 5), with
@@ -2240,6 +2471,15 @@ spec:
                                           - audience
                                           type: object
                                       type: object
+                                    events:
+                                      description: |-
+                                        Explicit SEP-3415 event permissions, separate from `tools`.
+                                        Omitting `events` grants zero event permissions (fail closed).
+                                      items:
+                                        description: 'An mcp grant''s `events` entry: an event name or glob, or `{name, policy?, arguments?}`.'
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      nullable: true
+                                      type: array
                                     files:
                                       description: |-
                                         File rules (§9.6): per tool, how a file argument or a file result
@@ -2350,7 +2590,7 @@ spec:
                                         no entry matches is denied and hidden. `None` forwards every tool,
                                         each under the §9.4 default policy.
                                       items:
-                                        description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                                        description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?, readOnly?}` (§9.4).'
                                         x-kubernetes-preserve-unknown-fields: true
                                       nullable: true
                                       type: array
@@ -2927,6 +3167,15 @@ spec:
                                                 - audience
                                                 type: object
                                             type: object
+                                          events:
+                                            description: |-
+                                              Explicit SEP-3415 event permissions, separate from `tools`.
+                                              Omitting `events` grants zero event permissions (fail closed).
+                                            items:
+                                              description: 'An mcp grant''s `events` entry: an event name or glob, or `{name, policy?, arguments?}`.'
+                                              x-kubernetes-preserve-unknown-fields: true
+                                            nullable: true
+                                            type: array
                                           files:
                                             description: |-
                                               File rules (§9.6): per tool, how a file argument or a file result
@@ -3037,7 +3286,7 @@ spec:
                                               no entry matches is denied and hidden. `None` forwards every tool,
                                               each under the §9.4 default policy.
                                             items:
-                                              description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                                              description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?, readOnly?}` (§9.4).'
                                               x-kubernetes-preserve-unknown-fields: true
                                             nullable: true
                                             type: array
@@ -3312,13 +3561,16 @@ spec:
                                         nullable: true
                                         properties:
                                           after:
-                                            description: First interval.
+                                            description: First interval (or fixed interval when `fixed` is `true`).
                                             pattern: ^[0-9]+(s|m|h|d)$
                                             type: string
                                           cap:
-                                            description: Maximum interval.
+                                            description: Maximum interval (must be `>= after` and `<= 1d`).
                                             pattern: ^[0-9]+(s|m|h|d)$
                                             type: string
+                                          fixed:
+                                            description: When `true`, repeat on the fixed `after` cadence without exponential backoff or jitter.
+                                            type: boolean
                                         required:
                                         - after
                                         - cap
@@ -3387,6 +3639,12 @@ spec:
                                           path prefixes.
                                         nullable: true
                                         type: string
+                                      readOnly:
+                                        description: |-
+                                          Explicit read-only declaration for MCP calls under version 2 supervision.
+                                          Runtime dispatch independently verifies `readOnly: true` and `policy: allow`
+                                          on the `McpGrant`; discovery annotations alone never authorize a read.
+                                        type: boolean
                                       retries:
                                         description: |-
                                           Attempts after the first on failure (default 2, at most 5), with
@@ -4086,13 +4344,16 @@ spec:
                                               nullable: true
                                               properties:
                                                 after:
-                                                  description: First interval.
+                                                  description: First interval (or fixed interval when `fixed` is `true`).
                                                   pattern: ^[0-9]+(s|m|h|d)$
                                                   type: string
                                                 cap:
-                                                  description: Maximum interval.
+                                                  description: Maximum interval (must be `>= after` and `<= 1d`).
                                                   pattern: ^[0-9]+(s|m|h|d)$
                                                   type: string
+                                                fixed:
+                                                  description: When `true`, repeat on the fixed `after` cadence without exponential backoff or jitter.
+                                                  type: boolean
                                               required:
                                               - after
                                               - cap
@@ -4161,6 +4422,12 @@ spec:
                                                 path prefixes.
                                               nullable: true
                                               type: string
+                                            readOnly:
+                                              description: |-
+                                                Explicit read-only declaration for MCP calls under version 2 supervision.
+                                                Runtime dispatch independently verifies `readOnly: true` and `policy: allow`
+                                                on the `McpGrant`; discovery annotations alone never authorize a read.
+                                              type: boolean
                                             retries:
                                               description: |-
                                                 Attempts after the first on failure (default 2, at most 5), with
@@ -4897,12 +5164,167 @@ spec:
                 default: []
                 description: Event triggers.
                 items:
-                  description: A trigger starting tasks (or waking a keyed session/swarm) from NATS events (§6.1, SPEC-0005).
+                  description: A trigger starting tasks (or waking a keyed session/swarm) from events (§6.1, SPEC-0005).
                   properties:
                     filter:
                       description: CEL filter deciding whether to start a task.
                       nullable: true
                       type: string
+                    heartbeat:
+                      description: Optional heartbeat, inactivity, budget, and pre-admission check policy.
+                      nullable: true
+                      properties:
+                        activeHours:
+                          description: Optional active window in an IANA timezone.
+                          nullable: true
+                          properties:
+                            days:
+                              description: ISO weekday numbers (`1` = Monday .. `7` = Sunday); empty means every day.
+                              items:
+                                format: uint8
+                                maximum: 255.0
+                                minimum: 0.0
+                                type: integer
+                              type: array
+                            end:
+                              description: Window end time `HH:MM` (exclusive).
+                              type: string
+                            start:
+                              description: Window start time `HH:MM` (inclusive).
+                              type: string
+                            timezone:
+                              description: IANA timezone (e.g. `America/New_York`, `UTC`).
+                              type: string
+                          required:
+                          - end
+                          - start
+                          - timezone
+                          type: object
+                        check:
+                          description: Optional read-and-predicate gate run before admitting a model turn.
+                          nullable: true
+                          properties:
+                            predicate:
+                              description: CEL predicate over `result` and `event`; `false` suppresses turn admission.
+                              type: string
+                            reader:
+                              description: Approved read-only HTTP or MCP reader.
+                              type: object
+                              x-kubernetes-preserve-unknown-fields: true
+                            timeout:
+                              description: Timeout for the read (capped at 5m).
+                              nullable: true
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                          required:
+                          - predicate
+                          - reader
+                          type: object
+                        cooldown:
+                          description: Minimum interval between admitted deliveries/wakes.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        expiresAt:
+                          description: Absolute expiry timestamp; never silently renewed.
+                          format: date-time
+                          nullable: true
+                          type: string
+                        inactivity:
+                          description: Optional progress-driven inactivity escalation policy.
+                          nullable: true
+                          properties:
+                            escalationKey:
+                              description: Optional stable incident key prefix (defaults to subscription identity).
+                              nullable: true
+                              type: string
+                            progress:
+                              default: {}
+                              description: Events that count as forward progress (and terminal completion).
+                              properties:
+                                filter:
+                                  description: Optional CEL predicate over `event` deciding whether an occurrence is progress.
+                                  nullable: true
+                                  type: string
+                                ignoreSenders:
+                                  description: Senders whose events never count as progress (observer/monitor traffic).
+                                  items:
+                                    type: string
+                                  type: array
+                                kinds:
+                                  description: Event `type` values that qualify as progress (empty allows any non-noise type).
+                                  items:
+                                    type: string
+                                  type: array
+                                names:
+                                  description: Optional event `data.name` values that qualify as progress.
+                                  items:
+                                    type: string
+                                  type: array
+                                terminalKinds:
+                                  description: Event `type` values that mark work as finished/terminal (suppressing escalation).
+                                  items:
+                                    type: string
+                                  type: array
+                              type: object
+                            recheck:
+                              description: Optional read-and-predicate gate run before escalating.
+                              nullable: true
+                              properties:
+                                predicate:
+                                  description: CEL predicate over `result` and `event`; `false` suppresses turn admission.
+                                  type: string
+                                reader:
+                                  description: Approved read-only HTTP or MCP reader.
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                timeout:
+                                  description: Timeout for the read (capped at 5m).
+                                  nullable: true
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                              required:
+                              - predicate
+                              - reader
+                              type: object
+                            threshold:
+                              description: Quiet period after the last qualifying progress before checking/escalating.
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                          required:
+                          - threshold
+                          type: object
+                        maxConcurrent:
+                          description: Maximum concurrent in-flight checks for this observer.
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        maxEscalations:
+                          description: Lifetime budget of escalations/turn admissions.
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        maxReads:
+                          description: Lifetime budget of upstream reads/checks.
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        missedDeadline:
+                          default: reconcileOnce
+                          description: What to do when a check deadline was missed across downtime.
+                          enum:
+                          - reconcileOnce
+                          - reportMissed
+                          type: string
+                        reconcileEvery:
+                          description: Periodic full snapshot reconciliation cadence for native approval/state sources.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                      type: object
                     input:
                       description: CEL expression building the task input.
                       nullable: true
@@ -4995,8 +5417,14 @@ spec:
                       required:
                       - key
                       type: object
+                    source:
+                      description: Typed event or observed-read source (mutually exclusive with `subject`).
+                      nullable: true
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     subject:
-                      description: NATS subject to listen on.
+                      description: NATS subject shorthand (mutually exclusive with `source`).
+                      nullable: true
                       type: string
                     swarm:
                       description: Route matching events into a standing or keyed runtime swarm (SPEC-0005 Stage 2).
@@ -5019,7 +5447,6 @@ spec:
                       type: object
                   required:
                   - operation
-                  - subject
                   type: object
                 type: array
               trust:

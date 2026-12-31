@@ -35,5 +35,6 @@ pub mod swarm;
 pub mod task;
 pub mod tool_files;
 pub mod tool_policy;
+pub mod trigger_source;
 pub mod workload;
 pub use workload::{Workload, WorkloadKind};

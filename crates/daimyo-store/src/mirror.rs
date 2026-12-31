@@ -122,6 +122,12 @@ pub async fn delete(
             )
             .execute(&mut *conn)
             .await?;
+            let _ = crate::event_subscriptions::delete_by_controller_owner(
+                &mut *conn,
+                org_id,
+                &format!("controller:agent:{name}"),
+            )
+            .await?;
             sqlx::query!(
                 "DELETE FROM agent_endpoints WHERE org_id = $1 AND agent = $2",
                 org_id,
@@ -170,6 +176,12 @@ pub async fn delete(
                 name
             )
             .execute(&mut *conn)
+            .await?;
+            let _ = crate::event_subscriptions::delete_by_controller_owner(
+                &mut *conn,
+                org_id,
+                &format!("controller:workflow:{name}"),
+            )
             .await?;
             sqlx::query!(
                 "DELETE FROM workflows WHERE org_id = $1 AND name = $2 AND origin = $3",

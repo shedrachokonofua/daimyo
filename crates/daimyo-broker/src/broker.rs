@@ -2125,6 +2125,7 @@ mod tests {
             name: name.to_owned(),
             policy: ToolPolicy::Ask,
             when: None,
+            read_only: false,
         }
     }
 

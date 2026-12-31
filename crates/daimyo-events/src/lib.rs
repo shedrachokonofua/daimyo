@@ -23,4 +23,8 @@ pub use nats::{
 };
 pub use outbox::{OutboxPublisher, PublishObserver, publish_batch};
 pub use session_log::SessionLogPump;
-pub use stream::{task_event_stream, workflow_event_stream, workflow_state_is_terminal};
+pub use stream::{
+    RetainedMachinePage, RetainedStreamEvent, read_machines_after, read_stream_after,
+    stream_bounds, task_event_stream, tasks_stream_bounds, workflow_event_stream,
+    workflow_state_is_terminal,
+};
