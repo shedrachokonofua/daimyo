@@ -49,7 +49,10 @@ use sqlx::PgConnection;
 
 use crate::session::{TurnView, load_row, unavailable};
 
-pub(crate) use attach::{attach, attach_swarm, close_host, held, instance_of, instance_of_host};
+pub(crate) use attach::{
+    CloseError, attach, attach_swarm, close_host, close_host_store, held, instance_of,
+    instance_of_host,
+};
 pub(crate) use delivery::{deliver, deliver_message};
 pub(crate) use pump::pump;
 pub use reconcile::{run, tick};

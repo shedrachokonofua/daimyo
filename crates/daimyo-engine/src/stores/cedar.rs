@@ -629,15 +629,21 @@ pub async fn require_all(
 
 /// Revokes one grant.
 pub async fn revoke_grant(conn: &mut PgConnection, id: &str, revision: i64) -> Result<(), Problem> {
+    revoke_grant_checked(conn, id, revision)
+        .await
+        .map_err(|e| logged("revoke_grant", e))
+}
+
+async fn revoke_grant_checked(
+    conn: &mut PgConnection,
+    id: &str,
+    revision: i64,
+) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT cedar.revoke($1::uuid, $2)")
         .bind(id)
         .bind(revision)
         .execute(conn)
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err, "pg_cedar revoke");
-            Problem::new(ProblemKind::Unavailable).with_detail("the database kept the grant")
-        })?;
+        .await?;
     Ok(())
 }
 
@@ -648,6 +654,17 @@ pub async fn revoke_store(
     store: &str,
     recipient: Option<&str>,
 ) -> Result<(), Problem> {
+    revoke_store_checked(conn, org, store, recipient)
+        .await
+        .map_err(|e| logged("revoke_store", e))
+}
+
+pub(crate) async fn revoke_store_checked(
+    conn: &mut PgConnection,
+    org: &str,
+    store: &str,
+    recipient: Option<&str>,
+) -> Result<(), sqlx::Error> {
     let grants: Vec<(String, i64)> = sqlx::query_as(
         "DELETE FROM cedar_grants WHERE org_id = $1 AND store = $2 \
          AND ($3::text IS NULL OR recipient = $3) RETURNING grant_id, revision",
@@ -656,10 +673,9 @@ pub async fn revoke_store(
     .bind(store)
     .bind(recipient)
     .fetch_all(&mut *conn)
-    .await
-    .map_err(|err| logged("revoke grants", err))?;
+    .await?;
     for (id, revision) in grants {
-        revoke_grant(conn, &id, revision).await?;
+        revoke_grant_checked(conn, &id, revision).await?;
     }
     Ok(())
 }

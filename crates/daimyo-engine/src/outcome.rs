@@ -643,14 +643,11 @@ pub(crate) async fn store_feedback(
     deps: &EngineDeps,
     task: &TaskId,
     feedback: &Value,
-) -> Result<(), String> {
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| err.to_string())?;
+) -> daimyo_store::Result<()> {
+    let mut tx = deps.store.engine_tx().await?;
     store_feedback_in(&mut tx, task, feedback).await?;
-    tx.commit().await.map_err(|err| err.to_string())
+    tx.commit().await?;
+    Ok(())
 }
 
 /// [`store_feedback`] in the caller's transaction.
@@ -658,14 +655,20 @@ pub(crate) async fn store_feedback_in(
     tx: &mut sqlx::PgConnection,
     task: &TaskId,
     feedback: &Value,
-) -> Result<(), String> {
-    let row = tasks::get(&mut *tx, task)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("task {task} disappeared"))?;
+) -> daimyo_store::Result<()> {
+    let row =
+        tasks::get(&mut *tx, task)
+            .await?
+            .ok_or_else(|| daimyo_store::StoreError::NotFound {
+                entity: "task",
+                id: task.to_string(),
+            })?;
     let mut input = row.input.clone();
     input["feedback"] = feedback.clone();
-    let mut resolved = resolved_of(&row).ok_or_else(|| "task has no outcome".to_owned())?;
+    let mut resolved = resolved_of(&row).ok_or_else(|| daimyo_store::StoreError::InvalidValue {
+        entity: "task outcome",
+        value: "missing".to_owned(),
+    })?;
     resolved.iteration += 1;
     // The agent events recorded so far belong to the attempts before this one:
     // a reattach to this attempt's stream skips them (§8.5). The attempt's
@@ -676,11 +679,14 @@ pub(crate) async fn store_feedback_in(
         task,
         daimyo_types::events::TASK_EVENT_V1,
     )
-    .await
-    .map_err(|err| err.to_string())?;
-    resolved.progress_before = u64::try_from(stored).map_err(|err| err.to_string())?;
-    let input = daimyo_store::jsonb::value(&input).map_err(|err| err.to_string())?;
-    let outcome = daimyo_store::jsonb::encode(&resolved).map_err(|err| err.to_string())?;
+    .await?;
+    resolved.progress_before =
+        u64::try_from(stored).map_err(|_| daimyo_store::StoreError::InvalidValue {
+            entity: "task progress count",
+            value: "negative".to_owned(),
+        })?;
+    let input = daimyo_store::jsonb::value(&input)?;
+    let outcome = daimyo_store::jsonb::encode(&resolved)?;
     sqlx::query(
         "UPDATE tasks SET input = $2, outcome = $3, a2a_task_id = NULL, \
          backend_handle = CASE WHEN session_id IS NOT NULL THEN NULL ELSE backend_handle END, updated_at = now() \
@@ -690,8 +696,7 @@ pub(crate) async fn store_feedback_in(
     .bind(&*input)
     .bind(outcome)
     .execute(tx)
-    .await
-    .map_err(|err| err.to_string())?;
+    .await?;
     Ok(())
 }
 

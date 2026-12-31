@@ -122,20 +122,18 @@ impl EngineDeps {
         &self,
         handle: &daimyo_launcher::Handle,
         context: &daimyo_broker::MintContext,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::session::SupError> {
         let revoked_before = {
-            let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+            let mut conn = self.store.engine_conn().await?;
             match &context.workload {
                 daimyo_types::workload::Workload::Task(task_id) => {
                     daimyo_store::grant_state::get_task(&mut conn, task_id)
-                        .await
-                        .map_err(|e| e.to_string())?
+                        .await?
                         .is_none_or(|s| s.grant_revoked_epoch.is_some())
                 }
                 daimyo_types::workload::Workload::Session(session_id) => {
                     daimyo_store::grant_state::get_session(&mut conn, session_id)
-                        .await
-                        .map_err(|e| e.to_string())?
+                        .await?
                         .is_none_or(|s| s.grant_revoked_epoch.is_some())
                 }
             }
@@ -152,11 +150,10 @@ impl EngineDeps {
             return Ok(());
         }
         let policies = {
-            let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+            let mut conn = self.store.engine_conn().await?;
             self.broker
                 .tool_policies(&mut conn, context, &file.grants)
-                .await
-                .map_err(|e| e.to_string())?
+                .await?
         };
         if file.tool_policies != policies {
             file.tool_policies = policies;
@@ -167,33 +164,29 @@ impl EngineDeps {
             // Post-install check under transaction-scoped `FOR UPDATE` row lock:
             // if `:revoke-grants` committed concurrently, re-fence immediately.
             let revoked_after = {
-                let mut tx = self.store.engine_tx().await.map_err(|e| e.to_string())?;
+                let mut tx = self.store.engine_tx().await?;
                 let revoked = match &context.workload {
                     daimyo_types::workload::Workload::Task(id) => {
                         let r = daimyo_store::grant_state::get_task_for_update(&mut tx, id)
-                            .await
-                            .map_err(|e| e.to_string())?
+                            .await?
                             .is_none_or(|s| s.grant_revoked_epoch.is_some());
                         if !r {
-                            let _ =
-                                daimyo_store::grant_state::bump_task_grant_epoch(&mut tx, id).await;
+                            daimyo_store::grant_state::bump_task_grant_epoch(&mut tx, id).await?;
                         }
                         r
                     }
                     daimyo_types::workload::Workload::Session(id) => {
                         let r = daimyo_store::grant_state::get_session_for_update(&mut tx, id)
-                            .await
-                            .map_err(|e| e.to_string())?
+                            .await?
                             .is_none_or(|s| s.grant_revoked_epoch.is_some());
                         if !r {
-                            let _ =
-                                daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, id)
-                                    .await;
+                            daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, id)
+                                .await?;
                         }
                         r
                     }
                 };
-                let _ = tx.commit().await;
+                tx.commit().await?;
                 revoked
             };
             if revoked_after {
@@ -202,16 +195,14 @@ impl EngineDeps {
                 if matches!(
                     res,
                     Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
-                ) && let Ok(mut conn) = self.store.engine_conn().await
-                {
+                ) {
+                    let mut conn = self.store.engine_conn().await?;
                     match &context.workload {
                         daimyo_types::workload::Workload::Task(id) => {
-                            let _ =
-                                daimyo_store::grant_state::mark_task_drained(&mut conn, id).await;
+                            daimyo_store::grant_state::mark_task_drained(&mut conn, id).await?;
                         }
                         daimyo_types::workload::Workload::Session(id) => {
-                            let _ = daimyo_store::grant_state::mark_session_drained(&mut conn, id)
-                                .await;
+                            daimyo_store::grant_state::mark_session_drained(&mut conn, id).await?;
                         }
                     }
                 }

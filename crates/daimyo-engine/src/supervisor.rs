@@ -1525,7 +1525,7 @@ impl Supervisor {
                 let mut tx = self.claimed_tx().await?;
                 crate::outcome::store_feedback_in(&mut tx, &task, feedback)
                     .await
-                    .map_err(StepError::Failed)?;
+                    .map_err(|err| StepError::Failed(err.to_string()))?;
                 tx.commit()
                     .await
                     .map_err(|err| StepError::Failed(err.to_string()))?;

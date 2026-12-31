@@ -1549,7 +1549,7 @@ async fn a_turn_whose_output_holds_nul_succeeds_with_one_row_per_event() {
 }
 
 #[tokio::test]
-async fn a_turn_whose_output_has_colliding_keys_retries_without_logging_the_sentinel() {
+async fn a_turn_whose_output_has_colliding_keys_fails_once_without_logging_the_sentinel() {
     let log = CaptureLog::default();
     let writer = log.clone();
     let _guard = tracing::subscriber::set_default(
@@ -1560,7 +1560,8 @@ async fn a_turn_whose_output_has_colliding_keys_retries_without_logging_the_sent
             .finish(),
     );
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
-    let deps = deps_with(&harness, RecordingBackend::new(), false).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), false).await;
     let created = Sessions::new(deps.clone())
         .create(
             &harness.principal(),
@@ -1569,32 +1570,34 @@ async fn a_turn_whose_output_has_colliding_keys_retries_without_logging_the_sent
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    let retries = log.wait_for("session supervision failed, retrying").await;
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     shutdown.cancel();
     engine.await.expect("stops");
 
-    assert!(
-        !retries.is_empty(),
-        "expected retry warning: {:?}",
-        log.lines()
+    let turn = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(turn.state, TaskState::Failed, "{turn:?}");
+    assert_eq!(turn.failure_reason, Some(FailureReason::AgentError));
+    assert_eq!(
+        turn.failure_message.as_deref(),
+        Some("replacing NUL characters made two object keys collide")
     );
-    assert!(
-        retries
-            .iter()
-            .any(|line| line.contains("replacing NUL characters made two object keys collide")),
-        "{retries:?}"
+    assert_eq!(
+        backend.messages().len(),
+        1,
+        "colliding turn must be delivered once and never retried"
     );
     for line in log.lines() {
         assert!(!line.contains("sentinel-key-7f3a"), "{line}");
+        assert!(
+            !line.contains("session supervision failed, retrying"),
+            "unexpected retry warning: {line}"
+        );
     }
 
-    let turns = harness.turns(&created.id).await;
-    let turn = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
-    assert!(
-        !turn.state.is_terminal(),
-        "collision must keep existing retry policy, got {:?}",
-        turn.state
-    );
     let task = turn.task_id().unwrap();
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let rows = daimyo_store::task_events::list_after(&mut conn, &task, None, 100)
@@ -4159,6 +4162,14 @@ fn task_of(handle: &Handle) -> Result<String, LaunchError> {
 struct DyingBackend {
     inner: Arc<RecordingBackend>,
     forwarders: std::sync::Mutex<HashMap<String, Forwarded>>,
+    held_locate: std::sync::Mutex<Option<HeldLocate>>,
+}
+
+/// The next `locate` reports that it was asked, waits for the test, and then
+/// answers that the pod is gone.
+struct HeldLocate {
+    asked: tokio::sync::oneshot::Sender<()>,
+    answer: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// One forwarded pod: its URL, its copied connections, and the accept loop
@@ -4174,7 +4185,21 @@ impl DyingBackend {
         Arc::new(Self {
             inner: RecordingBackend::new(),
             forwarders: std::sync::Mutex::new(HashMap::new()),
+            held_locate: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Returns the signal that `locate` was asked and the one that answers it.
+    fn hold_next_locate(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (asked, was_asked) = tokio::sync::oneshot::channel();
+        let (answer_it, answer) = tokio::sync::oneshot::channel();
+        *self.held_locate.lock().expect("fake backend lock") = Some(HeldLocate { asked, answer });
+        (was_asked, answer_it)
     }
 }
 
@@ -4205,6 +4230,12 @@ impl Backend for DyingBackend {
     }
 
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        let held = self.held_locate.lock().expect("fake backend lock").take();
+        if let Some(held) = held {
+            let _ = held.asked.send(());
+            let _ = held.answer.await;
+            return Ok(None);
+        }
         Ok(self
             .forwarders
             .lock()
@@ -18742,6 +18773,898 @@ async fn waiting_idle_molecule_session_stays_pinned_when_unsafe_to_release() {
     engine.await.expect("stops");
 }
 
+async fn session_event_rows(owner_url: &str, session: &SessionId) -> Vec<Value> {
+    let mut owner = PgConnection::connect(owner_url)
+        .await
+        .expect("owner connect");
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT event FROM session_events WHERE session_id = $1 ORDER BY sequence ASC",
+    )
+    .bind(session.as_str())
+    .fetch_all(&mut owner)
+    .await
+    .expect("read session_events");
+    owner.close().await.expect("close owner");
+    rows
+}
+
+async fn task_event_rows(
+    owner_url: &str,
+    task: &TaskId,
+) -> Vec<daimyo_store::task_events::EventRow> {
+    let mut owner = PgConnection::connect(owner_url)
+        .await
+        .expect("owner connect");
+    let rows = daimyo_store::task_events::list_after(&mut owner, task, None, 200)
+        .await
+        .expect("read task_events");
+    owner.close().await.expect("close owner");
+    rows
+}
+
+fn assert_sentinel_absent(
+    sentinel: &str,
+    failure_message: Option<&str>,
+    task_events: &[daimyo_store::task_events::EventRow],
+    session_events: &[Value],
+    logs: &[String],
+) {
+    if let Some(msg) = failure_message {
+        assert!(
+            !msg.contains(sentinel),
+            "sentinel in failure_message: {msg}"
+        );
+    }
+    for row in task_events {
+        let serialized = serde_json::to_string(&row.event).expect("serialize task event");
+        assert!(
+            !serialized.contains(sentinel),
+            "sentinel in task_events: {serialized}"
+        );
+    }
+    for ev in session_events {
+        let serialized = serde_json::to_string(ev).expect("serialize session event");
+        assert!(
+            !serialized.contains(sentinel),
+            "sentinel in session_events: {serialized}"
+        );
+    }
+    for line in logs {
+        assert!(!line.contains(sentinel), "sentinel in log line: {line}");
+    }
+}
+
+#[tokio::test]
+async fn class_22_error_on_progress_event_fails_turn_once_without_leaking_sentinel() {
+    assert_turn_write_rejected("BEFORE INSERT ON task_events FOR EACH ROW WHEN (NEW.event->>'type' = 'daimyo.task.event.v1')").await;
+}
+
+#[tokio::test]
+async fn class_22_error_on_agent_id_record_fails_only_the_identified_turn() {
+    assert_turn_write_rejected("BEFORE UPDATE OF a2a_task_id ON tasks FOR EACH ROW WHEN (OLD.a2a_task_id IS NULL AND NEW.a2a_task_id IS NOT NULL)").await;
+}
+
+async fn assert_turn_write_rejected(trigger: &str) {
+    let sentinel = "sentinel-progress-22p05-9a1c";
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"turn": 1}))),
+        )
+        .await
+        .expect("session created with turn 1");
+    let turn1_id = TaskId::new(harness.turns(&created.id).await[0].id.clone()).expect("turn1 id");
+    let turn2 = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"turn": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued");
+    let turn2_id = turn2.task.id.clone();
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fail_turn1_progress_22p05() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF COALESCE(to_jsonb(NEW)->>'task_id', to_jsonb(NEW)->>'id') = '{t1}' THEN \
+                 RAISE EXCEPTION 'rejected data {sentinel}' USING ERRCODE = '22P05'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_fail_turn1_progress_22p05 \
+         {trigger} EXECUTE FUNCTION fail_turn1_progress_22p05();",
+        t1 = turn1_id.as_str(),
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install progress 22P05 trigger");
+    owner.close().await.expect("close owner");
+
+    let (engine, shutdown) = start(deps.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (final_t1, final_t2) = loop {
+        let mut conn = deps.store.engine_conn().await.expect("engine conn");
+        let t1 = daimyo_store::tasks::get(&mut conn, &turn1_id)
+            .await
+            .expect("get t1")
+            .expect("t1 exists");
+        let t2 = daimyo_store::tasks::get(&mut conn, &turn2_id)
+            .await
+            .expect("get t2")
+            .expect("t2 exists");
+        if t1.state.is_terminal() && t2.state.is_terminal() {
+            break (t1, t2);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn stayed open instead of failing on 22P05 progress error; t1={:?} t2={:?}",
+            t1.state,
+            t2.state
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    shutdown.cancel();
+    let _ = engine.await;
+
+    assert_eq!(final_t1.state, TaskState::Failed);
+    assert_eq!(final_t1.failure_reason, Some(FailureReason::AgentError));
+    assert_eq!(
+        final_t1.failure_message.as_deref(),
+        Some("the database rejected session data (SQLSTATE 22P05)")
+    );
+    assert_eq!(
+        final_t2.state,
+        TaskState::Succeeded,
+        "{:?}",
+        final_t2.failure_message
+    );
+    assert_eq!(
+        final_t2
+            .result
+            .as_ref()
+            .and_then(|v| v["echo"]["turn"].as_i64()),
+        Some(2)
+    );
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+
+    let delivered = backend.messages();
+    let t1_deliveries = delivered
+        .iter()
+        .filter(|m| m.input["turn"] == json!(1))
+        .count();
+    assert_eq!(
+        t1_deliveries, 1,
+        "turn 1 must be delivered once: {delivered:?}"
+    );
+
+    let t1_events = task_event_rows(&harness.owner_url, &turn1_id).await;
+    let t2_events = task_event_rows(&harness.owner_url, &turn2_id).await;
+    let sess_events = session_event_rows(&harness.owner_url, &created.id).await;
+    let failed_events = t1_events
+        .iter()
+        .filter(|r| {
+            r.event.r#type == "daimyo.task.state.v1" && r.event.data["state"] == json!("failed")
+        })
+        .count();
+    assert_eq!(failed_events, 1, "turn 1 must emit Failed exactly once");
+    assert_sentinel_absent(
+        sentinel,
+        final_t1.failure_message.as_deref(),
+        &t1_events,
+        &sess_events,
+        &log.lines(),
+    );
+    assert_sentinel_absent(sentinel, None, &t2_events, &[], &[]);
+}
+
+#[tokio::test]
+async fn class_22_error_on_final_result_fails_turn_once_without_leaking_sentinel() {
+    let sentinel = "sentinel-result-22p05-4b7d";
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"turn": 1}))),
+        )
+        .await
+        .expect("session created with turn 1");
+    let turn1_id = TaskId::new(harness.turns(&created.id).await[0].id.clone()).expect("turn1 id");
+    let turn2 = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"turn": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued");
+    let turn2_id = turn2.task.id.clone();
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fail_turn1_result_22p05() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.task_id = '{t1}' AND NEW.event->>'type' = 'daimyo.task.state.v1' \
+                AND NEW.event->'data'->>'state' = 'succeeded' THEN \
+                 RAISE EXCEPTION 'rejected result {sentinel}' USING ERRCODE = '22P05'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_fail_turn1_result_22p05 \
+         BEFORE INSERT ON task_events \
+         FOR EACH ROW EXECUTE FUNCTION fail_turn1_result_22p05();",
+        t1 = turn1_id.as_str(),
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install result 22P05 trigger");
+    owner.close().await.expect("close owner");
+
+    let (engine, shutdown) = start(deps.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (final_t1, final_t2) = loop {
+        let mut conn = deps.store.engine_conn().await.expect("engine conn");
+        let t1 = daimyo_store::tasks::get(&mut conn, &turn1_id)
+            .await
+            .expect("get t1")
+            .expect("t1 exists");
+        let t2 = daimyo_store::tasks::get(&mut conn, &turn2_id)
+            .await
+            .expect("get t2")
+            .expect("t2 exists");
+        if t1.state.is_terminal() && t2.state.is_terminal() {
+            break (t1, t2);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn stayed open instead of failing on 22P05 final result error; t1={:?} t2={:?}",
+            t1.state,
+            t2.state
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    shutdown.cancel();
+    let _ = engine.await;
+
+    assert_eq!(final_t1.state, TaskState::Failed);
+    assert_eq!(final_t1.failure_reason, Some(FailureReason::AgentError));
+    assert!(
+        final_t1.result.is_none(),
+        "rejected result must not be persisted on failure record: {:?}",
+        final_t1.result
+    );
+    assert_eq!(
+        final_t1.failure_message.as_deref(),
+        Some("the database rejected session data (SQLSTATE 22P05)")
+    );
+    assert_eq!(
+        final_t2.state,
+        TaskState::Succeeded,
+        "{:?}",
+        final_t2.failure_message
+    );
+    assert_eq!(
+        final_t2
+            .result
+            .as_ref()
+            .and_then(|v| v["echo"]["turn"].as_i64()),
+        Some(2)
+    );
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+
+    let delivered = backend.messages();
+    let t1_deliveries = delivered
+        .iter()
+        .filter(|m| m.input["turn"] == json!(1))
+        .count();
+    assert_eq!(
+        t1_deliveries, 1,
+        "turn 1 must be delivered once: {delivered:?}"
+    );
+
+    let t1_events = task_event_rows(&harness.owner_url, &turn1_id).await;
+    let t2_events = task_event_rows(&harness.owner_url, &turn2_id).await;
+    let sess_events = session_event_rows(&harness.owner_url, &created.id).await;
+    let failed_events = t1_events
+        .iter()
+        .filter(|r| {
+            r.event.r#type == "daimyo.task.state.v1" && r.event.data["state"] == json!("failed")
+        })
+        .count();
+    assert_eq!(failed_events, 1, "turn 1 must emit Failed exactly once");
+    assert_sentinel_absent(
+        sentinel,
+        final_t1.failure_message.as_deref(),
+        &t1_events,
+        &sess_events,
+        &log.lines(),
+    );
+    assert_sentinel_absent(sentinel, None, &t2_events, &[], &[]);
+}
+
+#[tokio::test]
+async fn transient_error_recording_failed_turn_retries_only_that_turn_and_preserves_queued_turns() {
+    let sentinel = "sentinel-record-retry-22p05";
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"turn": 1}))),
+        )
+        .await
+        .expect("session created with turn 1");
+    let turn1_id = TaskId::new(harness.turns(&created.id).await[0].id.clone()).expect("turn1 id");
+    let turn2 = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"turn": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued");
+    let turn2_id = turn2.task.id.clone();
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE turn1_fail_attempts START 1; \
+         CREATE FUNCTION trigger_turn1_22p05_then_transient() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.task_id = '{t1}' AND NEW.event->>'type' = 'daimyo.task.event.v1' THEN \
+                 RAISE EXCEPTION 'rejected data {sentinel}' USING ERRCODE = '22P05'; \
+             END IF; \
+             IF NEW.task_id = '{t1}' AND NEW.event->>'type' = 'daimyo.task.state.v1' \
+                AND NEW.event->'data'->>'state' = 'failed' THEN \
+                 IF nextval('turn1_fail_attempts') = 1 THEN \
+                     RAISE EXCEPTION 'simulated transient failure recording failed turn' \
+                         USING ERRCODE = '55P03'; \
+                 END IF; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_turn1_22p05_then_transient \
+         BEFORE INSERT ON task_events \
+         FOR EACH ROW EXECUTE FUNCTION trigger_turn1_22p05_then_transient();",
+        t1 = turn1_id.as_str(),
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install turn1 trigger");
+    owner.close().await.expect("close owner");
+
+    let (engine, shutdown) = start(deps.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (final_t1, final_t2) = loop {
+        let mut conn = deps.store.engine_conn().await.expect("engine conn");
+        let t1 = daimyo_store::tasks::get(&mut conn, &turn1_id)
+            .await
+            .expect("get t1")
+            .expect("t1 exists");
+        let t2 = daimyo_store::tasks::get(&mut conn, &turn2_id)
+            .await
+            .expect("get t2")
+            .expect("t2 exists");
+        if t1.state.is_terminal() && t2.state.is_terminal() {
+            break (t1, t2);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turns never finished; t1={:?} t2={:?}",
+            t1.state,
+            t2.state
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    shutdown.cancel();
+    let _ = engine.await;
+
+    assert_eq!(final_t1.state, TaskState::Failed);
+    assert_eq!(
+        final_t1.failure_message.as_deref(),
+        Some("the database rejected session data (SQLSTATE 22P05)")
+    );
+    assert_eq!(
+        final_t2.state,
+        TaskState::Succeeded,
+        "unrelated queued turn 2 must succeed: {:?}",
+        final_t2.failure_message
+    );
+    assert_eq!(
+        final_t2
+            .result
+            .as_ref()
+            .and_then(|v| v["echo"]["turn"].as_i64()),
+        Some(2)
+    );
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM turn1_fail_attempts")
+        .fetch_one(&mut owner)
+        .await
+        .expect("read sequence last_value");
+    owner.close().await.expect("close owner");
+    assert_eq!(attempts, 2);
+
+    let delivered = backend.messages();
+    let t1_deliveries = delivered
+        .iter()
+        .filter(|m| m.input["turn"] == json!(1))
+        .count();
+    assert_eq!(
+        t1_deliveries, 1,
+        "turn 1 must be delivered once: {delivered:?}"
+    );
+
+    let t1_events = task_event_rows(&harness.owner_url, &turn1_id).await;
+    let sess_events = session_event_rows(&harness.owner_url, &created.id).await;
+    assert_sentinel_absent(
+        sentinel,
+        final_t1.failure_message.as_deref(),
+        &t1_events,
+        &sess_events,
+        &log.lines(),
+    );
+}
+
+struct PvcRecordingBackend {
+    inner: FakeBackend,
+    seen: Arc<std::sync::Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+    finishes: std::sync::atomic::AtomicUsize,
+    deleted_pvcs: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl PvcRecordingBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: FakeBackend::new().with_workspace_pvcs(),
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+            finishes: std::sync::atomic::AtomicUsize::new(0),
+            deleted_pvcs: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn messages(&self) -> Vec<daimyo_types::contract::TaskMessage> {
+        self.seen.lock().expect("lock").clone()
+    }
+
+    fn finishes(&self) -> usize {
+        self.finishes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn deleted_pvcs(&self) -> Vec<(String, String)> {
+        self.deleted_pvcs.lock().expect("lock").clone()
+    }
+}
+
+#[async_trait]
+impl Backend for PvcRecordingBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let (agent, _seen) = agent::ScriptedAgent::spawn_recording(self.seen.clone()).await;
+        let (handle, _url) = self.inner.start(spec).await?;
+        Ok((handle, agent.url().clone()))
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.finishes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+    fn supports_workspace_pvc(&self) -> bool {
+        self.inner.supports_workspace_pvc()
+    }
+    async fn ensure_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &daimyo_launcher::LaunchTarget,
+        pvc: &str,
+        storage_class: &str,
+        size: &str,
+        from_snapshot: Option<&str>,
+    ) -> Result<(), LaunchError> {
+        self.inner
+            .ensure_workspace_pvc(namespace, target, pvc, storage_class, size, from_snapshot)
+            .await
+    }
+    async fn delete_workspace_pvc(&self, namespace: &str, pvc: &str) -> Result<(), LaunchError> {
+        self.deleted_pvcs
+            .lock()
+            .expect("lock")
+            .push((namespace.to_owned(), pvc.to_owned()));
+        self.inner.delete_workspace_pvc(namespace, pvc).await
+    }
+}
+
+#[tokio::test]
+async fn data_error_close_rollback_preserves_pod_and_pvc_until_close_commits() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = PvcRecordingBackend::new();
+    let mut cfg = harness.deps.cfg.clone();
+    cfg.replica_id = format!("replica-close-{}", ulid::Ulid::generate());
+    cfg.workspace_pvc = Some(daimyo_engine::WorkspacePvcConfig {
+        storage_class: "ceph-rbd".to_owned(),
+        snapshot_class: "ceph-rbd-snapshot".to_owned(),
+        default_size: "20Gi".to_owned(),
+        pvc_grace: Duration::from_secs(300),
+        compaction_interval: Duration::from_secs(60),
+    });
+    let deps = Arc::new(EngineDeps {
+        store: harness.deps.store.share(),
+        live: harness.deps.live.clone(),
+        backend: backend.clone(),
+        broker: harness.deps.broker.clone(),
+        archive: None,
+        metrics: Metrics::new(),
+        a2a_http: reqwest::Client::new(),
+        authz: harness.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+        search: harness.deps.search.clone(),
+    });
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(
+        "CREATE TABLE close_gate (allow_close boolean NOT NULL); \
+         INSERT INTO close_gate VALUES (false); \
+         CREATE SEQUENCE close_attempts START 1; \
+         CREATE FUNCTION fail_turn_and_gate_close() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.event->>'type' = 'daimyo.task.event.v1' \
+                OR (NEW.event->>'type' = 'daimyo.task.state.v1' \
+                    AND NEW.event->'data'->>'state' = 'failed') THEN \
+                 RAISE EXCEPTION 'rejected data' USING ERRCODE = '22P05'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_fail_turn_and_gate_close \
+         BEFORE INSERT ON task_events \
+         FOR EACH ROW EXECUTE FUNCTION fail_turn_and_gate_close(); \
+         CREATE FUNCTION gate_session_close() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.event->>'type' = 'daimyo.session.v1' \
+                AND NEW.event->'data'->>'state' = 'closed' THEN \
+                 PERFORM nextval('close_attempts'); \
+                 IF NOT (SELECT allow_close FROM close_gate LIMIT 1) THEN \
+                     RAISE EXCEPTION 'temporary close rollback' USING ERRCODE = '55P03'; \
+                 END IF; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_gate_session_close \
+         BEFORE INSERT ON session_events \
+         FOR EACH ROW EXECUTE FUNCTION gate_session_close();",
+    )
+    .execute(&mut owner)
+    .await
+    .expect("install triggers");
+
+    let sessions = Sessions::new(deps.clone());
+    let (engine_task, shutdown) = start(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"hello": "pvc"}))),
+        )
+        .await
+        .expect("session created");
+
+    // Wait until close rolled back and retried at least once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM close_attempts",
+        )
+        .fetch_one(&mut owner)
+        .await
+        .expect("read close_attempts");
+        if attempts >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "close transaction did not retry; attempts={attempts}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, SessionState::Hot);
+    assert!(row.pod_handle.is_some());
+    assert!(row.workspace_pvc.is_some());
+    assert_eq!(
+        backend.finishes(),
+        0,
+        "pod must remain while close rolls back"
+    );
+    assert!(
+        backend.deleted_pvcs().is_empty(),
+        "PVC must remain while close rolls back"
+    );
+    assert!(!backend.inner.workspace_pvcs().is_empty());
+
+    // Remove the close fault and verify the retried close commits and releases resources.
+    sqlx::query("UPDATE close_gate SET allow_close = true")
+        .execute(&mut owner)
+        .await
+        .expect("open close gate");
+    owner.close().await.expect("close owner");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = harness.row(&created.id).await;
+        if row.state == SessionState::Closed
+            && backend.finishes() == 1
+            && backend.deleted_pvcs().len() == 1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "close or cleanup did not finish; state={:?} finishes={} deleted={:?}",
+            row.state,
+            backend.finishes(),
+            backend.deleted_pvcs()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        backend.messages().len(),
+        1,
+        "turn must not be redelivered while retrying close"
+    );
+
+    shutdown.cancel();
+    let _ = engine_task.await;
+}
+
+#[tokio::test]
+async fn data_error_without_identified_turn_closes_session_and_prevents_reclaim() {
+    let sentinel = "sentinel-no-turn-22p05";
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), false).await;
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fail_pod_handle_22p05() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.pod_handle IS DISTINCT FROM OLD.pod_handle AND NEW.pod_handle IS NOT NULL THEN \
+                 RAISE EXCEPTION 'rejected pod handle {sentinel}' USING ERRCODE = '22P05'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_fail_pod_handle_22p05 \
+         BEFORE UPDATE ON sessions \
+         FOR EACH ROW EXECUTE FUNCTION fail_pod_handle_22p05();",
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install pod_handle trigger");
+    owner.close().await.expect("close owner");
+
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("session created with no turns");
+    let (engine, shutdown) = start(deps);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = harness.row(&created.id).await;
+        if row.state == SessionState::Closed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not close on unidentified-turn 22P05; state={:?}",
+            row.state
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Confirm supervision does not reclaim the closed session.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.state, SessionState::Closed);
+    assert_eq!(row.lease_owner, None);
+    assert!(backend.messages().is_empty());
+
+    let sess_events = session_event_rows(&harness.owner_url, &created.id).await;
+    let closed_reason = sess_events
+        .iter()
+        .find(|ev| ev["type"] == "daimyo.session.v1" && ev["data"]["state"] == "closed")
+        .and_then(|ev| ev["data"]["reason"].as_str())
+        .expect("closed event must record reason");
+    assert_eq!(
+        closed_reason,
+        "the database rejected session data (SQLSTATE 22P05)"
+    );
+    assert_sentinel_absent(sentinel, None, &[], &sess_events, &log.lines());
+
+    shutdown.cancel();
+    let _ = engine.await;
+}
+
+#[tokio::test]
+async fn temporary_db_error_without_data_error_retries_and_succeeds() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let agent = agent::ScriptedAgent::spawn().await;
+    let backend = Arc::new(BlockingBackend {
+        url: agent.url().clone(),
+    });
+    let deps = deps_with(&harness, backend, false).await;
+    let created = Sessions::new(deps.clone())
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"turn": 1}))),
+        )
+        .await
+        .expect("session created");
+    let turn1_id = TaskId::new(harness.turns(&created.id).await[0].id.clone()).expect("turn1 id");
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE temp_progress_attempts START 1; \
+         CREATE FUNCTION fail_once_55p03() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.task_id = '{t1}' AND NEW.event->>'type' = 'daimyo.task.event.v1' THEN \
+                 IF nextval('temp_progress_attempts') = 1 THEN \
+                     RAISE EXCEPTION 'temporary lock error' USING ERRCODE = '55P03'; \
+                 END IF; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_fail_once_55p03 \
+         BEFORE INSERT ON task_events \
+         FOR EACH ROW EXECUTE FUNCTION fail_once_55p03();",
+        t1 = turn1_id.as_str(),
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install 55P03 trigger");
+    owner.close().await.expect("close owner");
+
+    let (engine, shutdown) = start(deps.clone());
+    let turns = until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+    shutdown.cancel();
+    let _ = engine.await;
+
+    let turn = turns.iter().find(|t| t.id == turn1_id.as_str()).unwrap();
+    assert_eq!(
+        turn.state,
+        TaskState::Succeeded,
+        "temporary DB error without prior data error must retry and succeed: {:?}",
+        turn.failure_message
+    );
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM temp_progress_attempts")
+        .fetch_one(&mut owner)
+        .await
+        .expect("read sequence");
+    owner.close().await.expect("close owner");
+    assert_eq!(attempts, 2, "must hit temporary error once and retry");
+}
+
 #[tokio::test]
 async fn direct_session_keeps_compiled_machine_and_ceiling_when_newer_settings_are_rejected() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
@@ -19051,5 +19974,441 @@ async fn direct_session_does_not_attach_uncompiled_machine_from_mutable_settings
         harness.turns(&created.id).await.len(),
         1,
         "session without a machine still queues its first turn normally"
+    );
+}
+
+/// A session whose first turn streams one event from an agent that never
+/// stops, with a second turn queued. PostgreSQL rejects that event's write.
+async fn rejected_turn_with_a_stubborn_agent(
+    cancel_grace: Duration,
+) -> (
+    Harness,
+    Arc<DyingBackend>,
+    Arc<EngineDeps>,
+    SessionId,
+    TaskId,
+    TaskId,
+) {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = DyingBackend::new();
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.cancel_grace = cancel_grace;
+        cfg.lease_renew = Duration::from_millis(100);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"turn": 1, "mode": "stubborn"}))),
+        )
+        .await
+        .expect("session created");
+    let first = TaskId::new(harness.turns(&created.id).await[0].id.clone()).expect("turn1 id");
+    let second = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"turn": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued")
+        .task
+        .id;
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE stubborn_rejections; \
+         GRANT USAGE ON SEQUENCE stubborn_rejections TO PUBLIC; \
+         CREATE FUNCTION reject_stubborn_progress() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.task_id = '{t1}' AND NEW.event->>'type' = 'daimyo.task.event.v1' THEN \
+                 PERFORM nextval('stubborn_rejections'); \
+                 RAISE EXCEPTION 'rejected data sentinel-stubborn-22p05' USING ERRCODE = '22P05'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_reject_stubborn_progress BEFORE INSERT ON task_events \
+         FOR EACH ROW EXECUTE FUNCTION reject_stubborn_progress();",
+        t1 = first.as_str(),
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install rejecting trigger");
+    owner.close().await.expect("close owner");
+    (harness, backend, deps, created.id, first, second)
+}
+
+/// Waits until the trigger has rejected the write (a sequence survives the
+/// rollback), then lets the supervisor settle into its wait for the agent.
+async fn wait_for_rejection(harness: &Harness, deps: &EngineDeps, first: &TaskId) {
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !sqlx::query_scalar::<_, bool>("SELECT is_called FROM stubborn_rejections")
+            .fetch_one(&mut owner)
+            .await
+            .expect("read sequence")
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the progress write is rejected");
+    owner.close().await.expect("close owner");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!turn_row(deps, first).await.state.is_terminal());
+}
+
+async fn turn_row(deps: &EngineDeps, id: &TaskId) -> daimyo_store::tasks::TaskRow {
+    let mut conn = deps.store.engine_conn().await.expect("engine conn");
+    daimyo_store::tasks::get(&mut conn, id)
+        .await
+        .expect("get turn")
+        .expect("turn exists")
+}
+
+async fn assert_failed_once_then_next_turn_succeeds(
+    harness: &Harness,
+    backend: &DyingBackend,
+    deps: &EngineDeps,
+    session: &SessionId,
+    first: &TaskId,
+    second: &TaskId,
+) {
+    let (first_row, second_row) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let first_row = turn_row(deps, first).await;
+            let second_row = turn_row(deps, second).await;
+            if first_row.state.is_terminal() && second_row.state.is_terminal() {
+                break (first_row, second_row);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both turns end");
+    assert_eq!(first_row.state, TaskState::Failed);
+    assert_eq!(
+        first_row.failure_message.as_deref(),
+        Some("the database rejected session data (SQLSTATE 22P05)")
+    );
+    assert_eq!(
+        second_row.state,
+        TaskState::Succeeded,
+        "{:?}",
+        second_row.failure_message
+    );
+    assert_eq!(harness.row(session).await.state, SessionState::Hot);
+    let delivered = backend.inner.messages();
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|m| m.input["turn"] == json!(1))
+            .count(),
+        1,
+        "{delivered:?}"
+    );
+    assert_eq!(backend.inner.specs().len(), 2, "turn 2 runs on a new pod");
+}
+
+#[tokio::test]
+async fn rejected_turn_whose_pod_vanished_fails_once_and_the_next_turn_runs() {
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    // A grace far past the test: only the lost pod can end the wait.
+    let (harness, backend, deps, session, first, second) =
+        rejected_turn_with_a_stubborn_agent(Duration::from_secs(3600)).await;
+    let (engine, shutdown) = start(deps.clone());
+
+    wait_for_rejection(&harness, &deps, &first).await;
+    let handle = harness.row(&session).await.pod_handle.expect("pod handle");
+    backend.finish(&Handle(handle)).await.expect("pod removed");
+
+    assert_failed_once_then_next_turn_succeeds(
+        &harness, &backend, &deps, &session, &first, &second,
+    )
+    .await;
+    shutdown.cancel();
+    let _ = engine.await;
+    assert!(!log.lines().join("\n").contains("sentinel-stubborn-22p05"));
+}
+
+#[tokio::test]
+async fn rejected_turn_whose_agent_ignores_cancel_loses_its_pod_after_the_grace() {
+    let (harness, backend, deps, session, first, second) =
+        rejected_turn_with_a_stubborn_agent(Duration::from_secs(1)).await;
+    let (engine, shutdown) = start(deps.clone());
+    assert_failed_once_then_next_turn_succeeds(
+        &harness, &backend, &deps, &session, &first, &second,
+    )
+    .await;
+    shutdown.cancel();
+    let _ = engine.await;
+}
+
+/// Waits until the closed session holds neither a lease nor a pod.
+async fn wait_for_release(harness: &Harness, session: &SessionId) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let row = harness.row(session).await;
+            if row.lease_owner.is_none() && row.pod_handle.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the supervisor gives up the lease and the pod");
+}
+
+#[tokio::test]
+async fn closing_a_session_ends_the_wait_for_a_rejected_turns_agent() {
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (harness, backend, deps, session, first, second) =
+        rejected_turn_with_a_stubborn_agent(Duration::from_secs(3600)).await;
+    let (engine, shutdown) = start(deps.clone());
+    wait_for_rejection(&harness, &deps, &first).await;
+
+    Sessions::new(deps.clone())
+        .close(&harness.principal(), &session)
+        .await
+        .expect("closed");
+    wait_for_release(&harness, &session).await;
+    shutdown.cancel();
+    let _ = engine.await;
+
+    assert_eq!(harness.row(&session).await.state, SessionState::Closed);
+    assert!(turn_row(&deps, &first).await.state.is_terminal());
+    assert!(turn_row(&deps, &second).await.state.is_terminal());
+    assert_eq!(backend.inner.messages().len(), 1);
+    assert!(!log.lines().join("\n").contains("sentinel-stubborn-22p05"));
+}
+
+/// A close can also commit after the wait read the session as open, while it
+/// asks the backend about the pod. The failure record then finds nothing to
+/// write, and the supervisor must still give up its lease.
+#[tokio::test]
+async fn a_close_during_the_pod_check_still_releases_the_lease() {
+    let (harness, backend, deps, session, first, _second) =
+        rejected_turn_with_a_stubborn_agent(Duration::from_secs(3600)).await;
+    let (engine, shutdown) = start(deps.clone());
+    wait_for_rejection(&harness, &deps, &first).await;
+
+    let (asked, answer) = backend.hold_next_locate();
+    tokio::time::timeout(Duration::from_secs(30), asked)
+        .await
+        .expect("the wait asks about the pod")
+        .expect("locate was asked");
+    Sessions::new(deps.clone())
+        .close(&harness.principal(), &session)
+        .await
+        .expect("closed");
+    answer.send(()).expect("locate is waiting");
+
+    wait_for_release(&harness, &session).await;
+    shutdown.cancel();
+    let _ = engine.await;
+    assert_eq!(harness.row(&session).await.state, SessionState::Closed);
+}
+
+/// If PostgreSQL rejects a turn inside `ensure_pod` after the old pod was
+/// removed for a revision upgrade, the next queued turn must launch a new pod
+/// instead of being driven to the deleted pod's URL.
+#[tokio::test]
+async fn a_rejected_pod_relaunch_runs_the_next_queued_turn_on_a_new_pod() {
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = DyingBackend::new();
+    let deps = deps_with(&harness, backend.clone(), true).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("session created");
+    let (engine, shutdown) = start(deps.clone());
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+
+    let sentinel = "sentinel-relaunch-22p05";
+    let mut owner = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("owner connect");
+    sqlx::query(
+        "INSERT INTO revisions (org_id, agent, id, content_hash, compiled, ready) \
+         SELECT org_id, agent, 'r-2', 'new-hash', \
+                jsonb_set(compiled, '{image}', '\"registry.example/marrow@sha256:new\"'), ready \
+         FROM revisions WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+    )
+    .bind(ORG)
+    .bind(AGENT)
+    .execute(&mut owner)
+    .await
+    .expect("insert r-2");
+    daimyo_store::endpoints::upsert(&mut owner, ORG, AGENT, "stable", "r-2", None, None)
+        .await
+        .expect("move stable to r-2");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION reject_relaunch_backend_handle() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.session_id = '{session}' AND NEW.state = 'pending' \
+                AND NEW.input->>'n' = '2' \
+                AND NEW.backend_handle IS DISTINCT FROM OLD.backend_handle THEN \
+                 RAISE EXCEPTION 'rejected relaunch {sentinel}' USING ERRCODE = '22P05'; \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         CREATE TRIGGER trg_reject_relaunch_backend_handle BEFORE UPDATE ON tasks \
+         FOR EACH ROW EXECUTE FUNCTION reject_relaunch_backend_handle();",
+        session = created.id.as_str(),
+    )))
+    .execute(&mut owner)
+    .await
+    .expect("install relaunch trigger");
+    owner.close().await.expect("close owner");
+
+    sessions
+        .upgrade(&harness.principal(), &created.id)
+        .await
+        .expect("upgraded");
+    let second = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued")
+        .task
+        .id;
+    let third = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 3}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 3 queued")
+        .task
+        .id;
+
+    let (second_row, third_row) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let second_row = turn_row(&deps, &second).await;
+            let third_row = turn_row(&deps, &third).await;
+            if second_row.state.is_terminal() && third_row.state.is_terminal() {
+                break (second_row, third_row);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both turns end");
+    shutdown.cancel();
+    let _ = engine.await;
+
+    assert_eq!(second_row.state, TaskState::Failed);
+    assert_eq!(
+        second_row.failure_message.as_deref(),
+        Some("the database rejected session data (SQLSTATE 22P05)")
+    );
+    assert_eq!(
+        third_row.state,
+        TaskState::Succeeded,
+        "{:?}",
+        third_row.failure_message
+    );
+    assert_eq!(
+        third_row
+            .result
+            .as_ref()
+            .and_then(|v| v["echo"]["n"].as_i64()),
+        Some(3)
+    );
+    assert_eq!(harness.row(&created.id).await.state, SessionState::Hot);
+    let delivered = backend.inner.messages();
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|m| m.input["n"] == json!(2))
+            .count(),
+        0,
+        "turn 2 failed before delivery: {delivered:?}"
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|m| m.input["n"] == json!(3))
+            .count(),
+        1,
+        "turn 3 must run once: {delivered:?}"
+    );
+    assert_eq!(
+        backend.inner.specs().len(),
+        3,
+        "turn 3 launches a new pod after turn 2's rolled-back launch"
+    );
+
+    let t2_events = task_event_rows(&harness.owner_url, &second).await;
+    let sess_events = session_event_rows(&harness.owner_url, &created.id).await;
+    assert_sentinel_absent(
+        sentinel,
+        second_row.failure_message.as_deref(),
+        &t2_events,
+        &sess_events,
+        &log.lines(),
     );
 }

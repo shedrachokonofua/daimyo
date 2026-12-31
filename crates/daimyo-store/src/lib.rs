@@ -74,6 +74,6 @@ mod error;
 mod lock;
 mod store;
 
-pub use error::{Result, StoreError};
+pub use error::{DataError, Result, StoreError};
 pub use lock::{AdvisoryLockGuard, LOCK_CHECK_EVERY, LockKey};
 pub use store::{Store, StreamCopies, TestDatabase, create_test_database};

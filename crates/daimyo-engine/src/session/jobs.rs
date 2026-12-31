@@ -26,6 +26,7 @@ use sqlx::PgConnection;
 use ulid::Ulid;
 
 use crate::deps::EngineDeps;
+use crate::session::supervise::SupError;
 use crate::session::{
     WARMED_BY_JOB, authorize_session, closed, load_row, not_found, queue_turn_with_hop,
     unavailable, warm,
@@ -615,64 +616,47 @@ pub async fn report(
 /// Jobs of the generation being replaced become `lost` only after the caller
 /// confirms the previous runtime is gone. Passing `lose_previous` false keeps
 /// them: a launch that has not yet proved the old process dead must not.
-pub async fn assign_launch_generation(
+pub(crate) async fn assign_launch_generation(
     conn: &mut PgConnection,
     session: &SessionId,
     lose_previous: bool,
     row: &daimyo_store::sessions::SessionRow,
-) -> Result<String, Problem> {
+) -> Result<String, SupError> {
     let generation = Ulid::generate().to_string();
-    let previous = store::replace_generation(conn, session, &generation)
-        .await
-        .map_err(unavailable)?;
+    let previous = store::replace_generation(conn, session, &generation).await?;
     if lose_previous
         && let Some(previous) = previous
         && previous != generation
     {
-        let lost = store::lost_generation(conn, session, &previous)
-            .await
-            .map_err(unavailable)?;
+        let lost = store::lost_generation(conn, session, &previous).await?;
         for job in lost {
-            super::job_approvals::cancel(conn, &job.id, "session:lost")
-                .await
-                .map_err(unavailable)?;
-            emit_job(conn, row, &job).await?;
+            super::job_approvals::cancel(conn, &job.id, "session:lost").await?;
+            store::append_job_event(conn, row, &job).await?;
         }
     }
     Ok(generation)
 }
 
 /// Adopts the native inventory of the live generation before the next turn.
-pub async fn reconcile(
+pub(crate) async fn reconcile(
     deps: &EngineDeps,
     session: &SessionId,
     url: &url::Url,
-) -> Result<(), String> {
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| err.to_string())?;
-    sessions::lock_state(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?;
-    let Some(generation) = store::generation(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?
-    else {
-        tx.commit().await.map_err(|err| err.to_string())?;
+) -> Result<(), SupError> {
+    let mut tx = deps.store.engine_tx().await?;
+    sessions::lock_state(&mut tx, session).await?;
+    let Some(generation) = store::generation(&mut tx, session).await? else {
+        tx.commit().await?;
         return Ok(());
     };
     let row = sessions::get(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("session {session} is gone"))?;
+        .await?
+        .ok_or_else(|| SupError::Other(format!("session {session} is gone")))?;
     // Capture the known live inventory before the RPC: a job registered
     // after this snapshot is not a disappearance, so only rows known live
     // here (at this revision) may be marked lost against the RPC result.
     let known_live: std::collections::BTreeMap<String, u64> = store::list(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?
+        .await?
         .into_iter()
         .filter(|job| job.generation == generation && job.state.is_live())
         .map(|job| (job.native_id, job.revision))
@@ -696,20 +680,14 @@ pub async fn reconcile(
     )
     .await
     .map_err(|err| {
-        format!(
+        SupError::Other(format!(
             "job inventory handshake failed: {}",
             err.detail.unwrap_or(err.title)
-        )
+        ))
     })?;
-    handshake(&listed)?;
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| err.to_string())?;
-    sessions::lock_state(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?;
+    handshake(&listed).map_err(SupError::Other)?;
+    let mut tx = deps.store.engine_tx().await?;
+    sessions::lock_state(&mut tx, session).await?;
     let live: std::collections::BTreeSet<String> = listed
         .jobs
         .iter()
@@ -720,9 +698,8 @@ pub async fn reconcile(
             continue;
         }
         let mut stamped = job.clone();
-        if let Some(stored) = store::native(&mut tx, session, &generation, &stamped.native_id)
-            .await
-            .map_err(|err| err.to_string())?
+        if let Some(stored) =
+            store::native(&mut tx, session, &generation, &stamped.native_id).await?
         {
             stamped.origin_task = stored.origin_task;
             stamped.origin_turn = stored.origin_turn;
@@ -766,18 +743,12 @@ pub async fn reconcile(
         // A failed adoption report is a failed reconciliation: the stored
         // inventory does not match the runtime, so the turn must not run
         // against it silently.
-        let outcome = store::report(&mut tx, session, &report)
-            .await
-            .map_err(|err| err.to_string())?;
+        let outcome = store::report(&mut tx, session, &report).await?;
         if let ReportOutcome::Applied(snapshot) = outcome {
-            emit_job(&mut tx, &row, &snapshot)
-                .await
-                .map_err(|err| err.detail.unwrap_or(err.title))?;
+            store::append_job_event(&mut tx, &row, &snapshot).await?;
         }
     }
-    let stored = store::list(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?;
+    let stored = store::list(&mut tx, session).await?;
     for job in stored {
         // Only jobs known live before the RPC, still at the captured
         // revision, and absent from the inventory are lost. A registration
@@ -797,40 +768,27 @@ pub async fn reconcile(
                 job: lost,
                 consumed_by: None,
             };
-            let outcome = store::report(&mut tx, session, &report)
-                .await
-                .map_err(|err| err.to_string())?;
+            let outcome = store::report(&mut tx, session, &report).await?;
             if let ReportOutcome::Applied(snapshot) = outcome {
-                emit_job(&mut tx, &row, &snapshot)
-                    .await
-                    .map_err(|err| err.detail.unwrap_or(err.title))?;
+                store::append_job_event(&mut tx, &row, &snapshot).await?;
             }
         }
     }
-    tx.commit().await.map_err(|err| err.to_string())?;
+    tx.commit().await?;
     Ok(())
 }
 
 /// Forwards one pending stop after adoption. A failed call stays pending.
-pub async fn flush_stops(
+pub(crate) async fn flush_stops(
     deps: &EngineDeps,
     session: &SessionId,
     url: &url::Url,
-) -> Result<(), String> {
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| err.to_string())?;
-    let Some(generation) = store::generation(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?
-    else {
+) -> Result<(), SupError> {
+    let mut tx = deps.store.engine_tx().await?;
+    let Some(generation) = store::generation(&mut tx, session).await? else {
         return Ok(());
     };
-    let jobs = store::list(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?;
+    let jobs = store::list(&mut tx, session).await?;
     drop(tx);
     let client = A2aClient::new(deps.a2a_http.clone(), url.clone());
     for job in jobs {
@@ -854,36 +812,33 @@ pub async fn flush_stops(
 }
 
 /// Marks every live job of `generation` lost after the runtime is confirmed gone.
-pub async fn lose_generation(
+pub(crate) async fn lose_generation(
     conn: &mut PgConnection,
     row: &daimyo_store::sessions::SessionRow,
     generation: &str,
-) -> Result<(), String> {
-    let session = row.session_id().map_err(|err| err.to_string())?;
-    let lost = store::lost_generation(conn, &session, generation)
-        .await
-        .map_err(|err| err.to_string())?;
+) -> Result<(), SupError> {
+    let session = row
+        .session_id()
+        .map_err(|err| SupError::Other(err.to_string()))?;
+    let lost = store::lost_generation(conn, &session, generation).await?;
     for job in lost {
         super::job_approvals::cancel(conn, &job.id, "session:lost").await?;
-        emit_job(conn, row, &job)
-            .await
-            .map_err(|err| err.detail.unwrap_or(err.title))?;
+        store::append_job_event(conn, row, &job).await?;
     }
     Ok(())
 }
 
 /// Live jobs or runnable deliveries make the session busy for cooling.
-pub async fn pins_hot(conn: &mut PgConnection, session: &SessionId) -> Result<bool, String> {
-    store::busy(conn, session)
-        .await
-        .map_err(|err| err.to_string())
+pub async fn pins_hot(conn: &mut PgConnection, session: &SessionId) -> daimyo_store::Result<bool> {
+    store::busy(conn, session).await
 }
 
 /// Close and expiry suppress wakes. The caller holds the session lock.
-pub async fn suppress_wakes(conn: &mut PgConnection, session: &SessionId) -> Result<(), String> {
-    store::suppress(conn, session, "session closed")
-        .await
-        .map_err(|err| err.to_string())?;
+pub async fn suppress_wakes(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> daimyo_store::Result<()> {
+    store::suppress(conn, session, "session closed").await?;
     Ok(())
 }
 
@@ -892,10 +847,8 @@ pub async fn end_live(
     conn: &mut PgConnection,
     session: &SessionId,
     state: daimyo_types::jobs::JobState,
-) -> Result<Vec<BackgroundJob>, String> {
-    store::end_live(conn, session, state)
-        .await
-        .map_err(|err| err.to_string())
+) -> daimyo_store::Result<Vec<BackgroundJob>> {
+    store::end_live(conn, session, state).await
 }
 
 /// Stops every live background agent call of a closing session (§11a.9).
@@ -905,18 +858,16 @@ pub async fn end_live(
 /// session transaction commits ([`cancel_stopping_children`]): a child's
 /// terminal transition locks the child row and then the session, so locking a
 /// child row here, under the session lock, would invert that order.
-pub async fn stop_agent_calls(
+pub(crate) async fn stop_agent_calls(
     conn: &mut PgConnection,
     row: &daimyo_store::sessions::SessionRow,
-) -> Result<(), String> {
-    let session = row.session_id().map_err(|err| err.to_string())?;
-    let stopping = store::stop_agent_calls(conn, &session)
-        .await
-        .map_err(|err| err.to_string())?;
+) -> Result<(), SupError> {
+    let session = row
+        .session_id()
+        .map_err(|err| SupError::Other(err.to_string()))?;
+    let stopping = store::stop_agent_calls(conn, &session).await?;
     for job in stopping {
-        emit_job(conn, row, &job)
-            .await
-            .map_err(|err| err.detail.unwrap_or(err.title))?;
+        store::append_job_event(conn, row, &job).await?;
     }
     Ok(())
 }
@@ -1135,16 +1086,23 @@ pub async fn select_next(
     session: &SessionId,
     enabled: bool,
 ) -> Result<Option<tasks::TaskRow>, String> {
-    if let Some(turn) = sessions::next_pending_turn(conn, session)
+    select_next_sup(deps, conn, session, enabled)
         .await
-        .map_err(|err| err.to_string())?
-    {
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) async fn select_next_sup(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    session: &SessionId,
+    enabled: bool,
+) -> Result<Option<tasks::TaskRow>, SupError> {
+    if let Some(turn) = sessions::next_pending_turn(conn, session).await? {
         return Ok(Some(turn));
     }
     if !enabled {
-        let has_non_native = daimyo_store::session_jobs::has_non_native_deliveries(conn, session)
-            .await
-            .map_err(|err| err.to_string())?;
+        let has_non_native =
+            daimyo_store::session_jobs::has_non_native_deliveries(conn, session).await?;
         if !has_non_native {
             return Ok(None);
         }
@@ -1162,44 +1120,44 @@ pub async fn select_next(
 /// alone. A hot-slot refusal is an error and leaves the completions pending, so
 /// the next discovery pass retries.
 pub async fn wake_cold(deps: &EngineDeps, session: &SessionId) -> Result<bool, String> {
-    let mut tx = deps
-        .store
-        .engine_tx()
+    wake_cold_sup(deps, session)
         .await
-        .map_err(|err| err.to_string())?;
-    let Some((state, _)) = sessions::lock_state(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?
-    else {
+        .map_err(|err| err.to_string())
+}
+
+pub(super) async fn wake_cold_sup(
+    deps: &EngineDeps,
+    session: &SessionId,
+) -> Result<bool, SupError> {
+    let mut tx = deps.store.engine_tx().await?;
+    let Some((state, _)) = sessions::lock_state(&mut tx, session).await? else {
         return Ok(false);
     };
     if state != SessionState::Cold {
         return Ok(false);
     }
     let row = sessions::get(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?
+        .await?
         .ok_or_else(|| format!("session {session} is gone"))?;
-    let org = row.org().map_err(|err| err.to_string())?;
+    let org = row.org()?;
     let agent = row
         .agent
         .parse::<daimyo_types::ids::AgentName>()
-        .map_err(|err| err.to_string())?;
+        .map_err(|e| e.to_string())?;
     let revision = row
         .revision
         .parse::<daimyo_types::ids::RevisionId>()
-        .map_err(|err| err.to_string())?;
+        .map_err(|e| e.to_string())?;
     let compiled = crate::session::load_revision(&mut tx, &org, &agent, &revision)
         .await
         .map_err(|err| err.detail.unwrap_or(err.title))?;
-    let has_non_native = daimyo_store::session_jobs::has_non_native_deliveries(&mut tx, session)
-        .await
-        .map_err(|err| err.to_string())?;
+    let has_non_native =
+        daimyo_store::session_jobs::has_non_native_deliveries(&mut tx, session).await?;
     if !opted_in(&compiled.config_contents) && row.swarm_id.is_none() && !has_non_native {
         return Ok(false);
     }
     let queued = select_completion(deps, &mut tx, session).await?;
-    tx.commit().await.map_err(|err| err.to_string())?;
+    tx.commit().await?;
     Ok(queued.is_some())
 }
 
@@ -1212,17 +1170,12 @@ async fn select_completion(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     session: &SessionId,
-) -> Result<Option<tasks::TaskRow>, String> {
-    if sessions::lock_state(conn, session)
-        .await
-        .map_err(|err| err.to_string())?
-        .is_none()
-    {
+) -> Result<Option<tasks::TaskRow>, SupError> {
+    if sessions::lock_state(conn, session).await?.is_none() {
         return Ok(None);
     }
     let Some(owner) = sessions::get(conn, session)
-        .await
-        .map_err(|err| err.to_string())?
+        .await?
         .map(|row| row.owner.clone())
     else {
         return Ok(None);
@@ -1241,8 +1194,9 @@ async fn select_completion(
     // Refusals are retried only by an explicit authorized admission
     // (`attach_context` after the owner's `session::use` is proven). Clearing
     // them on every poll would re-queue a refused batch with no delay.
-    match queue_completion_batch(deps, conn, session).await {
+    match queue_completion_batch_sup(deps, conn, session).await {
         Ok(turn) => Ok(turn),
+        Err(err @ SupError::Data(_)) => Err(err),
         Err(err) => {
             tracing::warn!(%session, error = %err, "job completion admission refused");
             Ok(None)
@@ -1301,33 +1255,41 @@ pub async fn attach_context(
     context: &mut SessionContext,
     enabled: bool,
 ) -> Result<(), String> {
+    attach_context_sup(deps, conn, session, turn, context, enabled)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) async fn attach_context_sup(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    session: &SessionId,
+    turn: &tasks::TaskRow,
+    context: &mut SessionContext,
+    enabled: bool,
+) -> Result<(), SupError> {
     if !enabled && !is_job_turn(turn) {
-        let has_non_native = daimyo_store::session_jobs::has_non_native_deliveries(conn, session)
-            .await
-            .map_err(|err| err.to_string())?;
+        let has_non_native =
+            daimyo_store::session_jobs::has_non_native_deliveries(conn, session).await?;
         if !has_non_native {
             return Ok(());
         }
     }
     sessions::lock_state(conn, session)
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| format!("session {session} is gone"))?;
-    let generation = store::generation(conn, session)
-        .await
-        .map_err(|err| err.to_string())?;
-    let task = turn.task_id().map_err(|err| err.to_string())?;
-    let mut deliveries = store::load_claimed(conn, session, task.as_str())
-        .await
-        .map_err(|err| err.to_string())?;
+        .await?
+        .ok_or_else(|| SupError::Other(format!("session {session} is gone")))?;
+    let generation = store::generation(conn, session).await?;
+    let task = turn
+        .task_id()
+        .map_err(|err| SupError::Other(err.to_string()))?;
+    let mut deliveries = store::load_claimed(conn, session, task.as_str()).await?;
     if deliveries.is_empty() && !is_job_turn(turn) {
         // Dispatch attachment: one bounded batch, claimed atomically with
         // the context build. Refused deliveries stay refused until an
         // admission re-evaluation clears them.
         let row = sessions::get(conn, session)
-            .await
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("session {session} is gone"))?;
+            .await?
+            .ok_or_else(|| SupError::Other(format!("session {session} is gone")))?;
         if owner_may_use(deps, conn, session, &row.owner).await? {
             clear_refused(conn, session).await;
             deliveries = store::claim_completions(
@@ -1336,8 +1298,7 @@ pub async fn attach_context(
                 task.as_str(),
                 i64::try_from(DELIVERY_BATCH).unwrap_or(32),
             )
-            .await
-            .map_err(|err| err.to_string())?;
+            .await?;
         }
     }
     if !enabled && deliveries.is_empty() {
@@ -1405,12 +1366,19 @@ pub async fn release_turn(
 /// Deliveries claimed by another task, already delivered, released, or
 /// reassigned are left alone; the remaining claims settle in one call.
 pub async fn acknowledge_turn(deps: &EngineDeps, turn: &tasks::TaskRow) -> Result<(), String> {
+    acknowledge_turn_sup(deps, turn)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+pub(super) async fn acknowledge_turn_sup(
+    deps: &EngineDeps,
+    turn: &tasks::TaskRow,
+) -> Result<(), SupError> {
     let Some(session) = turn.session_id.as_deref() else {
         return Ok(());
     };
-    let session = session
-        .parse::<SessionId>()
-        .map_err(|err| err.to_string())?;
+    let session = session.parse::<SessionId>().map_err(|e| e.to_string())?;
     let mut ids: Vec<String> = turn
         .input
         .get("deliveries")
@@ -1421,14 +1389,9 @@ pub async fn acknowledge_turn(deps: &EngineDeps, turn: &tasks::TaskRow) -> Resul
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| err.to_string())?;
+    let mut tx = deps.store.engine_tx().await?;
     let claimed: Vec<String> = store::load_claimed(&mut tx, &session, &turn.id)
-        .await
-        .map_err(|err| err.to_string())?
+        .await?
         .into_iter()
         .map(|delivery| delivery.id)
         .collect();
@@ -1445,17 +1408,15 @@ pub async fn acknowledge_turn(deps: &EngineDeps, turn: &tasks::TaskRow) -> Resul
         return Ok(());
     }
     let borrowed: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let outcome = store::acknowledge(&mut tx, &session, &turn.id, &borrowed)
-        .await
-        .map_err(|err| err.to_string())?;
+    let outcome = store::acknowledge(&mut tx, &session, &turn.id, &borrowed).await?;
     if !matches!(outcome, AckOutcome::Delivered | AckOutcome::Duplicate) {
         tx.rollback().await.ok();
-        return Err(format!(
+        return Err(SupError::Other(format!(
             "job deliveries for turn {} were not claimed by it",
             turn.id
-        ));
+        )));
     }
-    tx.commit().await.map_err(|err| err.to_string())?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1518,7 +1479,7 @@ async fn owner_may_use(
     conn: &mut PgConnection,
     session: &SessionId,
     owner: &str,
-) -> Result<bool, String> {
+) -> Result<bool, SupError> {
     let Ok(row) = load_row(conn, session).await else {
         return Ok(false);
     };
@@ -1573,9 +1534,18 @@ pub async fn queue_completion_batch(
     conn: &mut PgConnection,
     session: &SessionId,
 ) -> Result<Option<tasks::TaskRow>, String> {
-    let row = sessions::get(conn, session)
+    queue_completion_batch_sup(deps, conn, session)
         .await
-        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
+}
+
+pub(super) async fn queue_completion_batch_sup(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<Option<tasks::TaskRow>, SupError> {
+    let row = sessions::get(conn, session)
+        .await?
         .ok_or_else(|| format!("session {session} is gone"))?;
     let mut row = row;
     match row.state {
@@ -1584,9 +1554,7 @@ pub async fn queue_completion_batch(
         // claiming, so a hot-slot refusal leaves the completions pending
         // instead of refusing them (§11a.9).
         SessionState::Cold => {
-            let pending = store::pending_ids(conn, session)
-                .await
-                .map_err(|err| err.to_string())?;
+            let pending = store::pending_ids(conn, session).await?;
             if pending.is_empty() {
                 return Ok(None);
             }
@@ -1603,8 +1571,7 @@ pub async fn queue_completion_batch(
         &placeholder,
         i64::try_from(DELIVERY_BATCH).unwrap_or(32),
     )
-    .await
-    .map_err(|err| err.to_string())?;
+    .await?;
     if claimed.is_empty() {
         return Ok(None);
     }
@@ -1628,14 +1595,14 @@ pub async fn queue_completion_batch(
     };
     if let Err(detail) = batch.validate() {
         refuse_claimed(conn, session, &placeholder, &detail).await;
-        return Err(detail);
+        return Err(detail.into());
     }
-    let input = serde_json::to_value(&batch).map_err(|err| err.to_string())?;
+    let input = serde_json::to_value(&batch).map_err(|e| e.to_string())?;
     let owner = match owner_principal(&row, &row.owner) {
         Ok(owner) => owner,
         Err(detail) => {
             refuse_claimed(conn, session, &placeholder, &detail).await;
-            return Err(detail);
+            return Err(detail.into());
         }
     };
     let max_hop = claimed
@@ -1679,7 +1646,7 @@ pub async fn queue_completion_batch(
             {
                 crate::swarm::maybe_emit_idle_by_id(conn, &swarm_id).await;
             }
-            return Err(detail);
+            return Err(detail.into());
         }
     };
     let task = turn.task.id.clone();
@@ -1690,11 +1657,15 @@ pub async fn queue_completion_batch(
     if let Err(err) =
         store::reassign_claim(conn, session, &placeholder, task.as_str(), &delivery_ids).await
     {
-        let detail = err.to_string();
+        let detail = SupError::from(err);
+        if matches!(detail, SupError::Data(_)) {
+            return Err(detail);
+        }
+        let detail = detail.to_string();
         refuse_claimed(conn, session, &placeholder, &detail).await;
-        return Err(detail);
+        return Err(detail.into());
     }
-    tasks::get(conn, &task).await.map_err(|err| err.to_string())
+    tasks::get(conn, &task).await.map_err(SupError::from)
 }
 
 /// Refuses the deliveries a not-yet-queued batch holds under `task`.

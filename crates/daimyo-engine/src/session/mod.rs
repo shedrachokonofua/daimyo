@@ -66,7 +66,7 @@ use crate::deps::EngineDeps;
 use crate::view::{Page, TaskView};
 
 pub use supervise::SessionEngine;
-pub(crate) use supervise::release_closed;
+pub(crate) use supervise::{SupError, org_bucket, release_closed};
 
 /// Scope of the idempotency keys a session create records.
 const SESSION_SCOPE: &str = "sessions";
@@ -3446,12 +3446,24 @@ fn state_event(
     session: &SessionId,
     state: SessionState,
 ) -> CloudEvent {
+    state_event_with_reason(org, project, agent, session, state, None)
+}
+
+/// [`state_event`] carrying an optional fixed, content-free reason.
+pub(crate) fn state_event_with_reason(
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    session: &SessionId,
+    state: SessionState,
+    reason: Option<&str>,
+) -> CloudEvent {
     CloudEvent::new(
         source(org, project),
         session_resource(agent, session),
         SESSION_V1,
         0,
-        json!({"state": state.as_str(), "reason": null, "session": session.to_string()}),
+        json!({"state": state.as_str(), "reason": reason, "session": session.to_string()}),
     )
 }
 
