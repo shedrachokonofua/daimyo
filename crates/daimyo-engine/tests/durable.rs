@@ -345,6 +345,7 @@ fn sse(id: Value, events: impl futures::Stream<Item = StreamResult> + Send + 'st
 /// minted grants back and the test inspects every launch.
 #[derive(Default)]
 struct DurableBackend {
+    clock: Arc<SigningClock>,
     /// The messages every agent instance received.
     seen: Arc<Mutex<Vec<TaskMessage>>>,
     agents: Mutex<std::collections::HashMap<String, Instance>>,
@@ -439,6 +440,9 @@ fn task_of(handle: &Handle) -> Result<String, LaunchError> {
 #[async_trait]
 impl Backend for DurableBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if self.clock.fail_at.load(Ordering::SeqCst) != 0 && self.clock.refuse(spec) {
+            return Err(LaunchError::Capacity("quota exceeded".into()));
+        }
         self.attempted_images
             .lock()
             .expect("backend lock")
@@ -3289,4 +3293,225 @@ async fn molecule_task_falls_back_from_retired_component_to_current_pool_compone
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].runtime, Runtime::Molecule);
     assert_eq!(specs[0].image, current);
+}
+
+/// A capacity refusal advances the storage clock by twelve minutes without
+/// delaying the supervisor's lease or the task deadline.
+#[derive(Default)]
+struct SigningClock {
+    now: AtomicU64,
+    fail_at: AtomicU64,
+    attempts: Mutex<Vec<(u64, LaunchSpec)>>,
+}
+
+#[async_trait]
+impl daimyo_engine::files::LaunchSigner for SigningClock {
+    async fn get(&self, bucket: &str, key: &str, ttl: Duration) -> Result<Url, String> {
+        let now = self.now.load(Ordering::SeqCst);
+        if now >= self.fail_at.load(Ordering::SeqCst) {
+            return Err("storage signer unavailable".into());
+        }
+        Url::parse(&format!(
+            "https://storage.example/{bucket}/{key}?issued={now}&ttl={}",
+            ttl.as_secs()
+        ))
+        .map_err(|err| err.to_string())
+    }
+}
+
+impl SigningClock {
+    fn refuse(&self, spec: &LaunchSpec) -> bool {
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push((self.now.load(Ordering::SeqCst), spec.clone()));
+        if attempts.len().is_multiple_of(3) {
+            return false;
+        }
+        self.now.fetch_add(720, Ordering::SeqCst);
+        true
+    }
+}
+
+fn check_window(url: &Url, start: u64) {
+    let values: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    let issued: u64 = values["issued"].parse().unwrap();
+    let ttl: u64 = values["ttl"].parse().unwrap();
+    assert_eq!(ttl, 600);
+    assert!(
+        issued <= start && start + 300 <= issued + ttl,
+        "link issued at {issued} cannot cover start at {start}"
+    );
+    assert_eq!(issued, start);
+}
+
+async fn launch_with_clock(
+    fail_at: u64,
+) -> (
+    Rig,
+    TaskId,
+    String,
+    JoinHandle<daimyo_engine::supervisor::SuperviseOutcome>,
+) {
+    let rig = Rig::new(resume_durable(Some(1))).await;
+    let clock = rig.backend.clock.clone();
+    clock.fail_at.store(fail_at, Ordering::SeqCst);
+    let deps = rig.deps(Duration::from_secs(30));
+    let mut request = rig.request(json!({"opportunity":"0550"}));
+    let key = format!("users/shdrch/{}", ulid::Ulid::generate());
+    let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
+    daimyo_archive::journal::write_object(
+        &stores,
+        BUCKET,
+        &key,
+        bytes::Bytes::from_static(b"input"),
+    )
+    .await
+    .unwrap();
+    let mut tx = rig.store.engine_tx().await.unwrap();
+    daimyo_store::files::insert(
+        &mut tx,
+        ORG,
+        &daimyo_store::files::NewFile {
+            key: key.clone(),
+            owner: "shdrch".into(),
+            project: None,
+            content_type: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    request.files.push(daimyo_types::files::FileInput {
+        key: Some(key),
+        path: "note.txt".into(),
+        ..Default::default()
+    });
+    let task = Admission::new(deps.clone())
+        .create_task(&rig.principal(), &request)
+        .await
+        .unwrap()
+        .id;
+    let prefix = plant_journal(&rig.row(&task).await).await;
+    let owner = format!("test#{}", ulid::Ulid::generate());
+    let mut tx = rig.store.engine_tx().await.unwrap();
+    use daimyo_store::memory;
+    memory::ensure_store(&mut tx, ORG, "notes", PROJECT, "shdrch")
+        .await
+        .unwrap();
+    memory::attach(&mut tx, ORG, "task", task.as_str(), "notes", "read", None)
+        .await
+        .unwrap();
+    memory::put_version(
+        &mut tx,
+        ORG,
+        "notes",
+        &memory::NewVersion {
+            path: "fact.md".into(),
+            namespace: String::new(),
+            sha256: Some("a".repeat(64)),
+            size_bytes: 1,
+            deleted: false,
+            task_id: None,
+            session_id: None,
+            author: "shdrch".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let claims = tasks::claim_admitted(
+        &mut tx,
+        &owner,
+        Utc::now() + chrono::Duration::seconds(30),
+        1,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(claims[0].task, task);
+    tx.commit().await.unwrap();
+    let run = tokio::spawn(daimyo_engine::supervisor::supervise_with_signer(
+        deps,
+        task.clone(),
+        owner,
+        CancellationToken::new(),
+        None,
+        clock,
+    ));
+    (rig, task, prefix, run)
+}
+
+#[tokio::test]
+async fn launch_links_cover_every_capacity_retry_and_durable_resume() {
+    let (rig, task, prefix, run) = launch_with_clock(u64::MAX).await;
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.backend.kill(task.as_str());
+    let row = rig.terminal(&task).await;
+    run.await.unwrap();
+    assert_eq!(row.state, TaskState::Succeeded);
+    let attempts = rig.backend.clock.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 6);
+    for (start, spec) in &attempts[..3] {
+        let files: Value = serde_json::from_str(spec.files.as_ref().unwrap()).unwrap();
+        assert_eq!(files[0]["path"], "note.txt");
+        let url = Url::parse(files[0]["url"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            url.path(),
+            format!("/{BUCKET}/{}", row.files[0]["key"].as_str().unwrap())
+        );
+        let memory: Value = serde_json::from_str(spec.memory_fetch.as_ref().unwrap()).unwrap();
+        let document = Url::parse(memory[0]["url"].as_str().unwrap()).unwrap();
+        let version = daimyo_types::memory::version_key("notes", &"a".repeat(64));
+        assert_eq!(document.path(), format!("/{BUCKET}/{version}"));
+        assert_eq!(spec.grants.memory, attempts[0].1.grants.memory);
+        check_window(&document, *start);
+        check_window(&url, *start);
+    }
+    for (start, spec) in &attempts[3..] {
+        let chain = spec.journal_restore.as_ref().unwrap();
+        assert_eq!(
+            chain.manifest.path(),
+            format!("/{BUCKET}/{prefix}{MANIFEST_KEY}")
+        );
+        check_window(&chain.manifest, *start);
+        assert_eq!(chain.objects.len(), 1);
+        assert_eq!(
+            chain.objects[0].path(),
+            format!("/{BUCKET}/{prefix}state/base-1.tar.zst")
+        );
+        check_window(&chain.objects[0], *start);
+    }
+}
+
+#[tokio::test]
+async fn launch_links_signing_failure_stops_the_third_start() {
+    let (rig, task, _, run) = launch_with_clock(1440).await;
+    let row = rig.terminal(&task).await;
+    run.await.unwrap();
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
+    assert_eq!(row.state, TaskState::Failed);
+    assert!(
+        row.failure_message
+            .unwrap()
+            .contains("storage signer unavailable")
+    );
+    assert_eq!(rig.backend.clock.attempts.lock().unwrap().len(), 2);
+    assert!(rig.backend.specs(task.as_str()).is_empty());
+}
+
+#[tokio::test]
+async fn launch_links_failed_resume_signature_never_starts_an_empty_workspace() {
+    let (rig, task, _, run) = launch_with_clock(2160).await;
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.backend.kill(task.as_str());
+    let row = rig.terminal(&task).await;
+    run.await.unwrap();
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert!(
+        row.failure_message
+            .unwrap()
+            .contains("storage signer unavailable")
+    );
+    assert_eq!(rig.backend.clock.attempts.lock().unwrap().len(), 4);
+    assert_eq!(rig.backend.specs(task.as_str()).len(), 1);
 }

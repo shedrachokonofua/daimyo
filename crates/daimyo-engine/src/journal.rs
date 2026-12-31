@@ -190,37 +190,40 @@ pub(crate) async fn interrupted_calls(
     Ok(open)
 }
 
-/// The presigned restore of a journal chain: a GET of the manifest and one of
-/// every archive its newest chain names (§8.7).
-pub(crate) async fn restore(
-    deps: &Arc<EngineDeps>,
-    bucket: &str,
-    prefix: &str,
-    manifest: &Manifest,
-) -> Option<JournalRestore> {
-    let archive = deps.archive.as_ref()?;
-    let chain = manifest.restore_chain()?;
-    let stores = archive.stores();
-    let manifest_url = journal::presign_get(
-        stores,
-        bucket,
-        &format!("{prefix}{MANIFEST_KEY}"),
-        RESTORE_TTL,
-    )
-    .await
-    .ok()?;
-    let mut objects = Vec::with_capacity(1 + chain.increments.len());
-    for object in std::iter::once(&chain.base).chain(chain.increments.iter()) {
-        objects.push(
-            journal::presign_get(stores, bucket, &object.key, RESTORE_TTL)
-                .await
-                .ok()?,
-        );
+/// Freeze the recovery point alongside the interrupted calls. Never select
+/// a newer chain while retrying a launch with the original replay guard.
+pub(crate) struct Restore {
+    bucket: String,
+    manifest: String,
+    objects: Vec<String>,
+}
+
+impl Restore {
+    pub(crate) fn select(bucket: &str, prefix: &str, manifest: &Manifest) -> Option<Self> {
+        let chain = manifest.restore_chain()?;
+        Some(Self {
+            bucket: bucket.to_owned(),
+            manifest: format!("{prefix}{MANIFEST_KEY}"),
+            objects: std::iter::once(&chain.base)
+                .chain(&chain.increments)
+                .map(|object| object.key.clone())
+                .collect(),
+        })
     }
-    Some(JournalRestore {
-        manifest: manifest_url,
-        objects,
-    })
+
+    pub(crate) async fn sign(
+        &self,
+        signer: &dyn crate::files::LaunchSigner,
+    ) -> Result<JournalRestore, String> {
+        let manifest = signer
+            .get(&self.bucket, &self.manifest, RESTORE_TTL)
+            .await?;
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for key in &self.objects {
+            objects.push(signer.get(&self.bucket, key, RESTORE_TTL).await?);
+        }
+        Ok(JournalRestore { manifest, objects })
+    }
 }
 
 #[cfg(test)]

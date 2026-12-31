@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use daimyo_a2a::{A2aClient, A2aError, A2aStream, StreamItem, Terminal};
 use daimyo_broker::MintContext;
 use daimyo_config::CompiledRevision;
-use daimyo_launcher::{Handle, JournalRestore, LaunchSpec, LaunchTarget};
+use daimyo_launcher::{Handle, LaunchSpec, LaunchTarget};
 use daimyo_store::lease_groups::{self, Standing};
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::tasks::{self, TaskPatch};
@@ -237,7 +237,26 @@ pub async fn supervise(
     shutdown: CancellationToken,
     reattach_timer: Option<ReattachTimer>,
 ) -> SuperviseOutcome {
-    let Claim { task, owner } = claim;
+    supervise_with_signer(
+        deps.clone(),
+        claim.task,
+        claim.owner,
+        shutdown,
+        reattach_timer,
+        deps,
+    )
+    .await
+}
+
+/// Supervise a claimed task with a caller-supplied object URL signer.
+pub async fn supervise_with_signer(
+    deps: Arc<EngineDeps>,
+    task: TaskId,
+    owner: String,
+    shutdown: CancellationToken,
+    reattach_timer: Option<ReattachTimer>,
+    signer: Arc<dyn crate::files::LaunchSigner>,
+) -> SuperviseOutcome {
     // Model-free command tasks (`task_mode = 'command'`, §8.6) run directly
     // through the batch launcher without loading an agent revision or A2A.
     if let Ok(mut conn) = deps.store.engine_conn().await
@@ -249,7 +268,8 @@ pub async fn supervise(
         return crate::command_task::supervise_command_task(deps, task, owner, spec, shutdown)
             .await;
     }
-    let mut supervisor = match Supervisor::load(&deps, &task, &owner, reattach_timer).await {
+    let mut supervisor = match Supervisor::load(&deps, &task, &owner, reattach_timer, signer).await
+    {
         Ok(supervisor) => supervisor,
         Err(err) => {
             warn!(task_id = %task, error = %err, "supervision could not load the task");
@@ -299,8 +319,46 @@ struct TaskMeta {
     reasoning_effort: Option<String>,
 }
 
+/// Only the object identities survive a retry. The caller must not start
+/// the backend if any part of the attempt's signed payload is missing.
+pub(crate) struct LaunchLinks {
+    pub(crate) files: crate::files::Downloads,
+    pub(crate) memory: crate::files::Downloads,
+    pub(crate) journal: Option<crate::journal::Restore>,
+}
+
+impl LaunchLinks {
+    pub(crate) async fn sign(
+        &self,
+        spec: &mut LaunchSpec,
+        signer: &dyn crate::files::LaunchSigner,
+    ) -> Result<(), String> {
+        spec.files = self
+            .files
+            .sign(signer)
+            .await
+            .map_err(|err| format!("presigning the file inputs failed: {err}"))?;
+        spec.memory_fetch = self
+            .memory
+            .sign(signer)
+            .await
+            .map_err(|err| format!("resolving the memory mounts failed: {err}"))?;
+        spec.journal_restore = match &self.journal {
+            Some(chain) => Some(
+                chain
+                    .sign(signer)
+                    .await
+                    .map_err(|err| format!("presigning the journal restore failed: {err}"))?,
+            ),
+            None => None,
+        };
+        Ok(())
+    }
+}
+
 /// One task's supervision state.
 struct Supervisor {
+    signer: Arc<dyn crate::files::LaunchSigner>,
     deps: Arc<EngineDeps>,
     /// The lease owner this supervision runs under. `row.lease_owner` is what
     /// the row said when it was last read, which may be a newer claim.
@@ -354,6 +412,7 @@ impl Supervisor {
         task: &TaskId,
         owner: &str,
         reattach_timer: Option<ReattachTimer>,
+        signer: Arc<dyn crate::files::LaunchSigner>,
     ) -> Result<Self, String> {
         let mut tx = deps
             .store
@@ -381,6 +440,7 @@ impl Supervisor {
         Ok(Self {
             deps: deps.clone(),
             owner: owner.to_owned(),
+            signer,
             reattach_timer,
             events,
             row,
@@ -659,18 +719,19 @@ impl Supervisor {
             }
         }
         // Run independent launch preparation I/O in parallel: minting grants,
-        // presigning file inputs, and resolving memory mounts. Using
+        // selecting file inputs, and resolving memory mounts. Using
         // `tokio::join!` (rather than cancelling mid-flight) ensures any
         // minted credentials are explicitly revoked if a sibling fails.
         let mint_fut = self
             .mint_grants_set()
             .instrument(tracing::info_span!("prepare.mint_grants"));
-        let inputs_fut = crate::files::presign_inputs_for_task(
+        let inputs_fut = crate::files::resolve_inputs(
             &self.deps,
             &self.meta.org,
             Some(&self.meta.id),
             &self.row.files,
             &[],
+            None,
         )
         .instrument(tracing::info_span!("prepare.inputs"));
         let memory_fut = async {
@@ -716,7 +777,7 @@ impl Supervisor {
                     .await;
             }
         };
-        let memory = match memory_res {
+        let mut memory = match memory_res {
             Ok(memory) => memory,
             Err(err) => {
                 self.revoke_minted_set(&minted.id).await;
@@ -737,7 +798,12 @@ impl Supervisor {
         if self.cancel_requested().await? {
             return self.cancel_unlaunched().await;
         }
-        let mut spec = self.launch_spec(grants, files, None, memory);
+        let links = LaunchLinks {
+            files,
+            memory: std::mem::take(&mut memory.fetch),
+            journal: None,
+        };
+        let mut spec = self.launch_spec(grants, memory);
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
@@ -784,7 +850,7 @@ impl Supervisor {
         let mut first_attempt = true;
         loop {
             let (handle, url) = match self
-                .start_instance(&launch_spec, shutdown)
+                .start_instance(&launch_spec, &links, Some(&minted.id), shutdown)
                 .instrument(tracing::info_span!("prepare.start"))
                 .await?
             {
@@ -975,28 +1041,45 @@ impl Supervisor {
     async fn start_instance(
         &mut self,
         spec: &LaunchSpec,
+        links: &LaunchLinks,
+        minted: Option<&str>,
         shutdown: &CancellationToken,
     ) -> Result<Launch, StepError> {
         let mut spec = spec.clone();
         let mut backoff = LAUNCH_RETRY_FIRST;
         let mut dropped = 0;
         loop {
-            // Readiness may outlast the lease; keep this claim alive while
-            // the backend is starting, not just during retry backoff.
-            let backend = self.deps.backend.clone();
-            let started = {
-                let start = backend.start(&spec);
+            // Confirm the lease before signing, not between signing and start.
+            // A lost claim may finish an in-flight start for cleanup but must
+            // never advance an unfinished signature into a new backend call.
+            let invoked = std::sync::atomic::AtomicBool::new(false);
+            let attempt = {
+                let start = async {
+                    links.sign(&mut spec, self.signer.as_ref()).await?;
+                    invoked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok::<_, String>(self.deps.backend.start(&spec).await)
+                };
                 tokio::pin!(start);
                 match self.claimed_until(start.as_mut()).await {
-                    // The task ended meanwhile, so nobody launches it again: a
-                    // start dropped halfway would leave its instance behind.
-                    Err(StepError::LostClaim) if self.ended().await => {
-                        if let Ok((handle, _)) = start.await {
+                    Err(StepError::LostClaim)
+                        if invoked.load(std::sync::atomic::Ordering::Relaxed)
+                            && self.ended().await =>
+                    {
+                        if let Ok(Ok((handle, _))) = start.await {
                             self.finish_ended(&handle).await;
                         }
                         return Err(StepError::LostClaim);
                     }
                     started => started?,
+                }
+            };
+            let started = match attempt {
+                Ok(started) => started,
+                Err(reason) => {
+                    if let Some(id) = minted {
+                        self.revoke_minted_set(id).await;
+                    }
+                    return self.fail_start(reason).await.map(Launch::Ended);
                 }
             };
             let err = match started {
@@ -2093,7 +2176,7 @@ impl Supervisor {
             warn!(error = %err, "cleaning up the lost pod failed");
         }
         // The journal: the recovery point, the call the crash interrupted,
-        // and the presigned restore of the chain. A manifest that cannot be
+        // and the selected restore chain. A manifest that cannot be
         // read relaunches the task without a restore: the agent starts over
         // from its input, which is what a non-durable task would have lost.
         // A segment that cannot be read ends the task lost instead (§8.7).
@@ -2139,7 +2222,7 @@ impl Supervisor {
                         return Ok(SuperviseOutcome::Terminal(self.row.state));
                     }
                 };
-                restore = crate::journal::restore(&self.deps, bucket, &prefix, &manifest).await;
+                restore = crate::journal::Restore::select(bucket, &prefix, &manifest);
                 start_sequence = manifest.last_sequence + 1;
                 resume_ctx = Some(TaskResume {
                     last_event: manifest.last_sequence,
@@ -2154,8 +2237,11 @@ impl Supervisor {
                 });
             }
         }
+        let mut minted = None;
         if grants.is_none() {
-            grants = Some(self.mint_grants().await?);
+            let set = self.mint_grants_set().await?;
+            minted = Some(set.id);
+            grants = Some(set.file);
         }
         let grants = self
             .with_journal_sink(
@@ -2169,33 +2255,43 @@ impl Supervisor {
         // sets on relaunch, and re-fetch legacy inputs when not restoring
         // (§11c.2, §8.6).
         let files = if restore.is_none() || crate::files::has_file_set_inputs(&self.row.files) {
-            match crate::files::presign_inputs_for_task(
+            match crate::files::resolve_inputs(
                 &self.deps,
                 &self.meta.org,
                 Some(&self.meta.id),
                 &self.row.files,
                 &[],
+                None,
             )
             .await
             {
                 Ok(files) => files,
-                Err(crate::files::PresignInputsError::AvailabilityHold(msg)) => {
-                    return self.fail_availability_hold(msg).await;
-                }
                 Err(err) => {
-                    warn!(error = %err, "presigning the file inputs for the resume failed");
-                    None
+                    if let Some(id) = &minted {
+                        self.revoke_minted_set(id).await;
+                    }
+                    return match err {
+                        crate::files::PresignInputsError::AvailabilityHold(msg) => {
+                            self.fail_availability_hold(msg).await
+                        }
+                        other => {
+                            self.fail_start(format!(
+                                "presigning the file inputs for the resume failed: {other}"
+                            ))
+                            .await
+                        }
+                    };
                 }
             }
         } else {
-            None
+            Default::default()
         };
-        let mut spec = self.launch_spec(
-            grants,
+        let links = LaunchLinks {
             files,
-            restore,
-            crate::memory::ResolvedMounts::default(),
-        );
+            memory: Default::default(),
+            journal: restore,
+        };
+        let mut spec = self.launch_spec(grants, crate::memory::ResolvedMounts::default());
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
@@ -2204,7 +2300,10 @@ impl Supervisor {
         let mut draining_handoffs = 0_u32;
         let mut draining_backoff = LAUNCH_RETRY_FIRST;
         loop {
-            let (handle, url) = match self.start_instance(&spec, shutdown).await? {
+            let (handle, url) = match self
+                .start_instance(&spec, &links, minted.as_deref(), shutdown)
+                .await?
+            {
                 Launch::Started(started) => started,
                 Launch::Ended(outcome) => return Ok(outcome),
             };
@@ -2641,10 +2740,6 @@ impl Supervisor {
     /// chain a `Task` principal extended when this task was created. The
     /// broker records each credential as it mints it, outside any
     /// transaction here, so a later failure cannot hide a live key.
-    async fn mint_grants(&self) -> Result<GrantsFile, StepError> {
-        Ok(self.mint_grants_set().await?.file)
-    }
-
     async fn mint_grants_set(&self) -> Result<daimyo_broker::MintedSet, StepError> {
         self.confirm_claim().await?;
         let mut context = self.mint_context();
@@ -3332,13 +3427,7 @@ impl Supervisor {
     }
 
     /// The launch spec for this task.
-    fn launch_spec(
-        &self,
-        grants: GrantsFile,
-        files: Option<String>,
-        journal_restore: Option<JournalRestore>,
-        memory: crate::memory::ResolvedMounts,
-    ) -> LaunchSpec {
+    fn launch_spec(&self, grants: GrantsFile, memory: crate::memory::ResolvedMounts) -> LaunchSpec {
         // The sidecar journals through a read-only workspace mount; a pod
         // with a journal sink always gets it (§8.7).
         let journalled = grants.journal.is_some();
@@ -3369,9 +3458,9 @@ impl Supervisor {
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.meta.org),
             restore: None,
-            journal_restore,
-            files,
-            memory_fetch: memory.fetch,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
             workspace_readonly_in_sidecar: journalled,
             readonly_input_slots: crate::files::file_set_slots(&self.row.files),
             mounts: self.compiled.mounts.clone(),

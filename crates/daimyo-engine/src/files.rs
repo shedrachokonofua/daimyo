@@ -1250,10 +1250,65 @@ pub async fn presign_inputs_for_task(
     task_files: &serde_json::Value,
     prune_slots: &[String],
 ) -> Result<Option<String>, PresignInputsError> {
-    presign_inputs_for_task_with_inherited(deps, org, task_id, task_files, prune_slots, None).await
+    resolve_inputs(deps, org, task_id, task_files, prune_slots, None)
+        .await?
+        .sign(deps)
+        .await
+        .map_err(PresignInputsError::Other)
 }
 
-/// Presigns and verifies one task's or turn's file inputs before staging
+/// Signs a download from a previously authorized launch selection.
+#[async_trait::async_trait]
+pub trait LaunchSigner: Send + Sync {
+    /// Return a fresh GET for this attempt or refuse the start.
+    async fn get(&self, bucket: &str, key: &str, ttl: std::time::Duration) -> Result<Url, String>;
+}
+
+#[async_trait::async_trait]
+impl LaunchSigner for EngineDeps {
+    async fn get(&self, bucket: &str, key: &str, ttl: std::time::Duration) -> Result<Url, String> {
+        let archive = self
+            .archive
+            .as_ref()
+            .ok_or("file storage is not configured")?;
+        daimyo_archive::journal::presign_get(archive.stores(), bucket, key, ttl)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Object keys never enter the sidecar payload. Only their signed URLs do.
+#[derive(Default, Debug, PartialEq, Clone)]
+pub(crate) struct Downloads {
+    bucket: String,
+    pub(crate) entries: Vec<(String, serde_json::Value)>,
+    prune_slots: Vec<String>,
+    verified_slots: Vec<serde_json::Value>,
+}
+
+impl Downloads {
+    pub(crate) fn new(bucket: String) -> Self {
+        Self {
+            bucket,
+            ..Default::default()
+        }
+    }
+    pub(crate) async fn sign(&self, signer: &dyn LaunchSigner) -> Result<Option<String>, String> {
+        let mut files = Vec::with_capacity(self.entries.len());
+        for (key, fields) in &self.entries {
+            let mut entry = fields.clone();
+            entry["url"] = json!(signer.get(&self.bucket, key, PRESIGN_TTL).await?.as_str());
+            files.push(entry);
+        }
+        // Keep the legacy array for runners without verified slot support.
+        if !self.prune_slots.is_empty() || !self.verified_slots.is_empty() {
+            return Ok(Some(json!({"files": files, "pruneSlots": self.prune_slots, "verifiedSlots": self.verified_slots}).to_string()));
+        }
+        Ok((!files.is_empty()).then(|| serde_json::Value::Array(files).to_string()))
+    }
+}
+
+/// Freeze the prefix listing and verified selection before any capacity waits
 /// (§8.6, §11c.2, §18.4), optionally re-staging an inherited active session
 /// `fileSet` selection (for example, on cold resume of a same-assignment
 /// follow-up turn whose own `files` array has no `fileSet` entries).
@@ -1267,18 +1322,18 @@ pub async fn presign_inputs_for_task(
 ///   against the pinned selection, and recomputes the canonical §4.2 selection
 ///   index digest. Any missing or corrupt blob returns
 ///   [`PresignInputsError::AvailabilityHold`].
-/// - Emits the verified envelope `{files, pruneSlots, verifiedSlots}` ONLY when
+/// - Signing emits the verified envelope `{files, pruneSlots, verifiedSlots}` ONLY when
 ///   file sets or targeted `prune_slots` are involved; ordinary legacy
 ///   `key`/`prefix` deliveries always emit the legacy JSON array `[{url,path}]`
 ///   so pre-deploy sidecars and Molecule runners stay 100% compatible.
-pub async fn presign_inputs_for_task_with_inherited(
+pub(crate) async fn resolve_inputs(
     deps: &EngineDeps,
     org: &OrgName,
     task_id: Option<&daimyo_types::ids::TaskId>,
     task_files: &serde_json::Value,
     prune_slots: &[String],
     inherited_file_set: Option<(&daimyo_types::ids::TaskId, &serde_json::Value)>,
-) -> Result<Option<String>, PresignInputsError> {
+) -> Result<Downloads, PresignInputsError> {
     let inputs: Vec<files::FileInput> = match serde_json::from_value(task_files.clone()) {
         Ok(inputs) => inputs,
         Err(err) => {
@@ -1312,34 +1367,26 @@ pub async fn presign_inputs_for_task_with_inherited(
     let has_file_sets = !fs_inputs.is_empty();
     let has_raw_inputs = inputs.iter().any(|i| i.key.is_some() || i.prefix.is_some());
 
+    let mut plan = Downloads {
+        prune_slots: prune_slots.to_vec(),
+        ..Default::default()
+    };
     if !has_file_sets && !has_raw_inputs {
-        if !prune_slots.is_empty() {
-            let envelope = json!({
-                "files": [],
-                "pruneSlots": prune_slots,
-                "verifiedSlots": [],
-            });
-            return Ok(Some(envelope.to_string()));
-        }
-        return Ok(None);
+        return Ok(plan);
     }
-
-    let mut out: Vec<serde_json::Value> = Vec::new();
-    let mut verified_slots: Vec<serde_json::Value> = Vec::new();
-
     let classify = |error: crate::session::SupError| match error {
         crate::session::SupError::Data(err) => PresignInputsError::Data(err),
         crate::session::SupError::Other(msg) => PresignInputsError::Other(msg),
     };
+    let bucket = crate::session::org_bucket(deps, org.as_str())
+        .await
+        .map_err(classify)?;
     if has_file_sets {
         let tid = fs_task_id.ok_or_else(|| {
             PresignInputsError::AvailabilityHold(
                 "cannot stage fileSet inputs without a pinned task id".to_owned(),
             )
         })?;
-        let bucket = crate::session::org_bucket(deps, org.as_str())
-            .await
-            .map_err(classify)?;
         let archive = deps.archive.as_ref().ok_or_else(|| {
             PresignInputsError::Other("file storage is not configured".to_owned())
         })?;
@@ -1418,7 +1465,6 @@ pub async fn presign_inputs_for_task_with_inherited(
 
         // Verify every retained blob's exact byte size and SHA-256 in S3 and
         // recompute the canonical §4.2 selection digest before signing GETs.
-        let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
         for sel in &selections {
             let mut verified_for_digest = Vec::with_capacity(sel.entries.len());
             for entry in &sel.entries {
@@ -1462,24 +1508,17 @@ pub async fn presign_inputs_for_task_with_inherited(
                     size: entry.size,
                     sha256: entry.sha256.clone(),
                 });
-                let url = workspace
-                    .presign_key(
-                        &bucket,
-                        &entry.storage_key,
-                        PRESIGN_TTL,
-                        "GET".parse().expect("method"),
-                    )
-                    .await
-                    .map_err(|err| PresignInputsError::Other(err.to_string()))?;
-                out.push(json!({
-                    "url": url.as_str(),
-                    "path": entry.dest_path,
-                    "sha256": entry.sha256,
-                    "size": entry.size,
-                    "slot": sel.slot,
-                    "entryPath": entry.path,
-                    "media": entry.media,
-                }));
+                plan.entries.push((
+                    entry.storage_key.clone(),
+                    json!({
+                        "path": entry.dest_path,
+                        "sha256": entry.sha256,
+                        "size": entry.size,
+                        "slot": sel.slot,
+                        "entryPath": entry.path,
+                        "media": entry.media,
+                    }),
+                ));
             }
             let actual_digest =
                 daimyo_types::file_sets::file_set_index_digest(&verified_for_digest);
@@ -1489,7 +1528,7 @@ pub async fn presign_inputs_for_task_with_inherited(
                     sel.slot, sel.file_set_id, sel.selection_digest, actual_digest
                 )));
             }
-            verified_slots.push(json!({
+            plan.verified_slots.push(json!({
                 "slot": sel.slot,
                 "indexDigest": sel.selection_digest,
                 "expectedCount": sel.entries.len(),
@@ -1498,9 +1537,6 @@ pub async fn presign_inputs_for_task_with_inherited(
     }
 
     if has_raw_inputs {
-        let bucket = crate::session::org_bucket(deps, org.as_str())
-            .await
-            .map_err(classify)?;
         let store = bucket_store(deps, &bucket)
             .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
         for input in &inputs {
@@ -1509,10 +1545,8 @@ pub async fn presign_inputs_for_task_with_inherited(
             }
             match (&input.key, &input.prefix) {
                 (Some(key), None) => {
-                    let url = sign(deps, org, key, "GET")
-                        .await
-                        .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
-                    out.push(json!({"url": url.as_str(), "path": input.path}));
+                    plan.entries
+                        .push((key.clone(), json!({"path": input.path})));
                 }
                 (None, Some(prefix)) => {
                     let dir = input_dir(prefix)
@@ -1527,13 +1561,12 @@ pub async fn presign_inputs_for_task_with_inherited(
                         if remainder.is_empty() {
                             continue;
                         }
-                        let url = sign(deps, org, key, "GET")
-                            .await
-                            .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
-                        out.push(json!({
-                            "url": url.as_str(),
-                            "path": format!("{}/{}", input.path, remainder),
-                        }));
+                        plan.entries.push((
+                            key.to_owned(),
+                            json!({
+                                "path": format!("{}/{}", input.path, remainder),
+                            }),
+                        ));
                     }
                 }
                 _ => {
@@ -1545,20 +1578,8 @@ pub async fn presign_inputs_for_task_with_inherited(
         }
     }
 
-    if !prune_slots.is_empty() || !verified_slots.is_empty() {
-        let envelope = json!({
-            "files": out,
-            "pruneSlots": prune_slots,
-            "verifiedSlots": verified_slots,
-        });
-        return Ok(Some(envelope.to_string()));
-    }
-    if out.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::to_string(&out).map_err(|err| {
-        PresignInputsError::Other(err.to_string())
-    })?))
+    plan.bucket = bucket;
+    Ok(plan)
 }
 
 /// An inline `files_upload` body is at most 10 MiB (§17); larger ones take

@@ -1307,10 +1307,8 @@ pub(crate) fn documents(candidates: Vec<Candidate>, limit: usize) -> Vec<SearchH
 /// What a launch needs to mount a revision's stores (§11c.3).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedMounts {
-    /// The presigned GETs of every mounted document, as the JSON list the
-    /// `fetch-memory` init container takes: `[{"url","path"}]` with paths
-    /// relative to `/memory`.
-    pub fetch: Option<String>,
+    /// Version keys and modification times matching the sync baseline.
+    pub(crate) fetch: crate::files::Downloads,
     /// The sidecar's sync configuration, written into the grants file.
     pub sync: Option<memory::MemorySync>,
     /// The mounts as the agent sees them, for `DAIMYO_MEMORY`.
@@ -1321,7 +1319,7 @@ pub struct ResolvedMounts {
 ///
 /// `mounts` is what the workload holds ([`workload_mounts`]): the stores its
 /// agent's spec lists and the ones its caller attached. Each mount's
-/// documents are read from the database and presigned from their version
+/// documents are read from the database and pinned to their version
 /// bodies, so a pod starts on exactly the versions recorded, and the sidecar
 /// gets those same hashes as its baseline: the first sync reports only what
 /// the agent actually changed.
@@ -1378,27 +1376,21 @@ pub async fn resolve_mounts(
     // never hold a transaction open during signing or trigger N+1 org queries.
     tx.commit().await.map_err(|err| err.to_string())?;
 
-    let mut fetch: Vec<serde_json::Value> = Vec::new();
+    let mut fetch = crate::files::Downloads::new(bucket.clone());
     let mut sync_mounts = Vec::new();
     let mut pod = Vec::new();
     for (mount, description, manifest) in loaded {
         let mut baseline = Vec::with_capacity(manifest.len());
         for entry in &manifest {
-            let url = sign_in_bucket(
-                deps,
-                &bucket,
-                &memory::version_key(&mount.store, &entry.sha256),
-                "GET",
-            )
-            .await
-            .map_err(|err| format!("{err:?}"))?;
-            fetch.push(json!({
-                "url": url.as_str(),
-                "path": format!("{}/{}", mount.store, entry.path),
-                // The file keeps the time its version was written, so the
-                // agent can tell how old what it remembers is.
-                "modified": entry.updated_at.timestamp(),
-            }));
+            fetch.entries.push((
+                memory::version_key(&mount.store, &entry.sha256),
+                json!({
+                    "path": format!("{}/{}", mount.store, entry.path),
+                    // The file keeps the time its version was written, so the
+                    // agent can tell how old what it remembers is.
+                    "modified": entry.updated_at.timestamp(),
+                }),
+            ));
             baseline.push(BaselineDoc {
                 path: entry.path.clone(),
                 sha256: entry.sha256.clone(),
@@ -1415,8 +1407,7 @@ pub async fn resolve_mounts(
         pod.push(PodMount::new(mount, description));
     }
     Ok(ResolvedMounts {
-        fetch: (!fetch.is_empty())
-            .then(|| serde_json::to_string(&fetch).expect("the fetch list serializes")),
+        fetch,
         sync: (!sync_mounts.is_empty()).then(|| memory::MemorySync {
             bucket,
             token: SecretString::new(hex::encode(rand::random::<[u8; 32]>())),
