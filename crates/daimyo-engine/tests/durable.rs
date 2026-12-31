@@ -3487,6 +3487,7 @@ async fn launch_links_signing_failure_stops_the_third_start() {
     let (rig, task, _, run) = launch_with_clock(1440).await;
     let row = rig.terminal(&task).await;
     run.await.unwrap();
+    assert_eq!(row.failure_reason, Some(FailureReason::Start));
     assert_eq!(row.state, TaskState::Failed);
     assert!(
         row.failure_message
@@ -3495,4 +3496,22 @@ async fn launch_links_signing_failure_stops_the_third_start() {
     );
     assert_eq!(rig.backend.clock.attempts.lock().unwrap().len(), 2);
     assert!(rig.backend.specs(task.as_str()).is_empty());
+}
+
+#[tokio::test]
+async fn launch_links_failed_resume_signature_never_starts_an_empty_workspace() {
+    let (rig, task, _, run) = launch_with_clock(2160).await;
+    rig.wait_for_state(&task, TaskState::Running).await;
+    rig.backend.kill(task.as_str());
+    let row = rig.terminal(&task).await;
+    run.await.unwrap();
+    assert_eq!(row.state, TaskState::Lost);
+    assert_eq!(row.failure_reason, Some(FailureReason::Lost));
+    assert!(
+        row.failure_message
+            .unwrap()
+            .contains("storage signer unavailable")
+    );
+    assert_eq!(rig.backend.clock.attempts.lock().unwrap().len(), 4);
+    assert_eq!(rig.backend.specs(task.as_str()).len(), 1);
 }

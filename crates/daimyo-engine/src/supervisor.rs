@@ -1049,31 +1049,37 @@ impl Supervisor {
         let mut backoff = LAUNCH_RETRY_FIRST;
         let mut dropped = 0;
         loop {
-            if let Err(reason) = self
-                .while_claimed(links.sign(&mut spec, self.signer.as_ref()))
-                .await?
-            {
-                if let Some(id) = minted {
-                    self.revoke_minted_set(id).await;
-                }
-                return self.fail_start(reason).await.map(Launch::Ended);
-            }
-            // Readiness may outlast the lease; keep this claim alive while
-            // the backend is starting, not just during retry backoff.
-            let backend = self.deps.backend.clone();
-            let started = {
-                let start = backend.start(&spec);
+            // Confirm the lease before signing, not between signing and start.
+            // A lost claim may finish an in-flight start for cleanup but must
+            // never advance an unfinished signature into a new backend call.
+            let invoked = std::sync::atomic::AtomicBool::new(false);
+            let attempt = {
+                let start = async {
+                    links.sign(&mut spec, self.signer.as_ref()).await?;
+                    invoked.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok::<_, String>(self.deps.backend.start(&spec).await)
+                };
                 tokio::pin!(start);
                 match self.claimed_until(start.as_mut()).await {
-                    // The task ended meanwhile, so nobody launches it again: a
-                    // start dropped halfway would leave its instance behind.
-                    Err(StepError::LostClaim) if self.ended().await => {
-                        if let Ok((handle, _)) = start.await {
+                    Err(StepError::LostClaim)
+                        if invoked.load(std::sync::atomic::Ordering::Relaxed)
+                            && self.ended().await =>
+                    {
+                        if let Ok(Ok((handle, _))) = start.await {
                             self.finish_ended(&handle).await;
                         }
                         return Err(StepError::LostClaim);
                     }
                     started => started?,
+                }
+            };
+            let started = match attempt {
+                Ok(started) => started,
+                Err(reason) => {
+                    if let Some(id) = minted {
+                        self.revoke_minted_set(id).await;
+                    }
+                    return self.fail_start(reason).await.map(Launch::Ended);
                 }
             };
             let err = match started {

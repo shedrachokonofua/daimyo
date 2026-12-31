@@ -1250,7 +1250,11 @@ pub async fn presign_inputs_for_task(
     task_files: &serde_json::Value,
     prune_slots: &[String],
 ) -> Result<Option<String>, PresignInputsError> {
-    presign_inputs_for_task_with_inherited(deps, org, task_id, task_files, prune_slots, None).await
+    resolve_inputs(deps, org, task_id, task_files, prune_slots, None)
+        .await?
+        .sign(deps)
+        .await
+        .map_err(PresignInputsError::Other)
 }
 
 /// Signs a download from a previously authorized launch selection.
@@ -1276,7 +1280,7 @@ impl LaunchSigner for EngineDeps {
 /// Object keys never enter the sidecar payload. Only their signed URLs do.
 #[derive(Default, Debug, PartialEq, Clone)]
 pub(crate) struct Downloads {
-    pub(crate) bucket: String,
+    bucket: String,
     pub(crate) entries: Vec<(String, serde_json::Value)>,
     prune_slots: Vec<String>,
     verified_slots: Vec<serde_json::Value>,
@@ -1304,7 +1308,7 @@ impl Downloads {
     }
 }
 
-/// Presigns and verifies one task's or turn's file inputs before staging
+/// Freeze the prefix listing and verified selection before any capacity waits
 /// (§8.6, §11c.2, §18.4), optionally re-staging an inherited active session
 /// `fileSet` selection (for example, on cold resume of a same-assignment
 /// follow-up turn whose own `files` array has no `fileSet` entries).
@@ -1318,33 +1322,10 @@ impl Downloads {
 ///   against the pinned selection, and recomputes the canonical §4.2 selection
 ///   index digest. Any missing or corrupt blob returns
 ///   [`PresignInputsError::AvailabilityHold`].
-/// - Emits the verified envelope `{files, pruneSlots, verifiedSlots}` ONLY when
+/// - Signing emits the verified envelope `{files, pruneSlots, verifiedSlots}` ONLY when
 ///   file sets or targeted `prune_slots` are involved; ordinary legacy
 ///   `key`/`prefix` deliveries always emit the legacy JSON array `[{url,path}]`
 ///   so pre-deploy sidecars and Molecule runners stay 100% compatible.
-pub async fn presign_inputs_for_task_with_inherited(
-    deps: &EngineDeps,
-    org: &OrgName,
-    task_id: Option<&daimyo_types::ids::TaskId>,
-    task_files: &serde_json::Value,
-    prune_slots: &[String],
-    inherited_file_set: Option<(&daimyo_types::ids::TaskId, &serde_json::Value)>,
-) -> Result<Option<String>, PresignInputsError> {
-    resolve_inputs(
-        deps,
-        org,
-        task_id,
-        task_files,
-        prune_slots,
-        inherited_file_set,
-    )
-    .await?
-    .sign(deps)
-    .await
-    .map_err(PresignInputsError::Other)
-}
-
-/// Freeze the prefix listing and verified selection before any capacity waits.
 pub(crate) async fn resolve_inputs(
     deps: &EngineDeps,
     org: &OrgName,
