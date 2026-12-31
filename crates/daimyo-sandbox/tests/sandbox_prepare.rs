@@ -418,16 +418,15 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
     let mut slot = "0".to_owned();
     let mut argv = Vec::new();
     let mut has_stdin = false;
-    let helper = format!(
-        "python3' '{}",
-        cluster
-            .lock()
-            .unwrap()
-            .dir
-            .path()
-            .join("fake_exec.py")
-            .display()
-    );
+    let script = cluster
+        .lock()
+        .unwrap()
+        .dir
+        .path()
+        .join("fake_exec.py")
+        .display()
+        .to_string();
+    let helper = format!("python3' '{script}");
     for (k, v) in parsed.query_pairs() {
         match &*k {
             "container" => {
@@ -441,14 +440,24 @@ async fn serve_ws_exec(stream: TcpStream, cluster: Arc<Mutex<FakeCluster>>, git_
         }
     }
     let slot_work = cluster.lock().unwrap().slot_work(&slot);
-    let mapped: Vec<String> = argv
-        .into_iter()
-        .map(|value| {
-            value
-                .replace(EXEC_BIN, &helper)
-                .replace(WORK_DIR, &slot_work.display().to_string())
-        })
-        .collect();
+    let mapped: Vec<String> = if argv.first().map(String::as_str) == Some(EXEC_BIN) {
+        std::iter::once("python3".to_owned())
+            .chain(std::iter::once(script))
+            .chain(
+                argv.into_iter()
+                    .skip(1)
+                    .map(|value| value.replace(WORK_DIR, &slot_work.display().to_string())),
+            )
+            .collect()
+    } else {
+        argv.into_iter()
+            .map(|value| {
+                value
+                    .replace(EXEC_BIN, &helper)
+                    .replace(WORK_DIR, &slot_work.display().to_string())
+            })
+            .collect()
+    };
     let mut child = tokio::process::Command::new(&mapped[0])
         .args(&mapped[1..])
         .env("FAKE_SLOT_WORK", &slot_work)
