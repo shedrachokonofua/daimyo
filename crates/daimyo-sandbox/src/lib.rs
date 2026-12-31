@@ -41,7 +41,9 @@ pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use readiness::{DEFAULT_IMAGE_PULL_TIMEOUT, DEFAULT_READY_TIMEOUT};
 pub use service::{
     CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEnv, ExecEnvContext, ExecEvent, ExecFence,
-    ExecRequest, MAX_MEMBER_CONTAINERS, PolicySource, SandboxConfig, SandboxService, SandboxView,
-    StaticPolicies, SwarmTunnelRequest, container_count,
+    ExecRequest, MAX_MEMBER_CONTAINERS, PREPARE_OUTPUT_TAIL_BYTES, PolicySource,
+    PrepareCommandResult, PrepareFailure, PrepareFailureKind, PrepareRequest, PrepareResult,
+    PrepareSandboxInfo, SandboxConfig, SandboxService, SandboxView, StaticPolicies,
+    SwarmTunnelRequest, container_count, trim_tail_utf8,
 };
 pub use ttl::clamp_ttl;

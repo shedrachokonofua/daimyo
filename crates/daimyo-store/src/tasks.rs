@@ -1578,3 +1578,52 @@ pub async fn active_for_terminal_workflow_runs(
         })
         .collect()
 }
+
+/// Records the Kubernetes pod UID that `task` requires for its sandbox.
+pub async fn set_required_sandbox_pod_uid(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    pod_uid: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE tasks SET required_sandbox_pod_uid = $2, updated_at = now() WHERE id = $1")
+        .bind(task.as_str())
+        .bind(jsonb::text(pod_uid).as_ref())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Reads the sandbox pod UID required by `task`, if any.
+pub async fn required_sandbox_pod_uid(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT required_sandbox_pod_uid FROM tasks WHERE id = $1")
+            .bind(task.as_str())
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+    )
+}
+
+/// Returns the required sandbox pod UID of the session's currently active
+/// (admitted/starting/running, not ended, not canceled) turn, if any.
+pub async fn active_required_sandbox_pod_uid(
+    conn: &mut PgConnection,
+    session_id: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT required_sandbox_pod_uid FROM tasks \
+         WHERE session_id = $1 \
+           AND required_sandbox_pod_uid IS NOT NULL \
+           AND ended_at IS NULL \
+           AND NOT cancel_requested \
+           AND state IN ('admitted', 'starting', 'running') \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(conn)
+    .await?)
+}

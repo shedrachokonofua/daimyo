@@ -233,6 +233,7 @@ fn failure_handled(action: &Action, state: &daimyo_types::machine::StateDef) -> 
     let receipt = action.notification().and_then(|n| n.name.as_deref());
     match action {
         Action::Call(c) => handles("callEnded", Some(c.name.as_ref().unwrap_or(&c.grant))),
+        Action::PrepareSandbox(a) => handles("sandboxPrepared", Some(&a.name)),
         Action::RunTurn(_) | Action::Interrupt(_) => handles("turnEnded", Some("failed")),
         Action::AcquireLease(_) => handles("lease", Some("refused")),
         Action::StoreWrite(_) => handles("store", Some("refused")),
@@ -708,6 +709,12 @@ fn check_action(
             if let Some(expr) = &a.item {
                 f.pure_cel(&format!("{at}.runTurn.item"), expr);
             }
+            if let Some(guard) = &a.require_sandbox {
+                f.pure_cel(
+                    &format!("{at}.runTurn.requireSandbox.podUid"),
+                    &guard.pod_uid,
+                );
+            }
             if a.retry.as_ref().is_some_and(|p| !p.valid()) {
                 f.error(
                     format!("{at}.runTurn.retry"),
@@ -894,6 +901,45 @@ fn check_action(
             }
             if a.retries.is_some_and(|r| r > crate::eval::MAX_CALL_RETRIES) {
                 f.error(format!("{at}.call.retries"), "is at most 5");
+            }
+        }
+        Action::PrepareSandbox(a) => {
+            if a.name.trim().is_empty()
+                || a.name.len() > 128
+                || !a
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+            {
+                f.error(
+                    format!("{at}.prepareSandbox.name"),
+                    "expected 1-128 letters, digits, _, ., : or -",
+                );
+            }
+            let secs = a.timeout.as_secs();
+            if secs == 0 || secs > crate::eval::MAX_PREPARE_TIMEOUT_SECS {
+                f.error(
+                    format!("{at}.prepareSandbox.timeout"),
+                    format!(
+                        "expected duration between 1s and {}s",
+                        crate::eval::MAX_PREPARE_TIMEOUT_SECS
+                    ),
+                );
+            }
+            f.pure_cel(
+                &format!("{at}.prepareSandbox.checkout.path"),
+                &a.checkout.path,
+            );
+            f.pure_cel(
+                &format!("{at}.prepareSandbox.checkout.repo"),
+                &a.checkout.repo,
+            );
+            f.pure_cel(
+                &format!("{at}.prepareSandbox.checkout.commit"),
+                &a.checkout.commit,
+            );
+            if let Some(commands) = &a.commands {
+                f.pure_cel(&format!("{at}.prepareSandbox.commands"), commands);
             }
         }
         Action::RequestApproval(a) => check_request_approval(f, at, a),

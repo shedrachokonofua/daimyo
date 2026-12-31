@@ -2782,6 +2782,62 @@ impl Guard {
                     .map_err(DriveTurnError::from);
             }
         }
+        // Fail before any model call when a guarded turn's sandbox pod was replaced.
+        let required_pod_uid = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            tasks::required_sandbox_pod_uid(&mut conn, &task)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(expected_uid) = required_pod_uid.as_deref() {
+            let guard_err = match (self.row.swarm_id.as_deref(), self.deps.sandbox.as_ref()) {
+                (Some(swarm_id), Some(sandbox)) => match self.org() {
+                    Ok(org) => sandbox
+                        .verify_required_sandbox(&org, swarm_id, &self.row.id, expected_uid)
+                        .await
+                        .err(),
+                    Err(err) => Some(format!(
+                        "sandbox_replaced: expected pod {expected_uid}, invalid org: {err}"
+                    )),
+                },
+                (None, _) => Some(format!(
+                    "sandbox_replaced: expected pod {expected_uid}, session is not a swarm member"
+                )),
+                (_, None) => Some(format!(
+                    "sandbox_replaced: expected pod {expected_uid}, sandbox service unavailable"
+                )),
+            };
+            if let Some(message) = guard_err {
+                let message = crate::redact::failure_message(&message);
+                if matches!(turn.state, TaskState::Pending | TaskState::Admitted) {
+                    // End unstarted guarded turns atomically via the existing
+                    // Launched -> StartFailed kernel steps (no Admitted -> AgentFailed edge).
+                    return self
+                        .fail_unstarted_turn(&turn, &message, None, true)
+                        .await
+                        .map_err(DriveTurnError::from);
+                }
+                return self
+                    .finish_turn(
+                        &client,
+                        &task,
+                        &mut turn,
+                        &events,
+                        Terminal::Failed {
+                            message,
+                            reason: None,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(DriveTurnError::from);
+            }
+        }
         if delivery == Delivery::Fresh && !self.admit_pending_input_turn(&mut turn, &events).await?
         {
             return Ok(());
@@ -6691,6 +6747,19 @@ impl Guard {
         message: &str,
         reason_override: Option<FailureReason>,
     ) -> Result<(), SupError> {
+        self.fail_unstarted_turn(turn, message, reason_override, false)
+            .await
+    }
+
+    /// Ends a `Pending` turn (or an `Admitted` turn when `allow_admitted` is true)
+    /// through the existing `Launched` -> `StartFailed` kernel steps in one transaction.
+    async fn fail_unstarted_turn(
+        &self,
+        turn: &tasks::TaskRow,
+        message: &str,
+        reason_override: Option<FailureReason>,
+        allow_admitted: bool,
+    ) -> Result<(), SupError> {
         let task = turn
             .task_id()
             .map_err(|error| SupError::Other(error.to_string()))?;
@@ -6699,16 +6768,22 @@ impl Guard {
         let mut tx = self.deps.store.engine_tx().await?;
         sessions::lock_state(&mut tx, &session).await?;
         let current = tasks::get(&mut tx, &task).await?;
-        if !current.is_some_and(|turn| turn.state == TaskState::Pending) {
-            return Ok(());
-        }
-        let mut state = TaskState::Pending;
+        let mut state = match current.map(|turn| turn.state) {
+            Some(TaskState::Pending) => TaskState::Pending,
+            Some(TaskState::Admitted) if allow_admitted => TaskState::Admitted,
+            _ => return Ok(()),
+        };
+        let steps: &[TaskInput] = match state {
+            TaskState::Pending => &[
+                TaskInput::Admit,
+                TaskInput::Launched,
+                TaskInput::StartFailed,
+            ],
+            TaskState::Admitted => &[TaskInput::Launched, TaskInput::StartFailed],
+            _ => return Ok(()),
+        };
         let mut admitted_calls = Vec::new();
-        for input in [
-            TaskInput::Admit,
-            TaskInput::Launched,
-            TaskInput::StartFailed,
-        ] {
+        for &input in steps {
             self.check_lease().map_err(SupError::Other)?;
             let (to, mut reason) =
                 next_state(state, input).map_err(|error| SupError::Other(error.to_string()))?;

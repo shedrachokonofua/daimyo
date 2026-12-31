@@ -58,6 +58,7 @@ pub(super) async fn run_turn(
     capabilities: &Capabilities,
     withheld: Vec<String>,
     context: ContextPolicy,
+    require_sandbox_pod_uid: Option<&str>,
 ) -> Result<TurnView, Problem> {
     let mut sp = conn.begin().await.map_err(unavailable)?;
     let result = async {
@@ -106,6 +107,7 @@ pub(super) async fn run_turn(
                 caps: capabilities,
                 withheld,
                 context,
+                require_sandbox_pod_uid: require_sandbox_pod_uid.map(str::to_owned),
             }),
         )
         .await?;
@@ -249,6 +251,11 @@ fn turn_error(turn: &machines::EndedTurn) -> Option<String> {
         let message = crate::redact::failure_message(message);
         fit_failure_message(&crate::recall_scrub::scrub_secrets(&message))
     });
+    if let Some(message) = message.as_deref()
+        && message.starts_with("sandbox_replaced:")
+    {
+        return Some(message.to_owned());
+    }
     match (turn.failure_reason.as_deref(), message) {
         (Some(reason), Some(message)) => Some(format!("{reason}: {message}")),
         (reason, message) => message.or_else(|| reason.map(str::to_owned)),
@@ -383,6 +390,7 @@ async fn retry_launch(
         reasoning_effort,
         context,
         capabilities,
+        require_sandbox_pod_uid,
         ..
     } = serde_json::from_value(request["effect"].clone()).map_err(internal)?
     else {
@@ -445,6 +453,7 @@ async fn retry_launch(
         &capabilities,
         withheld,
         context,
+        require_sandbox_pod_uid.as_deref(),
     )
     .await
     else {
@@ -520,6 +529,17 @@ mod tests {
         let error = turn_error(&turn("failed", Some("agent_error"), Some(message))).unwrap();
         for secret in ["live0123456789", "abcdef0123456789", "hunter2"] {
             assert!(!error.contains(secret), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_sandbox_replaced_error_keeps_its_prefix_without_the_task_reason() {
+        let message = "sandbox_replaced: expected pod old-uid, observed new-uid";
+        for reason in ["failed_start", "agent_error"] {
+            assert_eq!(
+                turn_error(&turn("failed", Some(reason), Some(message))).as_deref(),
+                Some(message)
+            );
         }
     }
 }

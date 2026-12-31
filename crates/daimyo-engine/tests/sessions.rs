@@ -20412,3 +20412,301 @@ async fn a_rejected_pod_relaunch_runs_the_next_queued_turn_on_a_new_pod() {
         &log.lines(),
     );
 }
+
+#[tokio::test]
+async fn pod_replacement_before_turn_fails_before_model_call() {
+    struct ReplacedSandboxCleaner {
+        checked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl daimyo_engine::SandboxCleaner for ReplacedSandboxCleaner {
+        async fn delete_owned_by(&self, _workload: &daimyo_types::workload::Workload) {}
+
+        async fn verify_required_sandbox(
+            &self,
+            _org: &OrgName,
+            _swarm: &str,
+            _session: &str,
+            expected_uid: &str,
+        ) -> Result<(), String> {
+            self.checked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(format!(
+                "sandbox_replaced: expected pod {expected_uid}, observed pod-uid-new"
+            ))
+        }
+    }
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (base_deps, backend) = deps_with_capture(&harness, RecordingBackend::new());
+    let deps = Arc::new(EngineDeps {
+        store: base_deps.store.share(),
+        live: base_deps.live.clone(),
+        backend: base_deps.backend.clone(),
+        broker: base_deps.broker.clone(),
+        archive: base_deps.archive.clone(),
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: base_deps.cfg.clone(),
+        sandbox: Some(Arc::new(ReplacedSandboxCleaner {
+            checked: checked.clone(),
+        })),
+        workflow: base_deps.workflow.clone(),
+        search: base_deps.search.clone(),
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .expect("session created");
+    let turn = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .next()
+        .expect("initial turn queued");
+    let task_id = turn.task_id().expect("task id");
+    let swarm_id = daimyo_types::ids::SwarmId::generate().to_string();
+    let mut tx = deps.store.engine_tx().await.unwrap();
+    sqlx::query(
+        "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at) \
+         VALUES ($1, $2, $3, 'user:shdrch', 'open', 3600, now() + interval '1 hour')",
+    )
+    .bind(&swarm_id)
+    .bind(ORG)
+    .bind(PROJECT)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET swarm_id = $2, swarm_alias = 'builder' WHERE id = $1")
+        .bind(created.id.as_str())
+        .bind(&swarm_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    daimyo_store::tasks::set_required_sandbox_pod_uid(&mut tx, &task_id, "pod-uid-old")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let (engine, shutdown) = start(deps.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let final_turn = loop {
+        let current = harness
+            .turns(&created.id)
+            .await
+            .into_iter()
+            .find(|t| t.id == turn.id)
+            .expect("turn row");
+        if current.state.is_terminal() {
+            break current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn did not fail on replaced sandbox: {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert!(
+        checked.load(std::sync::atomic::Ordering::SeqCst),
+        "drive_turn must call verify_required_sandbox before launching the turn"
+    );
+    assert_eq!(final_turn.state, TaskState::Failed);
+    assert_eq!(final_turn.failure_reason, Some(FailureReason::Start));
+    assert!(
+        final_turn
+            .failure_message
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("sandbox_replaced:"),
+        "expected sandbox_replaced failure message, got {:?}",
+        final_turn.failure_message
+    );
+    assert!(final_turn.a2a_task_id.is_none());
+    assert!(
+        backend.messages().is_empty(),
+        "no model call may be sent when sandbox pod was replaced: {:?}",
+        backend.messages()
+    );
+}
+
+#[tokio::test]
+async fn pod_replacement_adopted_admitted_turn_fails_before_model_call() {
+    struct ReplacedSandboxCleaner {
+        checked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl daimyo_engine::SandboxCleaner for ReplacedSandboxCleaner {
+        async fn delete_owned_by(&self, _workload: &daimyo_types::workload::Workload) {}
+
+        async fn verify_required_sandbox(
+            &self,
+            _org: &OrgName,
+            _swarm: &str,
+            _session: &str,
+            expected_uid: &str,
+        ) -> Result<(), String> {
+            self.checked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(format!(
+                "sandbox_replaced: expected pod {expected_uid}, observed pod-uid-new"
+            ))
+        }
+    }
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let (base_deps, backend) = deps_with_capture(&harness, RecordingBackend::new());
+    let sessions = Sessions::new(base_deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({}))))
+        .await
+        .expect("session created");
+
+    // First engine brings the pod up and finishes turn 1, leaving a live pod_handle.
+    let (engine1, shutdown1) = start(base_deps.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let row = harness.row(&created.id).await;
+        let first_done = harness
+            .turns(&created.id)
+            .await
+            .into_iter()
+            .next()
+            .is_some_and(|t| t.state.is_terminal());
+        if row.pod_handle.is_some() && first_done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not become hot with finished turn 1: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    shutdown1.cancel();
+    engine1.await.expect("engine 1 stops");
+
+    // Queue turn 2, mark it Admitted with a required pod UID, and clear the lease
+    // to simulate a restart that adopts an already-admitted guarded turn.
+    let sent = sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: ulid::Ulid::generate().to_string(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("second turn queued");
+    let task_id = sent.task.id.clone();
+    let messages_before = backend.messages().len();
+    let swarm_id = daimyo_types::ids::SwarmId::generate().to_string();
+    let mut tx = base_deps.store.engine_tx().await.unwrap();
+    sqlx::query(
+        "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at) \
+         VALUES ($1, $2, $3, 'user:shdrch', 'open', 3600, now() + interval '1 hour')",
+    )
+    .bind(&swarm_id)
+    .bind(ORG)
+    .bind(PROJECT)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sessions \
+         SET swarm_id = $2, swarm_alias = 'builder', lease_owner = NULL, lease_expires_at = NULL \
+         WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .bind(&swarm_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    daimyo_store::tasks::set_required_sandbox_pod_uid(&mut tx, &task_id, "pod-uid-old")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET state = 'admitted', updated_at = now() WHERE id = $1")
+        .bind(task_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Second engine adopts the live pod and the Admitted turn, then fails it via
+    // Launched -> StartFailed before sending any model call.
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut restart_cfg = base_deps.cfg.clone();
+    restart_cfg.replica_id = format!("restart-{}", ulid::Ulid::generate());
+    let restart_deps = Arc::new(EngineDeps {
+        store: base_deps.store.share(),
+        live: base_deps.live.clone(),
+        backend: base_deps.backend.clone(),
+        broker: base_deps.broker.clone(),
+        archive: base_deps.archive.clone(),
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: restart_cfg,
+        sandbox: Some(Arc::new(ReplacedSandboxCleaner {
+            checked: checked.clone(),
+        })),
+        workflow: base_deps.workflow.clone(),
+        search: base_deps.search.clone(),
+    });
+    let (engine2, shutdown2) = start(restart_deps);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let final_turn = loop {
+        let current = harness
+            .turns(&created.id)
+            .await
+            .into_iter()
+            .find(|t| t.id == task_id.as_str())
+            .expect("turn 2 row");
+        if current.state.is_terminal() {
+            break current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "adopted admitted turn did not fail on replaced sandbox: {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    shutdown2.cancel();
+    engine2.await.expect("engine 2 stops");
+
+    assert!(
+        checked.load(std::sync::atomic::Ordering::SeqCst),
+        "adopted Admitted turn must call verify_required_sandbox before launching"
+    );
+    assert_eq!(final_turn.state, TaskState::Failed);
+    assert_eq!(final_turn.failure_reason, Some(FailureReason::Start));
+    assert!(
+        final_turn
+            .failure_message
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("sandbox_replaced:"),
+        "expected sandbox_replaced failure message, got {:?}",
+        final_turn.failure_message
+    );
+    assert!(final_turn.a2a_task_id.is_none());
+    assert_eq!(
+        backend.messages().len(),
+        messages_before,
+        "no model call may be sent for an adopted Admitted turn when sandbox pod was replaced: {:?}",
+        backend.messages()
+    );
+}

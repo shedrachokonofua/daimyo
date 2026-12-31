@@ -37,8 +37,13 @@ mod swarm_launch;
 #[cfg(test)]
 mod swarm_launch_tests;
 mod swarm_sandbox;
+mod swarm_sandbox_prepare;
 mod swarm_sandbox_vfs;
 pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, SwarmTunnelRequest, container_count};
+pub use swarm_sandbox_prepare::{
+    PREPARE_OUTPUT_TAIL_BYTES, PrepareCommandResult, PrepareFailure, PrepareFailureKind,
+    PrepareRequest, PrepareResult, PrepareSandboxInfo, trim_tail_utf8,
+};
 
 /// How long an exec runs unless the caller asks for less (S3).
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1316,6 +1321,13 @@ impl SandboxService {
     /// returning whether the row moved: `false` when it was no longer
     /// `creating`, since a delete or the stale-create sweep got there first.
     async fn mark_ready(&self, id: &str, org: &OrgName, pod: &str) -> Result<bool> {
+        let pod_uid = self
+            .pods(org)
+            .get_opt(pod)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|p| p.metadata.uid);
         let mut tx = self.store.org_tx(org).await?;
         let changed = sandboxes::transition(
             &mut tx,
@@ -1326,6 +1338,9 @@ impl SandboxService {
         )
         .await?;
         if changed {
+            if let Some(uid) = pod_uid.as_deref() {
+                sandboxes::set_pod_uid(&mut tx, id, uid).await?;
+            }
             self.emit(&mut tx, org, id, SandboxState::Ready, None)
                 .await?;
         }

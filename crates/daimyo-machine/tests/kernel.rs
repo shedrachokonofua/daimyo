@@ -1658,3 +1658,205 @@ fn a_strict_handler_reads_the_fields_of_a_board_refusal() {
     }
     assert_eq!(errors("content"), ["states.watch.on[0].assign.last"]);
 }
+
+#[test]
+fn prepare_sandbox_validates_evaluates_and_guards_turn_arrival() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let def: MachineDef = serde_json::from_value(json!({
+        "version": 2,
+        "maxLifetime": "1h",
+        "allowUntyped": true,
+        "initial": "preparing",
+        "onError": "failed",
+        "data": {"initial": {"repo": "'org/app'", "commit": format!("'{commit}'"), "podUid": "''"}},
+        "states": {
+            "preparing": {
+                "timeout": {"after": "15m", "to": "failed"},
+                "enter": [{
+                    "prepareSandbox": {
+                        "name": "prep",
+                        "timeout": "5m",
+                        "checkout": {
+                            "path": "'repo'",
+                            "repo": "data.repo",
+                            "commit": "data.commit"
+                        },
+                        "commands": "['true', 'echo ok']"
+                    }
+                }],
+                "on": [
+                    {
+                        "event": {"kind": "sandboxPrepared", "name": "prep"},
+                        "when": "event.payload.ok == true",
+                        "to": "ready",
+                        "assign": {"podUid": "event.payload.sandbox.podUid"},
+                        "actions": [{
+                            "runTurn": {
+                                "input": "{}",
+                                "requireSandbox": {"podUid": "event.payload.sandbox.podUid"}
+                            }
+                        }]
+                    },
+                    {
+                        "event": {"kind": "sandboxPrepared", "name": "prep"},
+                        "when": "event.payload.ok == false",
+                        "to": "failed"
+                    }
+                ]
+            },
+            "ready": {
+                "timeout": {"after": "15m", "to": "failed"},
+                "busy": {"mode": "steer"},
+                "on": [
+                    {"event": {"kind": "turnEnded"}, "to": "done"}
+                ]
+            },
+            "done": {"terminal": true},
+            "failed": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let issues = validate(&def, &Environment::default());
+    assert!(
+        !issues.iter().any(|i| i.severity == Severity::Error),
+        "{issues:?}"
+    );
+    let mut h = Harness::start(def, json!({})).unwrap();
+    assert!(matches!(
+        h.effects.as_slice(),
+        [
+            Effect::EnterState { .. },
+            Effect::PrepareSandbox {
+                name,
+                timeout_secs: 300,
+                path,
+                repo,
+                commit: c,
+                commands,
+            }
+        ] if name == "prep"
+            && path == "repo"
+            && repo == "org/app"
+            && c == commit
+            && commands == &vec!["true".to_owned(), "echo ok".to_owned()]
+    ));
+
+    // Late completion from an earlier visit is ignored in supervised mode.
+    let mut late = item(
+        EventKind::SandboxPrepared,
+        Some("prep"),
+        json!({"ok": false, "sourceVisit": 99}),
+    );
+    late.author_kind = AuthorKind::Engine;
+    h.send(late).unwrap();
+    assert_eq!(h.state(), "preparing");
+
+    // Ready event triggers a queued turn (never steered) guarded by podUid.
+    h.send(item(
+        EventKind::SandboxPrepared,
+        Some("prep"),
+        json!({
+            "ok": true,
+            "commit": commit,
+            "head": commit,
+            "sandbox": {
+                "id": "sbx-1",
+                "slot": 0,
+                "image": "img@sha256:aa",
+                "podUid": "pod-uid-1"
+            },
+            "sourceVisit": 1
+        }),
+    ))
+    .unwrap();
+    assert_eq!(h.state(), "ready");
+    assert!(matches!(
+        h.turns().last().unwrap(),
+        Effect::RunTurn {
+            arrival: Arrival::Queue,
+            require_sandbox_pod_uid: Some(uid),
+            ..
+        } if uid == "pod-uid-1"
+    ));
+
+    // Empty commands list is valid and produces an empty vector.
+    let empty_cmds: MachineDef = serde_json::from_value(json!({
+        "initial": "preparing",
+        "states": {
+            "preparing": {
+                "enter": [{
+                    "prepareSandbox": {
+                        "name": "empty",
+                        "timeout": "1m",
+                        "checkout": {
+                            "path": "'app'",
+                            "repo": "'org/app'",
+                            "commit": format!("'{commit}'")
+                        },
+                        "commands": "[]"
+                    }
+                }]
+            }
+        }
+    }))
+    .unwrap();
+    let h_empty = Harness::start(empty_cmds, json!({})).unwrap();
+    assert!(matches!(
+        h_empty.effects.as_slice(),
+        [
+            Effect::EnterState { .. },
+            Effect::PrepareSandbox { commands, .. }
+        ] if commands.is_empty()
+    ));
+
+    // Reject path traversal and non-40-hex commits at evaluation time.
+    let bad_path: MachineDef = serde_json::from_value(json!({
+        "initial": "p",
+        "states": {"p": {"enter": [{"prepareSandbox": {
+            "name": "bad", "timeout": "1m",
+            "checkout": {
+                "path": "'../escape'",
+                "repo": "'org/app'",
+                "commit": format!("'{commit}'")
+            }
+        }}]}}
+    }))
+    .unwrap();
+    assert!(Harness::start(bad_path, json!({})).is_err());
+
+    let bad_commit: MachineDef = serde_json::from_value(json!({
+        "initial": "p",
+        "states": {"p": {"enter": [{"prepareSandbox": {
+            "name": "bad", "timeout": "1m",
+            "checkout": {"path": "'app'", "repo": "'org/app'", "commit": "'not-a-sha'"}
+        }}]}}
+    }))
+    .unwrap();
+    assert!(Harness::start(bad_commit, json!({})).is_err());
+}
+
+#[test]
+fn legacy_machine_definition_omits_sandbox_prepare_fields() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "work",
+        "states": {
+            "work": {
+                "enter": [{"runTurn": {"operation": "chat"}}]
+            }
+        }
+    }))
+    .unwrap();
+    let serialized = serde_json::to_value(&def).unwrap();
+    let run_turn = serialized["states"]["work"]["enter"][0]["runTurn"]
+        .as_object()
+        .unwrap();
+    assert!(!run_turn.contains_key("requireSandbox"));
+    let h = Harness::start(def, json!({})).unwrap();
+    let effect_json = serde_json::to_value(h.turns()[0]).unwrap();
+    assert!(
+        !effect_json
+            .as_object()
+            .unwrap()
+            .contains_key("requireSandboxPodUid")
+    );
+}

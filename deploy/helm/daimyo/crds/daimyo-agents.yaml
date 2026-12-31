@@ -1209,6 +1209,8 @@ spec:
                                   - requestApproval
                                 - required:
                                   - withdrawApproval
+                                - required:
+                                  - prepareSandbox
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -1450,6 +1452,45 @@ spec:
                                     required:
                                     - input
                                     type: object
+                                  prepareSandbox:
+                                    description: |-
+                                      Prepare the member session's sandbox checkout and run ordered shell
+                                      commands inside it. Its outcome comes back once as `sandboxPrepared`
+                                      (contract `sandbox-prepare-v1`).
+                                    properties:
+                                      checkout:
+                                        description: Checkout specification inside the sandbox working directory.
+                                        properties:
+                                          commit:
+                                            description: CEL expression evaluating to a 40-character hex commit SHA.
+                                            type: string
+                                          path:
+                                            description: CEL expression evaluating to a directory relative to the sandbox working directory.
+                                            type: string
+                                          repo:
+                                            description: CEL expression evaluating to a git repo path (for example `org/app`).
+                                            type: string
+                                        required:
+                                        - commit
+                                        - path
+                                        - repo
+                                        type: object
+                                      commands:
+                                        description: CEL expression evaluating to `string[]`, run in order in the checkout.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Event name delivered on `sandboxPrepared`.
+                                        type: string
+                                      timeout:
+                                        description: Total budget covering allocation, checkout and commands.
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                    required:
+                                    - checkout
+                                    - name
+                                    - timeout
+                                    type: object
                                   recruit:
                                     description: Recruit a swarm member (#15).
                                     properties:
@@ -1668,6 +1709,16 @@ spec:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
                                         type: string
+                                      requireSandbox:
+                                        description: Guard requiring the turn to run only in this sandbox pod UID.
+                                        nullable: true
+                                        properties:
+                                          podUid:
+                                            description: CEL expression evaluating to the expected Kubernetes pod UID string.
+                                            type: string
+                                        required:
+                                        - podUid
+                                        type: object
                                       retry:
                                         description: Opt in to safe launch retries.
                                         nullable: true
@@ -3178,6 +3229,8 @@ spec:
                                   - requestApproval
                                 - required:
                                   - withdrawApproval
+                                - required:
+                                  - prepareSandbox
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -3419,6 +3472,45 @@ spec:
                                     required:
                                     - input
                                     type: object
+                                  prepareSandbox:
+                                    description: |-
+                                      Prepare the member session's sandbox checkout and run ordered shell
+                                      commands inside it. Its outcome comes back once as `sandboxPrepared`
+                                      (contract `sandbox-prepare-v1`).
+                                    properties:
+                                      checkout:
+                                        description: Checkout specification inside the sandbox working directory.
+                                        properties:
+                                          commit:
+                                            description: CEL expression evaluating to a 40-character hex commit SHA.
+                                            type: string
+                                          path:
+                                            description: CEL expression evaluating to a directory relative to the sandbox working directory.
+                                            type: string
+                                          repo:
+                                            description: CEL expression evaluating to a git repo path (for example `org/app`).
+                                            type: string
+                                        required:
+                                        - commit
+                                        - path
+                                        - repo
+                                        type: object
+                                      commands:
+                                        description: CEL expression evaluating to `string[]`, run in order in the checkout.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Event name delivered on `sandboxPrepared`.
+                                        type: string
+                                      timeout:
+                                        description: Total budget covering allocation, checkout and commands.
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                    required:
+                                    - checkout
+                                    - name
+                                    - timeout
+                                    type: object
                                   recruit:
                                     description: Recruit a swarm member (#15).
                                     properties:
@@ -3637,6 +3729,16 @@ spec:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
                                         type: string
+                                      requireSandbox:
+                                        description: Guard requiring the turn to run only in this sandbox pod UID.
+                                        nullable: true
+                                        properties:
+                                          podUid:
+                                            description: CEL expression evaluating to the expected Kubernetes pod UID string.
+                                            type: string
+                                        required:
+                                        - podUid
+                                        type: object
                                       retry:
                                         description: Opt in to safe launch retries.
                                         nullable: true
@@ -3901,6 +4003,8 @@ spec:
                                         - requestApproval
                                       - required:
                                         - withdrawApproval
+                                      - required:
+                                        - prepareSandbox
                                       properties:
                                         acquireLease:
                                           description: Acquire a lease (#16).
@@ -4142,6 +4246,45 @@ spec:
                                           required:
                                           - input
                                           type: object
+                                        prepareSandbox:
+                                          description: |-
+                                            Prepare the member session's sandbox checkout and run ordered shell
+                                            commands inside it. Its outcome comes back once as `sandboxPrepared`
+                                            (contract `sandbox-prepare-v1`).
+                                          properties:
+                                            checkout:
+                                              description: Checkout specification inside the sandbox working directory.
+                                              properties:
+                                                commit:
+                                                  description: CEL expression evaluating to a 40-character hex commit SHA.
+                                                  type: string
+                                                path:
+                                                  description: CEL expression evaluating to a directory relative to the sandbox working directory.
+                                                  type: string
+                                                repo:
+                                                  description: CEL expression evaluating to a git repo path (for example `org/app`).
+                                                  type: string
+                                              required:
+                                              - commit
+                                              - path
+                                              - repo
+                                              type: object
+                                            commands:
+                                              description: CEL expression evaluating to `string[]`, run in order in the checkout.
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: Event name delivered on `sandboxPrepared`.
+                                              type: string
+                                            timeout:
+                                              description: Total budget covering allocation, checkout and commands.
+                                              pattern: ^[0-9]+(s|m|h|d)$
+                                              type: string
+                                          required:
+                                          - checkout
+                                          - name
+                                          - timeout
+                                          type: object
                                         recruit:
                                           description: Recruit a swarm member (#15).
                                           properties:
@@ -4360,6 +4503,16 @@ spec:
                                               description: Operation; the state's operation when absent.
                                               nullable: true
                                               type: string
+                                            requireSandbox:
+                                              description: Guard requiring the turn to run only in this sandbox pod UID.
+                                              nullable: true
+                                              properties:
+                                                podUid:
+                                                  description: CEL expression evaluating to the expected Kubernetes pod UID string.
+                                                  type: string
+                                              required:
+                                              - podUid
+                                              type: object
                                             retry:
                                               description: Opt in to safe launch retries.
                                               nullable: true
@@ -4625,6 +4778,7 @@ spec:
                                         - callEnded
                                         - effectEnded
                                         - approvalResolved
+                                        - sandboxPrepared
                                         type: string
                                       name:
                                         description: The item name (`*` suffix matches a prefix).

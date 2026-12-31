@@ -2,6 +2,11 @@
 # Reject duplicate numeric SQLx migration prefixes in the working tree and, on
 # merge request pipelines, against both the MR target branch and default branch
 # so stale branches cannot silently collide with migrations already on main.
+# For a non-default target branch, ignore a target file only when it exists in
+# CI_MERGE_REQUEST_DIFF_BASE_SHA and no longer exists in the working tree.
+# Files added to the target branch after the base commit remain in the check.
+# The default branch is always compared in full. If
+# CI_MERGE_REQUEST_DIFF_BASE_SHA is set and cannot be read, fail with exit 1.
 set -euo pipefail
 
 migrations_dir="${1:-crates/daimyo-store/migrations}"
@@ -55,14 +60,62 @@ local_versions, errors = parse_entries(local_names, check_files=migrations_dir)
 if not local_versions:
     errors.append(f"No SQL migrations found in {migrations_dir}")
 
+def load_base_names(base_sha, dir_posix):
+    present = subprocess.run(
+        ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    ref = base_sha
+    if present.returncode != 0:
+        fetch = subprocess.run(
+            ["git", "fetch", "--no-tags", "--depth=1", "origin", base_sha],
+            capture_output=True,
+            text=True,
+        )
+        if fetch.returncode != 0:
+            return None, (
+                f"Failed to fetch CI_MERGE_REQUEST_DIFF_BASE_SHA ({base_sha}) "
+                f"for migration collision check: {fetch.stderr.strip()}"
+            )
+        ref = "FETCH_HEAD"
+    listing = subprocess.run(
+        ["git", "ls-tree", "--name-only", ref, "--", dir_posix + "/"],
+        capture_output=True,
+        text=True,
+    )
+    if listing.returncode != 0:
+        return None, (
+            f"Failed to list {dir_posix}/ at CI_MERGE_REQUEST_DIFF_BASE_SHA "
+            f"({base_sha}): {listing.stderr.strip()}"
+        )
+    return {
+        pathlib.PurePosixPath(line).name
+        for line in listing.stdout.splitlines()
+        if line.strip()
+    }, None
+
+
 if os.environ.get("CI_PIPELINE_SOURCE") == "merge_request_event":
+    default_branch = os.environ.get("CI_DEFAULT_BRANCH", "").strip()
     branches = []
     for key in ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "CI_DEFAULT_BRANCH"):
         branch = os.environ.get(key, "").strip()
         if branch and branch not in branches:
             branches.append(branch)
     dir_posix = migrations_dir.as_posix()
+    local_name_set = set(local_names)
+    base_sha = os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "").strip()
+    base_names = None
+    base_failed = False
+    if base_sha:
+        base_names, base_err = load_base_names(base_sha, dir_posix)
+        if base_err is not None:
+            errors.append(base_err)
+            base_failed = True
     for branch in branches:
+        if branch != default_branch and base_failed:
+            continue
         fetch = subprocess.run(
             ["git", "fetch", "--no-tags", "--depth=1", "origin", branch],
             capture_output=True,
@@ -89,6 +142,12 @@ if os.environ.get("CI_PIPELINE_SOURCE") == "merge_request_event":
             for line in listing.stdout.splitlines()
             if line.strip()
         ]
+        if branch != default_branch and base_names is not None:
+            remote_names = [
+                name
+                for name in remote_names
+                if not (name in base_names and name not in local_name_set)
+            ]
         remote_versions, remote_errors = parse_entries(remote_names)
         for err in remote_errors:
             errors.append(f"origin/{branch}: {err}")

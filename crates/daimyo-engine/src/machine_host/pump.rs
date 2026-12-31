@@ -655,6 +655,7 @@ pub(super) async fn apply_decision(
                 arrival,
                 capabilities,
                 context,
+                require_sandbox_pod_uid,
             } => {
                 let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
                     continue;
@@ -699,6 +700,7 @@ pub(super) async fn apply_decision(
                     capabilities,
                     withheld,
                     *context,
+                    require_sandbox_pod_uid.as_deref(),
                 )
                 .await;
                 if let (Some(policy), Ok(view)) = (retry, &turn)
@@ -759,6 +761,7 @@ pub(super) async fn apply_decision(
                     &caps,
                     withheld,
                     ContextPolicy::Carry,
+                    None,
                 )
                 .await;
                 settle_turn(conn, instance, row, arrival, &key, turn, out).await?;
