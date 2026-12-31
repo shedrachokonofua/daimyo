@@ -16,15 +16,16 @@
 //! [`Approvals::report_tool_call`], and [`Approvals::sweep_tool_approvals`]
 //! expires unresolved approvals and cancels the ones whose task ended.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use daimyo_authz::{Action, AuthzRequest, ListDecision, Resource};
+use daimyo_authz::{Action, Authorizer, AuthzRequest, ListDecision, Resource};
 use daimyo_store::approvals::{self, ApprovalKind, ApprovalRow, ApprovalState, NewToolApproval};
 use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
-use daimyo_store::{session_jobs, sessions, tasks, workflow_runs};
-use daimyo_types::ids::{OrgName, ProjectName, SessionId, TaskId};
+use daimyo_store::{machine_approvals, session_jobs, sessions, swarms, tasks, workflow_runs};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::jobs::JobState;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -39,7 +40,9 @@ use crate::admission::AuthzSource;
 use crate::engine::WorkflowDeps;
 use crate::error::{conflict, denied, into_problem, invalid_input, not_found};
 use crate::events::{emit_approval, emit_tool_approval};
-use crate::view::{ApprovalQuery, ApprovalView, Page, Resolution, ToolApprovalView};
+use crate::view::{
+    ApprovalQuery, ApprovalView, MachineHostView, Page, Resolution, ToolApprovalView,
+};
 
 /// The audit action of one tool-call decision (§9.4, §15.2).
 const TOOL_CALL_ACTION: &str = "tool::call";
@@ -270,7 +273,10 @@ impl Approvals {
     /// Lists open approvals belonging to runtime swarm `swarm` (SPEC-0005 §5.2).
     ///
     /// Permits both the swarm owner (via `swarm::read`) and any assigned human
-    /// approver (via `approval::read`).
+    /// approver (via `approval::read`). A machine approval also names its
+    /// `machine_host` when the caller may read both the swarm and that
+    /// machine: `swarm::read` for a swarm host, `session::read` for a session
+    /// host.
     pub async fn list_for_swarm(
         &self,
         principal: &Principal,
@@ -330,10 +336,83 @@ impl Approvals {
                 items.push(view);
             }
         }
+        if can_read_swarm {
+            self.attach_machine_hosts(principal, &authorizer, &swarm_row, &mut items)
+                .await?;
+        }
         Ok(Page {
             items,
             next_cursor: None,
         })
+    }
+
+    /// Sets `machine_host` on the machine approvals in `items`, for a caller
+    /// who already may read the swarm. A link that does not hold stays unset.
+    /// One query covers the whole page, and its failure fails the listing.
+    async fn attach_machine_hosts(
+        &self,
+        principal: &Principal,
+        authorizer: &Authorizer,
+        swarm_row: &swarms::SwarmRow,
+        items: &mut [ApprovalView],
+    ) -> Result<(), Problem> {
+        let ids: Vec<String> = items
+            .iter()
+            .filter(|view| view.kind == ApprovalKind::Machine.as_str())
+            .map(|view| view.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let org = swarm_row.org().map_err(into_problem)?;
+        let project = swarm_row.project_name().map_err(into_problem)?;
+        let swarm = swarm_row.swarm_id().map_err(into_problem)?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(into_problem)?;
+        let links = machine_approvals::host_links(&mut conn, &org, &project, &swarm, &ids)
+            .await
+            .map_err(into_problem)?;
+        drop(conn);
+
+        let mut hosts = HashMap::new();
+        for link in links {
+            // The query admits a swarm host only for this swarm, which the
+            // caller reads. A session host has its own read policy.
+            let readable = match (&link.agent, &link.turn_operation, &link.owner) {
+                (Some(agent), Some(operation), Some(owner)) => {
+                    authorizer
+                        .evaluate(&AuthzRequest {
+                            principal: principal.clone(),
+                            action: Action::SessionRead,
+                            resource: Resource::Session {
+                                org: org.clone(),
+                                project: project.clone(),
+                                agent: AgentName::new(agent).map_err(into_problem)?,
+                                session: SessionId::new(&link.host_id).map_err(into_problem)?,
+                                owner: owner.clone(),
+                                call: format!("{agent}.{operation}"),
+                            },
+                            context: daimyo_authz::AuthzContext::default(),
+                        })
+                        .allowed
+                }
+                _ => link.host_kind == "swarm",
+            };
+            if readable {
+                hosts.insert(
+                    link.approval_id,
+                    MachineHostView {
+                        kind: link.host_kind,
+                        id: link.host_id,
+                        instance_id: link.instance_id,
+                        key: link.key,
+                    },
+                );
+            }
+        }
+        for view in items {
+            view.machine_host = hosts.remove(&view.id);
+        }
+        Ok(())
     }
 
     /// Resolves an open approval with `resolution`.

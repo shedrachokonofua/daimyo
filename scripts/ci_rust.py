@@ -129,6 +129,10 @@ def command(lane, packages):
     if packages is None:
         return args + ["--workspace"] + (["--exclude", ENGINE] if lane == "workspace" else [])
     chosen = [name for name in packages if lane == "combined" or name != ENGINE]
+    # The sandbox tests run the daimyo-exec program. Cargo builds it only when
+    # its own package is selected, not for the sandbox's library dependency.
+    if "daimyo-sandbox" in chosen and "daimyo-exec" not in chosen:
+        chosen.append("daimyo-exec")
     return args + [arg for name in chosen for arg in ("-p", name)] if chosen else []
 
 

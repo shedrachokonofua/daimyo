@@ -14,7 +14,7 @@
 use chrono::{DateTime, Utc};
 use daimyo_kernel::approval;
 use daimyo_types::events::{APPROVAL_V1, CloudEvent, approval_resource, source, subject_token};
-use daimyo_types::ids::{OrgName, ProjectName};
+use daimyo_types::ids::{OrgName, ProjectName, SwarmId};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnection;
 
@@ -181,6 +181,61 @@ pub async fn link(conn: &mut PgConnection, id: &str) -> Result<Option<(String, S
     )
     .bind(id)
     .fetch_optional(conn)
+    .await?)
+}
+
+/// The machine host that owns one swarm approval.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct HostLink {
+    /// The approval this link belongs to.
+    pub approval_id: String,
+    /// The approval's correlation key.
+    pub key: String,
+    /// The durable machine instance.
+    pub instance_id: String,
+    /// `session` or `swarm`.
+    pub host_kind: String,
+    /// The hosting session or swarm.
+    pub host_id: String,
+    /// The hosting session's agent; `None` for a swarm host.
+    pub agent: Option<String>,
+    /// The hosting session's turn operation; `None` for a swarm host.
+    pub turn_operation: Option<String>,
+    /// The hosting session's owner; `None` for a swarm host.
+    pub owner: Option<String>,
+}
+
+/// The host links of `approval_ids`, in one query. A row is returned only
+/// when the approval, its machine instance and the host all belong to
+/// `org`, `project` and `swarm`; any other link is absent from the result.
+///
+/// The engine role bypasses row security, so every scope is a predicate here.
+pub async fn host_links(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    swarm: &SwarmId,
+    approval_ids: &[String],
+) -> Result<Vec<HostLink>> {
+    Ok(sqlx::query_as(
+        "SELECT a.id AS approval_id, a.machine_key AS key, mi.id AS instance_id, \
+                mi.host_kind, mi.host_id, s.agent, s.turn_operation, s.owner \
+         FROM approvals a \
+         JOIN machine_instances mi ON mi.id = a.machine_instance_id \
+              AND mi.org_id = a.org_id AND mi.project = a.project \
+         LEFT JOIN sessions s ON mi.host_kind = 'session' AND s.id = mi.host_id \
+              AND s.org_id = a.org_id AND s.project = a.project AND s.swarm_id = a.swarm_id \
+         WHERE a.id = ANY($4) AND a.kind = 'machine' \
+           AND a.org_id = $1 AND a.project = $2 AND a.swarm_id = $3 \
+           AND a.machine_key <> '' AND mi.id <> '' AND mi.host_id <> '' \
+           AND ((mi.host_kind = 'swarm' AND mi.host_id = a.swarm_id) \
+                OR (mi.host_kind = 'session' AND s.id IS NOT NULL))",
+    )
+    .bind(org.as_str())
+    .bind(project.as_str())
+    .bind(swarm.as_str())
+    .bind(approval_ids)
+    .fetch_all(conn)
     .await?)
 }
 

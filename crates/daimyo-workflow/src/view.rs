@@ -232,6 +232,35 @@ pub struct ApprovalView {
     pub expires_at: Option<DateTime<Utc>>,
     /// When the approval was created.
     pub created_at: DateTime<Utc>,
+    /// The machine that owns a `machine` approval. Only the swarm listing
+    /// sets it, for a caller who may read that machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_host: Option<MachineHostView>,
+}
+
+/// The durable owner of a machine approval.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineHostView {
+    /// `session` or `swarm`.
+    pub kind: String,
+    /// The hosting session or swarm.
+    pub id: String,
+    /// The durable machine instance.
+    pub instance_id: String,
+    /// The approval's opaque correlation key.
+    pub key: String,
+}
+
+impl std::fmt::Debug for MachineHostView {
+    /// Leaves out the correlation key, so that it cannot reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineHostView")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("instance_id", &self.instance_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApprovalView {
@@ -263,6 +292,7 @@ impl ApprovalView {
             resolved_by: row.resolved_by.clone(),
             expires_at: row.expires_at,
             created_at: row.created_at,
+            machine_host: None,
         })
     }
 }

@@ -176,6 +176,8 @@ struct Fixture {
     svc_issuer: TestIssuer,
     task_issuer: Arc<TaskTokenIssuer>,
     store: Store,
+    /// The admin URL of this fixture's database.
+    database: String,
 }
 
 impl Fixture {
@@ -277,6 +279,7 @@ impl Fixture {
             axum::serve(listener, served).await.ok();
         });
         Self {
+            database,
             app,
             base,
             user_issuer,
@@ -1702,4 +1705,277 @@ async fn places_in_a_lease_group_http_roundtrip() {
             .await;
         assert!(st.is_client_error(), "{st}");
     }
+}
+
+/// Inserts a machine instance with id `id` for the host.
+async fn machine_instance(fx: &Fixture, id: &str, org: &str, host_kind: &str, host_id: &str) {
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    let inserted = daimyo_store::machines::insert(
+        &mut tx,
+        &daimyo_store::machines::NewInstance {
+            id: id.to_owned(),
+            org_id: org.to_owned(),
+            project: PROJECT.to_owned(),
+            host_kind: host_kind.to_owned(),
+            host_id: host_id.to_owned(),
+            def: json!({}),
+            def_hash: "synthetic".to_owned(),
+            revision: None,
+            snapshot: json!({}),
+            state: "waiting".to_owned(),
+            ceiling: json!({}),
+            principal: json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(inserted, "one instance per host: {host_kind}/{host_id}");
+    tx.commit().await.unwrap();
+}
+
+/// Opens a machine approval on `instance` the way the machine runtime does.
+async fn machine_approval(fx: &Fixture, id: &str, swarm: &str, instance: &str, key: &str) {
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    daimyo_store::machine_approvals::open(
+        &mut tx,
+        &daimyo_store::machine_approvals::NewMachineApproval {
+            id: id.to_owned(),
+            org: ORG.to_owned(),
+            project: PROJECT.to_owned(),
+            instance_id: instance.to_owned(),
+            key: key.to_owned(),
+            title: "Synthetic question".to_owned(),
+            description: None,
+            assignees: vec!["user:shdrch".to_owned()],
+            form: json!({}),
+            decisions: vec!["approve".to_owned(), "reject".to_owned()],
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            swarm_id: Some(swarm.to_owned()),
+            effect: format!("effect-{id}"),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// Creates a swarm and returns `(swarm, member sessions)`.
+async fn swarm_with_members(
+    fx: &Fixture,
+    token: &str,
+    key: &str,
+    aliases: &[&str],
+) -> (String, Vec<String>) {
+    let members: Vec<Value> = aliases
+        .iter()
+        .map(|alias| json!({ "agent": AGENT, "operation": OPERATION, "alias": alias }))
+        .collect();
+    let (status, created) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            token,
+            Some(key),
+            Some(json!({
+                "ttl": "2h",
+                "budgetUsd": 4.0,
+                "memberTurnBudgetUsd": 1.0,
+                "maxHops": 6,
+                "approvers": ["user:shdrch"],
+                "members": members,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create swarm: {created}");
+    let sessions = created["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["sessionId"].as_str().unwrap().to_owned())
+        .collect();
+    (created["id"].as_str().unwrap().to_owned(), sessions)
+}
+
+/// `machineHost` of every listed approval, by approval id.
+fn hosts(page: &Value) -> Vec<(String, Value)> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["id"].as_str().unwrap().to_owned(),
+                item.get("machineHost").cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn swarm_approval_listing_names_the_machine_host_to_machine_readers_only() {
+    let fx = Fixture::new().await;
+    let metatron = fx.service_token("metatron");
+    let shdrch = fx.user_token("shdrch");
+    let auditor = fx.user_token("auditor");
+    let stranger = fx.user_token("stranger");
+
+    let (swarm, members) = swarm_with_members(&fx, &metatron, "host-a", &["recon", "auth"]).await;
+    let (other_swarm, other_members) =
+        swarm_with_members(&fx, &metatron, "host-b", &["recon"]).await;
+
+    // `auditor` reads this swarm and no session.
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    daimyo_store::policies::upsert(
+        &mut tx,
+        ORG,
+        "auditor-reads-swarms",
+        None,
+        r#"permit(principal == User::"user:auditor", action == Action::"swarm::read", resource);"#,
+        chrono::Utc::now(),
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Valid links: a swarm host and a session host.
+    machine_instance(&fx, "instance-swarm", ORG, "swarm", &swarm).await;
+    machine_instance(&fx, "instance-session", ORG, "session", &members[0]).await;
+    // Links that do not hold for this swarm.
+    machine_instance(&fx, "instance-other-swarm", ORG, "swarm", &other_swarm).await;
+    machine_instance(
+        &fx,
+        "instance-other-session",
+        ORG,
+        "session",
+        &other_members[0],
+    )
+    .await;
+    machine_instance(
+        &fx,
+        "instance-unknown-session",
+        ORG,
+        "session",
+        "session-gone",
+    )
+    .await;
+    machine_instance(
+        &fx,
+        "instance-other-org",
+        "elsewhere",
+        "session",
+        &members[1],
+    )
+    .await;
+    machine_instance(&fx, "", ORG, "session", "session-empty").await;
+
+    machine_approval(&fx, "apr_01", &swarm, "instance-swarm", "owner-ask:e1:2").await;
+    machine_approval(
+        &fx,
+        "apr_02",
+        &swarm,
+        "instance-session",
+        "owner-release:release:e1r1:group-a:2",
+    )
+    .await;
+    machine_approval(&fx, "apr_03", &swarm, "instance-other-swarm", "k3").await;
+    machine_approval(&fx, "apr_04", &swarm, "instance-other-session", "k4").await;
+    machine_approval(&fx, "apr_05", &swarm, "instance-unknown-session", "k5").await;
+    machine_approval(&fx, "apr_06", &swarm, "instance-other-org", "k6").await;
+    machine_approval(&fx, "apr_07", &swarm, "", "k7").await;
+    machine_approval(&fx, "apr_08", &swarm, "instance-swarm", "").await;
+    // A tool approval keeps its tool-call session and names no machine.
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    sqlx::query(
+        "INSERT INTO approvals (id, org_id, project, kind, title, assignees, decisions, state, \
+         expires_at, swarm_id, session_id, task_id, tool, arguments) \
+         VALUES ('apr_09', $1, $2, 'tool', 'Synthetic tool call', '{user:shdrch}', \
+         '{allow_once,deny}', 'open', now() + interval '1 hour', $3, $4, 'task-tool', 'bash', '{}')",
+    )
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(&swarm)
+    .bind(&members[0])
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let uri = format!("/v1/approvals?org={ORG}&swarm={swarm}&state=open");
+    let swarm_host = json!({
+        "kind": "swarm",
+        "id": swarm,
+        "instanceId": "instance-swarm",
+        "key": "owner-ask:e1:2",
+    });
+    let session_host = json!({
+        "kind": "session",
+        "id": members[0],
+        "instanceId": "instance-session",
+        "key": "owner-release:release:e1r1:group-a:2",
+    });
+    let expected = |swarm_host: &Value, session_host: &Value| -> Vec<(String, Value)> {
+        (1..=9)
+            .rev()
+            .map(|n| {
+                let host = match n {
+                    1 => swarm_host.clone(),
+                    2 => session_host.clone(),
+                    _ => Value::Null,
+                };
+                (format!("apr_{n:02}"), host)
+            })
+            .collect()
+    };
+
+    let (status, page) = fx.json_req("GET", &uri, &metatron, None, None).await;
+    assert_eq!(status, StatusCode::OK, "owner lists: {page}");
+    assert_eq!(hosts(&page), expected(&swarm_host, &session_host));
+    assert!(page.get("nextCursor").is_none_or(Value::is_null), "{page}");
+    assert_eq!(page["items"][0]["session"], json!(members[0]));
+    assert!(page["items"][8].get("session").is_none(), "{page}");
+
+    // Swarm read without session read: only the swarm host is named.
+    let (status, page) = fx.json_req("GET", &uri, &auditor, None, None).await;
+    assert_eq!(status, StatusCode::OK, "auditor lists: {page}");
+    assert_eq!(hosts(&page), expected(&swarm_host, &Value::Null));
+    assert!(!page.to_string().contains("owner-release:"), "{page}");
+
+    // An assignee keeps every approval and learns no host or key.
+    let (status, page) = fx.json_req("GET", &uri, &shdrch, None, None).await;
+    assert_eq!(status, StatusCode::OK, "assignee lists: {page}");
+    assert_eq!(hosts(&page), expected(&Value::Null, &Value::Null));
+    assert!(!page.to_string().contains("owner-"), "{page}");
+
+    // The inbox without a swarm is not this projection.
+    let (status, page) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/approvals?org={ORG}"),
+            &shdrch,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "inbox: {page}");
+    assert_eq!(hosts(&page).len(), 9);
+    assert!(!page.to_string().contains("machineHost"), "{page}");
+
+    // Nothing leaks to a stranger or across tenants.
+    let (_, page) = fx.json_req("GET", &uri, &stranger, None, None).await;
+    assert!(!page.to_string().contains("owner-"), "{page}");
+    let elsewhere = format!("/v1/approvals?org=elsewhere&swarm={swarm}&state=open");
+    let (status, page) = fx.json_req("GET", &elsewhere, &metatron, None, None).await;
+    assert_ne!(status, StatusCode::OK, "other org: {page}");
+    assert!(!page.to_string().contains("owner-"), "{page}");
+
+    // A failed host lookup fails the listing instead of answering without it.
+    let admin = sqlx::PgPool::connect(&fx.database).await.unwrap();
+    sqlx::query("REVOKE SELECT ON machine_instances FROM daimyo_engine")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let (status, page) = fx.json_req("GET", &uri, &metatron, None, None).await;
+    assert!(status.is_server_error(), "{status}: {page}");
+    assert!(page.get("items").is_none(), "{page}");
 }
