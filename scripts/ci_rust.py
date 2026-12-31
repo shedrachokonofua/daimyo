@@ -5,10 +5,21 @@ import json
 import os
 from pathlib import Path
 import re
+import select as io_select
 import subprocess
+import sys
+import time
 
 MIGRATIONS = Path("crates/daimyo-store/migrations")
 ENGINE = "daimyo-engine"
+# The log reader shows the last 262,144 bytes of a job. This bounds the repeated
+# output, and leaves room for the line per binary and the runner's timestamps.
+RECAP_LIMIT = 100 * 1024
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Cargo's line before each test binary, or before a crate's doc tests.
+HEADING = re.compile(r"\s+(?:Running (?P<target>.+?\.rs) \((?:.*[/\\])?(?P<binary>[^/\\]+-[0-9a-f]{16})\)"
+                     r"|(?P<doc>Doc-tests \S+))")
+TEST_FILE = re.compile(r"(?:crates|bins)/[^/]+/(tests/[^/]+\.rs)")
 
 
 def check_migrations(directory=MIGRATIONS):
@@ -78,22 +89,34 @@ def run(*args):
     return subprocess.check_output(args, encoding="utf-8", stderr=subprocess.PIPE)
 
 
+class NoBase(Exception):
+    """This pipeline has no merge request diff to read."""
+
+
+def changed_paths(env):
+    """Paths that differ between the merge request diff base and the checkout."""
+    base = env.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
+    if not re.fullmatch(r"[a-f0-9]{40}", base) or base == "0" * 40:
+        raise NoBase("missing MR base")
+    if env.get("CI_COMMIT_SHA") != run("git", "rev-parse", "HEAD").strip():
+        raise NoBase("checkout does not match MR")
+    run("git", "merge-base", "--is-ancestor", base, "HEAD")
+    paths = run("git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD").split("\0")
+    return [p for p in paths if p]
+
+
 def select(env):
     if not (env.get("CI_PIPELINE_SOURCE") == "merge_request_event"
             and env.get("CI_COMMIT_REF_PROTECTED") == "false"
             and env.get("CI_MERGE_REQUEST_EVENT_TYPE") == "detached"
             and env.get("DAIMYO_FULL_TESTS", "0") == "0"):
         return None, "full validation required"
-    base = env.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
-    if not re.fullmatch(r"[a-f0-9]{40}", base) or base == "0" * 40:
-        return None, "missing MR base"
     try:
-        if env.get("CI_COMMIT_SHA") != run("git", "rev-parse", "HEAD").strip():
-            return None, "checkout does not match MR"
-        run("git", "merge-base", "--is-ancestor", base, "HEAD")
-        paths = run("git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD").split("\0")
+        paths = changed_paths(env)
         meta = json.loads(run("cargo", "metadata", "--no-deps", "--format-version=1", "--locked", "--offline"))
-        picked = affected(meta, [p for p in paths if p])
+        picked = affected(meta, paths)
+    except NoBase as exc:
+        return None, str(exc)
     except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
         return None, f"cannot establish complete selection ({type(exc).__name__})"
     return (picked, "reverse dependency closure") if picked else (None, "shared or unknown inputs")
@@ -107,6 +130,144 @@ def command(lane, packages):
         return args + ["--workspace"] + (["--exclude", ENGINE] if lane == "workspace" else [])
     chosen = [name for name in packages if lane == "combined" or name != ENGINE]
     return args + [arg for name in chosen for arg in ("-p", name)] if chosen else []
+
+
+class TestBinary:
+    def __init__(self, label, repeat):
+        self.label = label
+        self.result = None
+        self.output = bytearray() if repeat else None  # emptied once it cannot fit
+        self.size = 0
+
+
+class Recap:
+    """Follows cargo test output and renders what the end of the job log repeats."""
+
+    def __init__(self, env):
+        self.binaries = []
+        self.changed, self.unavailable = [], None
+        try:
+            self.changed = [p for p in changed_paths(env) if TEST_FILE.fullmatch(p)]
+        except NoBase as exc:
+            self.unavailable = str(exc)
+        except Exception as exc:  # The recap must never stop the test run.
+            self.unavailable = type(exc).__name__
+        # Cargo names a target relative to its package, so two packages with the
+        # same file name both match.
+        self.targets = {TEST_FILE.fullmatch(p)[1] for p in self.changed}
+
+    def feed(self, line):
+        """Take one line of output, with its newline and any color codes."""
+        text = ANSI.sub("", line.decode("utf-8", "replace")).rstrip("\r\n")
+        heading = HEADING.fullmatch(text)
+        if heading:
+            target = heading["target"]
+            label = f"{target} ({heading['binary']})" if target else heading["doc"]
+            self.binaries.append(TestBinary(label, target in self.targets))
+        if not self.binaries:
+            return
+        binary = self.binaries[-1]
+        if text.startswith("test result:"):
+            binary.result = line.rstrip(b"\r\n")
+        if binary.output is not None:
+            binary.size += len(line)
+            if binary.size <= RECAP_LIMIT:
+                binary.output += line
+            else:
+                binary.output.clear()
+
+    def render(self):
+        out = bytearray(b"\n== Rust test recap ==\n")
+
+        def say(text):
+            out.extend(text.encode("utf-8", "replace") + b"\n")
+
+        if self.unavailable:
+            say(f"No valid merge request base ({self.unavailable}). Changed test output is not repeated.")
+        else:
+            say(f"-- Output of changed test files: {', '.join(self.changed) or 'none changed'}")
+            used, left_out = 0, []
+            for binary in self.binaries:
+                if binary.output is None:
+                    continue
+                header = f"--- {binary.label} ---\n".encode()
+                size = len(header) + binary.size + 1  # a final newline may be added
+                if used + size > RECAP_LIMIT:
+                    left_out.append(binary)
+                    continue
+                used += size
+                out += header + binary.output
+                if not out.endswith(b"\n"):
+                    out += b"\n"
+            for binary in left_out:
+                say(f"Left out, over the {RECAP_LIMIT} byte limit: {binary.label}, {binary.size} bytes")
+        say("-- All test binaries")
+        if not self.binaries:
+            say("No test binary ran.")
+        for binary in self.binaries:
+            out += f"{binary.label}: ".encode() + (binary.result or b"no test result line") + b"\n"
+        return bytes(out)
+
+
+def stream(args, feed):
+    """Run args, copying both of its output streams to the job log as they arrive.
+
+    Returns the exit status as a shell reports it.
+    """
+    log = sys.stdout.buffer
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        pipe = child.stdout.fileno()
+        pending, drain_until = b"", None
+        while True:
+            # A process that a test leaves behind can hold the pipe open. Once
+            # the child has exited, read what is there and stop.
+            if drain_until is None and child.poll() is not None:
+                drain_until = time.monotonic() + 5
+            exited = drain_until is not None
+            if exited and time.monotonic() > drain_until:
+                break
+            if not io_select.select([pipe], [], [], 0 if exited else 0.1)[0]:
+                if exited:
+                    break
+                continue
+            chunk = os.read(pipe, 65536)
+            if not chunk:
+                break
+            log.write(chunk)
+            log.flush()
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                feed(line + b"\n")
+        if pending:
+            feed(pending)
+    return child.returncode if child.returncode >= 0 else 128 - child.returncode
+
+
+def run_tests(args, env):
+    """Run cargo, then end the log with the recap. Only cargo decides the status."""
+    recap = Recap(env)
+    problems = []
+
+    def feed(line):
+        if not problems:
+            try:
+                recap.feed(line)
+            except Exception as exc:
+                problems.append(exc)
+
+    status = stream(args, feed)
+    try:
+        try:
+            if problems:
+                raise problems[0]
+            text = recap.render()
+        except Exception as exc:
+            text = f"\n== Rust test recap ==\nRecap failed ({type(exc).__name__}: {exc}).\n".encode()
+        sys.stdout.buffer.write(text)
+        sys.stdout.buffer.flush()
+    except OSError as exc:
+        print(f"Cannot write the Rust test recap: {exc}", file=sys.stderr)
+    return status
 
 
 def main():
@@ -132,7 +293,7 @@ def main():
     if not args:
         print(f"No affected packages in the {action} group")
         return
-    os.execvp(args[0], args)
+    sys.exit(run_tests(args, os.environ))
 
 
 if __name__ == "__main__":

@@ -12,10 +12,16 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use http::Method;
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
+use object_store::path::Path;
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt as _, PutMode, PutPayload};
 use url::Url;
 
 use crate::error::{ArchiveError, Result};
+
+/// The longest one request may take. An upload of the largest allowed audit
+/// archive, 512 MiB in one request, fits at 2 MiB/s.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Endpoint and credentials shared by every org bucket (Q5).
 ///
@@ -124,11 +130,94 @@ fn build_store(config: &StorageConfig, bucket: &str) -> Result<Arc<AmazonS3>> {
         .with_access_key_id(&config.access_key_id)
         .with_secret_access_key(&config.secret_access_key)
         .with_region(&config.region)
-        .with_allow_http(true)
+        .with_client_options(
+            ClientOptions::new()
+                .with_allow_http(true)
+                .with_timeout(REQUEST_TIMEOUT),
+        )
         .with_virtual_hosted_style_request(false)
+        // `If-None-Match: *` for a create-only put.
+        .with_conditional_put(S3ConditionalPut::ETagMatch)
         .build()
         .map_err(|error| ArchiveError::Config(error.to_string()))?;
     Ok(Arc::new(client))
+}
+
+/// Writes `key` in one request that the store must refuse, with
+/// [`object_store::Error::AlreadyExists`], when the key already holds an
+/// object. A multipart upload would not do: it completes by overwriting.
+pub(crate) async fn create_only(
+    client: &dyn ObjectStore,
+    key: &Path,
+    payload: PutPayload,
+) -> object_store::Result<()> {
+    client
+        .put_opts(key, payload, PutMode::Create.into())
+        .await
+        .map(drop)
+}
+
+/// Why [`check_create_only`] did not pass. It carries no store message, which
+/// could repeat request details.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("storage check failed at {step}: {error_type} on {key}")]
+pub struct StorageCheckError {
+    /// `create`, `second_create_refused` or `read_original`.
+    pub step: &'static str,
+    /// The kind of failure.
+    pub error_type: &'static str,
+    /// The object the check wrote.
+    pub key: String,
+}
+
+/// Proves that the store behind `client` creates an object, refuses to create
+/// it again and keeps the first bytes, under a key of its own.
+pub async fn check_create_only(
+    client: &dyn ObjectStore,
+) -> std::result::Result<String, StorageCheckError> {
+    const ORIGINAL: &[u8] = b"daimyo create-only check";
+    let name = format!("preflight/create-only/{}", uuid::Uuid::new_v4());
+    let key = Path::from(name.as_str());
+    let failed = |step, error_type| StorageCheckError {
+        step,
+        error_type,
+        key: name.clone(),
+    };
+    let passed = |step| tracing::info!(step, key = %name, "storage check step passed");
+
+    create_only(client, &key, PutPayload::from_static(ORIGINAL))
+        .await
+        .map_err(|error| failed("create", error_type(&error)))?;
+    passed("create");
+
+    match create_only(client, &key, PutPayload::from_static(b"a second write")).await {
+        Err(object_store::Error::AlreadyExists { .. }) => passed("second_create_refused"),
+        Ok(()) => return Err(failed("second_create_refused", "SecondWriteAccepted")),
+        Err(error) => return Err(failed("second_create_refused", error_type(&error))),
+    }
+
+    let read = async { client.get(&key).await?.bytes().await };
+    let bytes = read
+        .await
+        .map_err(|error| failed("read_original", error_type(&error)))?;
+    if bytes != ORIGINAL {
+        return Err(failed("read_original", "ContentChanged"));
+    }
+    passed("read_original");
+    Ok(name)
+}
+
+fn error_type(error: &object_store::Error) -> &'static str {
+    use object_store::Error;
+    match error {
+        Error::NotFound { .. } => "NotFound",
+        Error::AlreadyExists { .. } => "AlreadyExists",
+        Error::Precondition { .. } => "Precondition",
+        Error::PermissionDenied { .. } => "PermissionDenied",
+        Error::Unauthenticated { .. } => "Unauthenticated",
+        Error::NotSupported { .. } | Error::NotImplemented { .. } => "NotSupported",
+        _ => "RequestFailed",
+    }
 }
 
 fn presign_put_with_length(

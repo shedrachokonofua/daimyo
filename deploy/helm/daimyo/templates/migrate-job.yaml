@@ -54,6 +54,7 @@ spec:
         # Job — and with it the install/upgrade — fails instead of hanging.
         {{- include "daimyo.waitForDbInitContainer" . | nindent 8 }}
         {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
+        {{- include "daimyo.storageCheckInitContainer" . | nindent 8 }}
       containers:
         - name: migrate
           image: {{ include "daimyo.image" . }}

@@ -1,4 +1,5 @@
-//! Daily export of an org's audit chain to its bucket (§15.2).
+//! Reconciliation of each UTC day of an org's audit chain with its archive in
+//! the org's bucket (§15.2). An existing archive is never replaced.
 
 use std::io::{self, Write as _};
 
@@ -9,10 +10,12 @@ use daimyo_store::{Store, StoreError};
 use daimyo_types::ids::OrgName;
 use object_store::path::Path;
 use object_store::{ObjectStoreExt as _, PutPayload};
+use sqlx::PgConnection;
 
+use crate::compare::{ArchiveLines, Unread, same_record};
 use crate::error::{ArchiveError, Result};
 use crate::record::{JSONL_ZSTD_LEVEL, audit_key};
-use crate::store::ObjectStores;
+use crate::store::{ObjectStores, create_only};
 
 /// The largest compressed archive of one day, far above a real day's size: 1.2
 /// million records compress to well under a quarter of it. The compressed
@@ -22,18 +25,185 @@ const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 /// The size of each buffer the compressed archive is held and uploaded in.
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
-/// What one day's export wrote and whether its chain verified.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportReport {
-    /// The object key the day was written to.
-    pub key: String,
-    /// Records exported.
-    pub records: usize,
-    /// The first record that breaks the chain, when the day does not verify.
-    pub broken: Option<ChainBreak>,
+/// What a pass found or did about a day's archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveResult {
+    /// The archive was written from the database.
+    Created,
+    /// The stored archive holds exactly the database's records.
+    Matched,
+    /// An earlier pass created or matched it; nothing was read again.
+    VerifiedEarlier,
+    /// The stored archive or completion row disagrees with the database. An
+    /// owner has to review it.
+    Mismatch,
+    /// The completion row counts records the database no longer holds, and
+    /// there is no archive.
+    Unrecoverable,
+    /// The day could not be read or written; the next pass retries it.
+    Failed,
 }
 
-/// Exports one UTC day of an org's audit log to its bucket.
+impl ArchiveResult {
+    /// The value logged.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Matched => "matched",
+            Self::VerifiedEarlier => "verified_earlier",
+            Self::Mismatch => "mismatch",
+            Self::Unrecoverable => "unrecoverable",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// What happened to a day's completion row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionResult {
+    /// This pass wrote the row, or marked it verified.
+    Recorded,
+    /// It was verified before this pass.
+    AlreadyRecorded,
+    /// Nothing was written.
+    NotRecorded,
+}
+
+impl CompletionResult {
+    /// The value logged.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::AlreadyRecorded => "already_recorded",
+            Self::NotRecorded => "not_recorded",
+        }
+    }
+}
+
+/// The outcome of reconciling one day of one org.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayReport {
+    /// Records the database holds for the day, or the completion row's count
+    /// for a day verified earlier; `None` when the day could not be counted.
+    pub source_count: Option<u64>,
+    /// What became of the archive.
+    pub archive: ArchiveResult,
+    /// What became of the completion row.
+    pub completion: CompletionResult,
+    /// The first record read that breaks the chain. It does not stop the
+    /// export: the archive holds what the database holds.
+    pub broken: Option<ChainBreak>,
+    /// Why the day is a mismatch, unrecoverable or failed.
+    pub reason: Option<String>,
+}
+
+impl DayReport {
+    /// The one line each pass logs for each org and day.
+    fn log(&self, org: &OrgName, day: NaiveDate) {
+        let needs_review =
+            self.completion == CompletionResult::NotRecorded || self.broken.is_some();
+        macro_rules! line {
+            ($level:ident) => {
+                tracing::$level!(
+                    %org,
+                    %day,
+                    source_count = self.source_count.map_or(-1, i128::from),
+                    archive_result = self.archive.as_str(),
+                    completion_result = self.completion.as_str(),
+                    broken = self.broken.as_ref().map(tracing::field::display),
+                    reason = self.reason.as_deref(),
+                    "audit day reconciled"
+                )
+            };
+        }
+        if needs_review {
+            line!(warn);
+        } else {
+            line!(info);
+        }
+    }
+}
+
+/// Why a day ended without a completion.
+struct Refusal {
+    archive: ArchiveResult,
+    reason: String,
+}
+
+impl Refusal {
+    fn mismatch(reason: impl Into<String>) -> Self {
+        Self {
+            archive: ArchiveResult::Mismatch,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl<E: Into<ArchiveError>> From<E> for Refusal {
+    fn from(error: E) -> Self {
+        Self {
+            archive: ArchiveResult::Failed,
+            reason: error.into().to_string(),
+        }
+    }
+}
+
+/// What has been learned about a day, kept whether or not it completes.
+#[derive(Default)]
+struct Evidence {
+    source_count: Option<u64>,
+    broken: Option<ChainBreak>,
+}
+
+/// A day's linked records in chain order, verified page by page.
+struct DayRows<'a> {
+    org: &'a OrgName,
+    pages: LinkedDay,
+    chain: Option<ChainVerifier>,
+}
+
+impl<'a> DayRows<'a> {
+    async fn open(conn: &mut PgConnection, org: &'a OrgName, day: NaiveDate) -> Result<Self> {
+        Ok(Self {
+            org,
+            pages: LinkedDay::open(conn, org, day).await?,
+            chain: None,
+        })
+    }
+
+    /// The next page, its first chain break recorded in `evidence`.
+    async fn next_page(
+        &mut self,
+        conn: &mut PgConnection,
+        evidence: &mut Evidence,
+    ) -> Result<Vec<AuditRow>> {
+        let rows = self.pages.next_page(conn).await?;
+        let Some(first) = rows.first() else {
+            return Ok(rows);
+        };
+        // A day is a segment of the org's chain, so it only verifies when its
+        // first record links to the record immediately preceding it in `seq`
+        // order — the genesis hash when the org's chain starts on this day.
+        // Without the anchor every day but the org's first would report a
+        // break at index 0, hiding the records that really broke.
+        if self.chain.is_none() {
+            let anchor = match first.seq {
+                Some(seq) if seq > 1 => audit::hash_at_seq(conn, self.org, seq - 1).await?,
+                _ => None,
+            };
+            let anchor = anchor.as_deref().unwrap_or(audit::GENESIS_PREV_HASH);
+            self.chain = Some(ChainVerifier::new(anchor));
+        }
+        if evidence.broken.is_none()
+            && let Some(chain) = self.chain.as_mut()
+        {
+            evidence.broken = chain.verify(&rows).err();
+        }
+        Ok(rows)
+    }
+}
+
+/// Keeps one bucket's daily audit archives complete.
 pub struct AuditExporter {
     stores: ObjectStores,
     /// Bucket the org's audit log is exported to.
@@ -49,43 +219,135 @@ impl AuditExporter {
         }
     }
 
-    /// Exports `day` for `org` and reports whether the day's chain verifies;
-    /// `None` when another replica already exported the day.
+    /// Brings `org`'s `day` to a verified archive and completion row, or says
+    /// why it cannot, and logs one line about it.
     ///
-    /// Every replica runs the daily export, so the export runs in one engine
-    /// transaction that holds [`audit::claim_export`]'s advisory lock on
-    /// (org, day) until it commits the [`audit::record_export`] row: a second
-    /// replica waits for the first, then finds the row and skips. A failed
-    /// export rolls back and leaves the day for the next attempt.
+    /// One engine transaction holds [`audit::claim_export`]'s advisory lock on
+    /// (org, day) until it commits, so a second replica waits and then finds
+    /// the day verified. A day without an archive is written to
+    /// `audit/<yyyy>/<mm>/<dd>.jsonl.zst` with a create-only upload. A day
+    /// with one is compared record by record. The completion row is written
+    /// only when the archive was created or matches.
     ///
     /// The day's linked records are read in chain (`seq`) order a page at a
-    /// time with [`LinkedDay`], verified and compressed page by page, and written to `audit/<yyyy>/<mm>/<dd>.jsonl.zst`
-    /// whether or not the chain holds: a broken chain is reported in
-    /// [`ExportReport::broken`], not hidden. If any unlinked rows exist on or
-    /// before `day`, export returns [`ArchiveError::AuditUnlinked`] without
-    /// recording `audit_exports`, so a day never advances past an unlinked row.
-    /// A day whose compressed archive passes 512 MiB fails with
-    /// [`ArchiveError::AuditTooLarge`] before anything is uploaded.
-    pub async fn export_day(
+    /// time, so memory does not grow with the day beyond the compressed
+    /// archive being uploaded, which is limited to 512 MiB. A day at or after
+    /// an unlinked row fails, so export never advances past one.
+    pub async fn reconcile_day(&self, store: &Store, org: &OrgName, day: NaiveDate) -> DayReport {
+        let mut evidence = Evidence::default();
+        let outcome = self.reconcile(store, org, day, &mut evidence).await;
+        let (archive, completion, reason) = match outcome {
+            Ok(ArchiveResult::VerifiedEarlier) => (
+                ArchiveResult::VerifiedEarlier,
+                CompletionResult::AlreadyRecorded,
+                None,
+            ),
+            Ok(archive) => (archive, CompletionResult::Recorded, None),
+            Err(refusal) => (
+                refusal.archive,
+                CompletionResult::NotRecorded,
+                Some(refusal.reason),
+            ),
+        };
+        let report = DayReport {
+            source_count: evidence.source_count,
+            archive,
+            completion,
+            broken: evidence.broken,
+            reason,
+        };
+        report.log(org, day);
+        report
+    }
+
+    async fn reconcile(
         &self,
         store: &Store,
         org: &OrgName,
         day: NaiveDate,
-    ) -> Result<Option<ExportReport>> {
+        evidence: &mut Evidence,
+    ) -> std::result::Result<ArchiveResult, Refusal> {
         let mut conn = store.engine_tx().await?;
-        match audit::claim_export(&mut conn, org, day).await? {
-            ExportClaim::AlreadyExported => return Ok(None),
+        let recorded = match audit::claim_export(&mut conn, org, day).await? {
+            ExportClaim::Verified { records } => {
+                evidence.source_count = Some(records.max(0).unsigned_abs());
+                return Ok(ArchiveResult::VerifiedEarlier);
+            }
             ExportClaim::UnlinkedPending(unlinked) => {
                 return Err(ArchiveError::AuditUnlinked {
                     org: org.to_string(),
                     day,
                     unlinked,
-                });
+                }
+                .into());
             }
-            ExportClaim::Claimed => {}
+            ExportClaim::Claimed { recorded } => recorded,
+        };
+        let rows = DayRows::open(&mut conn, org, day).await?;
+        let count = rows.pages.records();
+        evidence.source_count = Some(count);
+
+        let client = self.stores.for_bucket(&self.bucket)?;
+        let key = Path::from(audit_key(day));
+        let stored = match client.head(&key).await {
+            Ok(meta) => Some(meta),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(recorded) = recorded
+            && u64::try_from(recorded) != Ok(count)
+        {
+            return Err(Refusal {
+                archive: if stored.is_some() {
+                    ArchiveResult::Mismatch
+                } else {
+                    ArchiveResult::Unrecoverable
+                },
+                reason: format!(
+                    "the completion row counts {recorded} records, the database holds {count}"
+                ),
+            });
         }
-        let mut day_rows = LinkedDay::open(&mut conn, org, day).await?;
-        let mut archive = DayArchive::new(MAX_ARCHIVE_BYTES)?;
+        let archive = match stored {
+            Some(meta) => {
+                let lines = ArchiveLines::new(client.as_ref(), &key, meta)?;
+                compare(&mut conn, rows, lines, evidence).await?;
+                ArchiveResult::Matched
+            }
+            None => {
+                let payload = self.build(&mut conn, rows, day, evidence).await?;
+                match create_only(client.as_ref(), &key, payload).await {
+                    Ok(_) => ArchiveResult::Created,
+                    // Another writer, or a retried request whose first answer
+                    // was lost: what is there has to prove itself.
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        let meta = client.head(&key).await?;
+                        let lines = ArchiveLines::new(client.as_ref(), &key, meta)?;
+                        let rows = DayRows::open(&mut conn, org, day).await?;
+                        compare(&mut conn, rows, lines, evidence).await?;
+                        ArchiveResult::Matched
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        match recorded {
+            Some(_) => audit::mark_export_verified(&mut conn, org, day).await?,
+            None => audit::record_export(&mut conn, org, day, count).await?,
+        }
+        conn.commit().await.map_err(StoreError::from)?;
+        Ok(archive)
+    }
+
+    /// The day's compressed JSON Lines.
+    async fn build(
+        &self,
+        conn: &mut PgConnection,
+        mut rows: DayRows<'_>,
+        day: NaiveDate,
+        evidence: &mut Evidence,
+    ) -> Result<PutPayload> {
+        let org = rows.org;
         let too_large = |error: io::Error| match error.kind() {
             io::ErrorKind::FileTooLarge => ArchiveError::AuditTooLarge {
                 org: org.to_string(),
@@ -94,50 +356,56 @@ impl AuditExporter {
             },
             _ => ArchiveError::Body(error),
         };
-        let mut chain = None;
-        let mut broken = None;
-        let mut records = 0;
+        let mut archive = DayArchive::new(MAX_ARCHIVE_BYTES)?;
         loop {
-            let rows = day_rows.next_page(&mut conn).await?;
-            let Some(first) = rows.first() else {
-                break;
-            };
-            // A day is a segment of the org's chain, so it only verifies when
-            // its first record links to the record immediately preceding it in
-            // `seq` order — the genesis hash when the org's chain starts on
-            // this day. Without the anchor every day but the org's first would
-            // report a break at index 0, hiding the records that really broke.
-            if chain.is_none() {
-                let anchor = match first.seq {
-                    Some(seq) if seq > 1 => audit::hash_at_seq(&mut conn, org, seq - 1).await?,
-                    _ => None,
-                };
-                let anchor = anchor.as_deref().unwrap_or(audit::GENESIS_PREV_HASH);
-                chain = Some(ChainVerifier::new(anchor));
+            let page = rows.next_page(conn, evidence).await?;
+            if page.is_empty() {
+                return archive.finish().map_err(too_large);
             }
-            if broken.is_none()
-                && let Some(chain) = chain.as_mut()
-            {
-                broken = chain.verify(&rows).err();
-            }
-            records += rows.len();
-            archive.push(&rows).map_err(too_large)?;
+            archive.push(&page).map_err(too_large)?;
         }
-        let payload = archive.finish().map_err(too_large)?;
-
-        let key = audit_key(day);
-        let client = self.stores.for_bucket(&self.bucket)?;
-        client.put(&Path::from(key.as_str()), payload).await?;
-
-        audit::record_export(&mut conn, org, day, records).await?;
-        conn.commit().await.map_err(StoreError::from)?;
-
-        Ok(Some(ExportReport {
-            key,
-            records,
-            broken,
-        }))
     }
+}
+
+/// Succeeds only when `lines` hold exactly the day's records, in chain order.
+async fn compare(
+    conn: &mut PgConnection,
+    mut rows: DayRows<'_>,
+    mut lines: ArchiveLines<'_>,
+    evidence: &mut Evidence,
+) -> std::result::Result<(), Refusal> {
+    let unread = |error| match error {
+        Unread::Corrupt(reason) => Refusal::mismatch(format!("unreadable archive: {reason}")),
+        Unread::Failed(error) => error.into(),
+    };
+    let mut expected = Vec::new();
+    let mut compared = 0_u64;
+    loop {
+        let page = rows.next_page(conn, evidence).await?;
+        if page.is_empty() {
+            break;
+        }
+        for row in &page {
+            let Some(line) = lines.next().await.map_err(unread)? else {
+                return Err(Refusal::mismatch(format!(
+                    "the archive ends after {compared} records"
+                )));
+            };
+            if !same_record(line, row, &mut expected).map_err(io::Error::from)? {
+                return Err(Refusal::mismatch(format!(
+                    "archive record {compared} differs from audit row {}",
+                    row.id
+                )));
+            }
+            compared += 1;
+        }
+    }
+    if lines.next().await.map_err(unread)?.is_some() {
+        return Err(Refusal::mismatch(format!(
+            "the archive holds more than the day's {compared} records"
+        )));
+    }
+    Ok(())
 }
 
 /// A day's JSON Lines, one record per line, compressed as records arrive.

@@ -185,3 +185,57 @@ tokenFile = {{ include "daimyo.openbaoTokenPath" . | quote }}
         path: token
   {{- end }}
 {{- end -}}
+
+{{/*
+The create-only storage check, rendered only when migrate.storageCheck.bucket
+is set. It runs before the database migration: in the migrate Job on upgrade,
+and in the server Deployment on install, where that hook does not run.
+*/}}
+{{- define "daimyo.storageCheckInitContainer" -}}
+{{- $storageCheck := .Values.migrate.storageCheck | default dict -}}
+{{- with ($storageCheck.bucket | default "") -}}
+- name: storage-check
+  image: {{ include "daimyo.image" $ }}
+  imagePullPolicy: {{ $.Values.image.pullPolicy }}
+  args:
+    - --config
+    - /etc/daimyo/daimyo.toml
+    - storage-check
+    - --bucket
+    - {{ . | quote }}
+    - --image
+    - {{ include "daimyo.image" $ | quote }}
+  env:
+    - name: AWS_ACCESS_KEY_ID
+      valueFrom:
+        secretKeyRef:
+          name: {{ $.Values.secrets.s3 }}
+          key: AWS_ACCESS_KEY_ID
+    - name: AWS_SECRET_ACCESS_KEY
+      valueFrom:
+        secretKeyRef:
+          name: {{ $.Values.secrets.s3 }}
+          key: AWS_SECRET_ACCESS_KEY
+  volumeMounts:
+    - name: config
+      mountPath: /etc/daimyo
+      readOnly: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
+{{- end -}}
+{{- end -}}

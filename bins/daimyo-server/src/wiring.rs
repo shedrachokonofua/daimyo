@@ -726,19 +726,34 @@ async fn start(
             }
         });
 
-        // Daily audit export at 00:15 UTC for the previous day (§15.2).
+        // The daily audit export at 00:15 UTC, and its recovery pass when
+        // `audit_export.reconcile_from` turns it on (§15.2).
         let export_deps = deps.clone();
         let export_store = store.share();
         let export_storage = storage.clone();
+        let export_reconcile_from = config.audit_export.reconcile_from;
         spawn_supervised(tasks, "audit export", shutdown, move |shutdown| {
-            let run = audit_export_loop(
-                export_deps.clone(),
-                export_store.share(),
-                export_storage.clone(),
-                shutdown,
-            );
+            let deps = export_deps.clone();
+            let store = export_store.share();
+            let storage = export_storage.clone();
             async move {
-                run.await;
+                // Settling first makes the reports cover spend recorded just
+                // before midnight.
+                let settle = || {
+                    let deps = deps.clone();
+                    async move {
+                        daimyo_engine::reconcile_provisional(&deps, 5).await;
+                    }
+                };
+                daimyo_archive::run_export_schedule(
+                    &store,
+                    &storage,
+                    export_reconcile_from,
+                    chrono::Utc::now,
+                    settle,
+                    &shutdown,
+                )
+                .await;
                 Ok(())
             }
         });
@@ -1939,93 +1954,6 @@ async fn sweep_loop(
         .map_err(Error::Broker)?;
     reconcile.abort_all();
     Ok(())
-}
-
-/// Exports the previous UTC day's audit chain for every org at 00:15 UTC (§15.2).
-async fn audit_export_loop(
-    deps: Arc<EngineDeps>,
-    store: Store,
-    storage: daimyo_archive::StorageConfig,
-    shutdown: CancellationToken,
-) {
-    loop {
-        let now = chrono::Utc::now();
-        let next = next_0015_utc(now);
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep((next - now).to_std().unwrap_or(std::time::Duration::ZERO)) => {}
-        }
-        if shutdown.is_cancelled() {
-            break;
-        }
-        let day = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
-        export_day(&deps, &store, &storage, day).await;
-    }
-}
-
-/// Exports `day` for every known org, logging per-org failures.
-async fn export_day(
-    deps: &Arc<EngineDeps>,
-    store: &Store,
-    storage: &daimyo_archive::StorageConfig,
-    day: chrono::NaiveDate,
-) {
-    let mut tx = match store.engine_tx().await {
-        Ok(tx) => tx,
-        Err(err) => {
-            tracing::warn!(error = %err, "audit export skipped: orgs unreadable");
-            return;
-        }
-    };
-    let orgs = match orgs::list(&mut tx).await {
-        Ok(orgs) => orgs,
-        Err(err) => {
-            tracing::warn!(error = %err, "audit export skipped: orgs unreadable");
-            return;
-        }
-    };
-    let _ = tx.commit().await;
-    for row in orgs {
-        let Ok(org) = OrgName::new(row.org_id.clone()) else {
-            continue;
-        };
-        let bucket = row
-            .spec
-            .get("storage")
-            .and_then(|storage| storage.get("bucket"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("daimyo-dev")
-            .to_owned();
-        let exporter =
-            daimyo_archive::AuditExporter::new(daimyo_archive::ObjectStores::new(storage), bucket);
-        // Settle first so the export covers spend recorded just before midnight.
-        daimyo_engine::reconcile_provisional(deps, 5).await;
-        match exporter.export_day(store, &org, day).await {
-            Ok(Some(report)) => tracing::info!(
-                %org, day = %day, records = report.records, key = %report.key,
-                broken = ?report.broken, "audit day exported"
-            ),
-            Ok(None) => tracing::debug!(
-                %org, day = %day, "audit day already exported by another replica"
-            ),
-            Err(err) => tracing::warn!(%org, day = %day, error = %err, "audit export failed"),
-        }
-    }
-}
-
-/// Next 00:15 UTC after `now`.
-fn next_0015_utc(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-    let midnight = now
-        .date_naive()
-        .and_hms_opt(0, 15, 0)
-        .expect("00:15 exists")
-        .and_utc();
-    if midnight > now {
-        midnight
-    } else {
-        midnight + chrono::Duration::days(1)
-    }
 }
 
 /// Records schedule fires on the engine's Prometheus registry (§12.6).

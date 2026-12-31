@@ -46,6 +46,15 @@ enum Command {
     },
     /// Print every Daimyo CRD as YAML.
     Crds,
+    /// Prove that object storage refuses a second write to an existing key.
+    StorageCheck {
+        /// Bucket to check.
+        #[arg(long)]
+        bucket: String,
+        /// Image reference that names this command in its result.
+        #[arg(long, env = "DAIMYO_SERVER_IMAGE")]
+        image: Option<String>,
+    },
 }
 
 /// How long the last spans get to reach the collector at exit.
@@ -83,6 +92,16 @@ async fn run() -> ExitCode {
             // Generated manifests only; no config is needed.
             wiring::crds_yaml().map(|yaml| print!("{yaml}")),
         ),
+        Command::StorageCheck { bucket, image } => match prepare(cli.config, None) {
+            Ok((config, _)) => {
+                let telemetry = daimyo_telemetry::init(SERVICE, config.otel.endpoint.as_deref());
+                (
+                    telemetry,
+                    storage_check(&config, &bucket, image.as_deref()).await,
+                )
+            }
+            Err(error) => (daimyo_telemetry::init(SERVICE, None), Err(error)),
+        },
         Command::Serve { roles, migrate } => match prepare(cli.config, roles) {
             Ok((config, roles)) => {
                 let telemetry = daimyo_telemetry::init(SERVICE, config.otel.endpoint.as_deref());
@@ -139,6 +158,29 @@ fn prepare(
         None => config.roles(),
     };
     Ok((config, roles))
+}
+
+/// Runs the storage check with only the endpoint and its secret references.
+async fn storage_check(config: &Config, bucket: &str, image: Option<&str>) -> Result<(), Error> {
+    let storage = daimyo_archive::StorageConfig {
+        endpoint: config.storage.endpoint.clone(),
+        access_key_id: config.storage.access_key_id.clone(),
+        secret_access_key: config.storage.secret_access_key.clone(),
+        region: config.storage.region.clone(),
+    };
+    let client = daimyo_archive::ObjectStores::new(&storage)
+        .for_bucket(bucket)
+        .map_err(|_| Error::Usage("object storage configuration failed".to_owned()))?;
+    match daimyo_archive::check_create_only(client.as_ref()).await {
+        Ok(key) => {
+            tracing::info!(key, image, "storage check passed");
+            Ok(())
+        }
+        Err(error) => {
+            tracing::error!(step = error.step, error_type = error.error_type, key = %error.key, image, "storage check failed");
+            Err(Error::Usage(error.to_string()))
+        }
+    }
 }
 
 /// Starts every selected role and runs them until `shutdown`, which SIGTERM and

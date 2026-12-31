@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use chrono::NaiveDate;
 use daimyo_config::{HarnessImages, RUNNER_AGENT};
 use daimyo_engine::EngineConfig;
 use daimyo_events::{NatsAuth, NatsTls, StreamPolicy};
@@ -45,6 +46,9 @@ pub struct Config {
     /// S3-compatible object storage holding archives, artifacts and audit exports (Q5).
     #[serde(default)]
     pub storage: StorageSection,
+    /// Audit export recovery settings. Recovery is off until `reconcile_from` is set.
+    #[serde(default, rename = "audit_export")]
+    pub audit_export: AuditExportSection,
     /// OpenTelemetry OTLP export (§15.4).
     #[serde(default)]
     pub otel: OtelSection,
@@ -534,6 +538,17 @@ pub struct GitSection {
     /// Email domain of per-agent identities; absent uses `daimyo.invalid`.
     #[serde(default)]
     pub identity_email_domain: Option<String>,
+}
+
+/// Audit export recovery settings. Recovery is off until `reconcile_from` is set.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct AuditExportSection {
+    /// Turns recovery on: a pass at start and at 00:15 UTC reconciles from
+    /// this day, and never less than the last seven days. Unset exports only
+    /// the previous day, at 00:15 UTC.
+    #[serde(rename = "reconcile_from")]
+    pub reconcile_from: Option<NaiveDate>,
 }
 
 /// S3-compatible object storage holding archives, artifacts and audit exports (Q5).

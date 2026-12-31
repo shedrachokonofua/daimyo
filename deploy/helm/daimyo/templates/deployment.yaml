@@ -55,6 +55,9 @@ spec:
         {{- include "daimyo.waitForDbInitContainer" . | nindent 8 }}
         {{- end }}
         {{- include "daimyo.renderConfigInitContainer" . | nindent 8 }}
+        {{- if .Release.IsInstall }}
+        {{- include "daimyo.storageCheckInitContainer" . | nindent 8 }}
+        {{- end }}
       containers:
         - name: server
           image: {{ include "daimyo.image" . }}

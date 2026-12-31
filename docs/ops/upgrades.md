@@ -5,6 +5,34 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Audit export recovery (additive migration 0170)
+
+The server exports the previous UTC day of each org's audit chain at 00:15 UTC.
+It creates the archive only when none exists. It compares an existing archive
+with the database and records the day only when they match.
+
+**Recovery is off by default.** Set `config.auditExport.reconcileFrom` to a
+day (`"2026-01-01"`) to turn it on. The server then also runs a pass at start.
+Each pass covers that day through yesterday, and never less than the last seven
+days. A release with unchanged values only exports the previous day. The server
+logs `audit export schedule` with `mode=on` or `mode=off` at start. To turn
+recovery off, set the value back to `""` and upgrade.
+
+Recovery writes archives, so it requires the storage check below. The chart does
+not render with `reconcileFrom` set when `migrate.storageCheck.bucket` is empty
+or `migrate.enabled` is `false`.
+
+Migration 0170 adds the nullable column `audit_exports.verified_at`. The
+previous server runs on this schema.
+
+**Storage check.** Set `migrate.storageCheck.bucket` to one audit bucket to run
+a create-only check before each database migration. The check writes
+`preflight/create-only/<UUID>`, requires the store to refuse a second write, and
+reads the first bytes back. On upgrade it runs in the migrate Job. A fresh
+install has no such hook, so the server pod runs it before the server starts. A
+storage outage then blocks the upgrade or the install. To turn the check off,
+turn recovery off, set the value back to `""` and upgrade.
+
 ## A server that stops in time (no migrations)
 
 On SIGTERM, SIGINT or a failed role, `daimyo-server` now exits within 10 s.
@@ -1567,7 +1595,7 @@ an external change.
 | Memory search indexing | 30 s by default (`config.memory.indexIntervalSecs`); bounded batches of documents whose index lags. |
 | Broker grants/terminal-resource sweep and expired files | 5 minutes under `LockKey::Sweeps`. |
 | Provisional ledger reconciliation and orphan task-object reaping | 5 minutes; provisional rows must be older than 5 minutes. |
-| Audit export | Daily at 00:15 UTC for the previous UTC day. |
+| Audit export | Daily at 00:15 UTC for the previous UTC day. `config.auditExport.reconcileFrom` also turns on recovery of earlier days. |
 
 Active task/session heartbeats, pod readiness and health checks, and memory-mount
 syncs likewise retain their own lifecycle clocks. `polling.backstopMs` is not a

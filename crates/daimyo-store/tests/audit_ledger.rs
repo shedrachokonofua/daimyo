@@ -738,7 +738,7 @@ async fn claim_export_blocks_on_unlinked_row_but_ignores_next_day_unlinked() {
     let claim = audit::claim_export(&mut tx, &org, day)
         .await
         .expect("claim day");
-    assert_eq!(claim, ExportClaim::Claimed);
+    assert_eq!(claim, ExportClaim::Claimed { recorded: None });
     audit::record_export(&mut tx, &org, day, 1)
         .await
         .expect("record export");

@@ -77,6 +77,22 @@ protected refs, tags and explicit branch pipelines all use full tests.
 Set `DAIMYO_FULL_TESTS=1` to force them. The workspace and engine jobs
 partition that selection. A binaries-only pipeline has one combined job.
 
+The workspace and engine jobs end their script output with
+`== Rust test recap ==`, on success and on failure. A log reader that only
+shows the end of a long job log still shows it.
+
+- The first part repeats the complete output of each `tests/<name>.rs`
+  binary whose file the MR adds or changes, under `crates/` or `bins/`.
+  Packages that share a file name are all repeated. The limit is 100 KiB.
+  A binary that does not fit is named there, and its output stays higher up.
+- The second part lists every test binary that ran, and doc tests, with
+  its `test result` line. `no test result line` means it did not report
+  one, for example after a crash.
+
+Without a usable MR base, such as on main, only the second part is printed.
+The recap never changes the job result: the script exits with Cargo's
+status, or 128 plus the signal number.
+
 The native workspace defaults to two libtest workers. The engine suite
 sets `LIBTEST_THREAD_LIMIT=4` on both MR and protected runners. The
 thread selector honors a smaller live budget, `CARGO_BUILD_JOBS` or

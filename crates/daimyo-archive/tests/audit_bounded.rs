@@ -9,11 +9,11 @@ use std::io::{self, Write as _};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use futures::TryStreamExt as _;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt as _};
+use object_store::{ObjectStore, ObjectStoreExt as _, PutMode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{Connection as _, PgConnection};
 
-use daimyo_archive::{AuditExporter, ExportReport, ObjectStores, StorageConfig};
+use daimyo_archive::{ArchiveResult, AuditExporter, CompletionResult, ObjectStores, StorageConfig};
 use daimyo_store::Store;
 use daimyo_store::audit::{self, AuditRow};
 use daimyo_types::ids::OrgName;
@@ -22,6 +22,14 @@ const BUCKET: &str = "daimyo-dev";
 const RECORDS: i64 = 1_200_000;
 const SEED_BATCH: i64 = 10_000;
 const MAX_PEAK_BYTES: u64 = 1024 * 1024 * 1024;
+/// The most the comparison may add to the memory its process started with. The
+/// decompressed archive is about 600 MB, so holding it would exceed this.
+const MAX_COMPARISON_GROWTH_BYTES: u64 = 256 * 1024 * 1024;
+/// Set for the comparison process: the database whose day has an archive and no
+/// completion row.
+const COMPARISON_DATABASE: &str = "DAIMYO_AUDIT_COMPARISON_DATABASE";
+/// Printed by the comparison process before its two memory figures.
+const COMPARISON_MEMORY: &str = "comparison start and peak resident memory bytes: ";
 /// This test's name, which the control process runs.
 const TEST_NAME: &str = "a_large_day_exports_once_within_the_memory_bound";
 /// Set for the control process: the database that holds the seeded day.
@@ -76,16 +84,21 @@ fn url_for_role(url: &str, role: &str) -> String {
     format!("{scheme}://{role}:{password}@{tail}")
 }
 
-/// The most resident memory this process has held.
-fn peak_resident_bytes() -> u64 {
+/// A memory figure of this process from `/proc/self/status`, in bytes.
+fn resident_bytes(field: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("process status");
     let kib: u64 = status
         .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .find_map(|line| line.strip_prefix(field))
         .and_then(|value| value.split_whitespace().next())
         .and_then(|value| value.parse().ok())
-        .expect("VmHWM");
+        .expect("memory field");
     kib * 1024
+}
+
+/// The most resident memory this process has held.
+fn peak_resident_bytes() -> u64 {
+    resident_bytes("VmHWM:")
 }
 
 async fn analyze(owner: &mut PgConnection) {
@@ -195,44 +208,89 @@ async fn load_whole_day(database: &str, org: &OrgName, start: DateTime<Utc>) {
     assert!(!compressed.is_empty() && !rows.is_empty() && !text.is_empty());
 }
 
-/// Runs [`load_whole_day`] in its own process and returns that process's peak
-/// resident memory, so it cannot raise this one's.
-fn whole_day_control_peak(database: &str) -> u64 {
+/// Runs this test again in its own process, so that the phase `variable` selects
+/// is measured alone, and returns the figures it printed after `marker`.
+fn child(variable: &str, database: &str, marker: &str) -> Vec<u64> {
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([TEST_NAME, "--exact", "--nocapture"])
-        .env(CONTROL_DATABASE, database)
+        .env(variable, database)
         .output()
-        .expect("control process");
+        .expect("child process");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "control process {}: {stdout}{}",
+        "child process {}: {stdout}{}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     stdout
-        .split_once(CONTROL_PEAK)
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .and_then(|peak| peak.parse().ok())
-        .expect("control peak")
+        .split_once(marker)
+        .and_then(|(_, rest)| rest.lines().next())
+        .expect("figures")
+        .split_whitespace()
+        .map(|figure| figure.parse().expect("figure"))
+        .collect()
+}
+
+/// Two exporters with their own pools reconcile the day that has an archive and
+/// no completion row. One compares every record, the other finds it verified.
+async fn compare_on_two_replicas(owner_url: &str, org: &OrgName, day: NaiveDate) {
+    let engine_url = url_for_role(owner_url, "daimyo_engine");
+    let first = Store::connect(&engine_url, &engine_url)
+        .await
+        .expect("connect");
+    let second = Store::connect(&engine_url, &engine_url)
+        .await
+        .expect("connect");
+    let exporter = AuditExporter::new(ObjectStores::new(&StorageConfig::from_env()), BUCKET);
+    let start = resident_bytes("VmRSS:");
+
+    let (one, two) = tokio::join!(
+        exporter.reconcile_day(&first, org, day),
+        exporter.reconcile_day(&second, org, day)
+    );
+    let peak = peak_resident_bytes();
+    let mut reports = [one, two];
+    reports.sort_by_key(|report| report.archive.as_str());
+    for report in &reports {
+        assert_eq!(report.source_count, Some(RECORDS as u64), "{report:?}");
+        assert_eq!(report.broken, None, "{report:?}");
+    }
+    assert_eq!(
+        reports.map(|report| (report.archive, report.completion)),
+        [
+            (ArchiveResult::Matched, CompletionResult::Recorded),
+            (
+                ArchiveResult::VerifiedEarlier,
+                CompletionResult::AlreadyRecorded
+            ),
+        ]
+    );
+    println!("{COMPARISON_MEMORY}{start} {peak}");
 }
 
 /// Decompresses the object as it downloads and measures it.
-async fn archived(client: &dyn ObjectStore, key: &Path) -> (Contents, u64) {
+async fn archived(client: &dyn ObjectStore, key: &Path) -> (Contents, u64, String) {
     let mut decoder = zstd::stream::write::Decoder::new(Measure::default()).expect("decoder");
     let mut body = client.get(key).await.expect("get").into_stream();
     let mut compressed = 0_u64;
+    let mut digest = Sha256::new();
     while let Some(chunk) = body.try_next().await.expect("download") {
         compressed += chunk.len() as u64;
+        digest.update(&chunk);
         decoder.write_all(&chunk).expect("decompress");
     }
     decoder.flush().expect("flush");
-    (decoder.into_inner().finish(), compressed)
+    (
+        decoder.into_inner().finish(),
+        compressed,
+        hex::encode(digest.finalize()),
+    )
 }
 
-/// The record count of every completion row.
-async fn completions(owner: &mut PgConnection) -> Vec<i64> {
-    sqlx::query_scalar("SELECT records FROM audit_exports")
+/// The record count of every completion row, and whether it is verified.
+async fn completions(owner: &mut PgConnection) -> Vec<(i64, bool)> {
+    sqlx::query_as("SELECT records, verified_at IS NOT NULL FROM audit_exports")
         .fetch_all(owner)
         .await
         .expect("completions")
@@ -249,6 +307,10 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
         println!("{CONTROL_PEAK}{}", peak_resident_bytes());
         return;
     }
+    if let Ok(database) = std::env::var(COMPARISON_DATABASE) {
+        compare_on_two_replicas(&database, &org, day).await;
+        return;
+    }
 
     let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
     let owner_url = daimyo_store::create_test_database(&base)
@@ -256,10 +318,7 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
         .expect("test database");
     Store::migrate(&owner_url).await.expect("migrate");
     let engine_url = url_for_role(&owner_url, "daimyo_engine");
-    let first = Store::connect(&owner_url, &engine_url)
-        .await
-        .expect("connect");
-    let second = Store::connect(&owner_url, &engine_url)
+    let store = Store::connect(&engine_url, &engine_url)
         .await
         .expect("connect");
     let mut owner = PgConnection::connect(&owner_url).await.expect("owner");
@@ -289,32 +348,52 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
     .execute(&mut owner)
     .await
     .expect("create trigger");
-    let interrupted = exporter.export_day(&first, &org, day).await;
-    assert!(interrupted.is_err(), "{interrupted:?}");
-    client.head(&key).await.expect("interrupted after upload");
-    assert_eq!(completions(&mut owner).await, Vec::<i64>::new());
+    let interrupted = exporter.reconcile_day(&store, &org, day).await;
+    assert_eq!(
+        (interrupted.archive, interrupted.completion),
+        (ArchiveResult::Failed, CompletionResult::NotRecorded),
+        "{interrupted:?}"
+    );
+    let uploaded = client.head(&key).await.expect("interrupted after upload");
+    assert_eq!(completions(&mut owner).await, vec![]);
     sqlx::raw_sql("DROP TRIGGER interrupt_export ON audit_exports")
         .execute(&mut owner)
         .await
         .expect("drop trigger");
-    // What the interrupted run left stays in the way, cut short, so only a
-    // rerun that replaces it can pass.
-    client
-        .put(&key, "cut short".into())
-        .await
-        .expect("damage the leftover");
 
-    let (one, two) = tokio::join!(
-        exporter.export_day(&first, &org, day),
-        exporter.export_day(&second, &org, day)
+    let second_create = client
+        .put_opts(&key, "a second write".into(), PutMode::Create.into())
+        .await;
+    assert!(
+        matches!(
+            second_create,
+            Err(object_store::Error::AlreadyExists { .. })
+        ),
+        "{second_create:?}"
     );
-    let mut reports = [one.expect("export"), two.expect("export")];
-    reports.sort_by_key(Option::is_some);
-    let [skipped, exported] = reports;
-    assert_eq!(skipped, None);
-    let report: ExportReport = exported.expect("one exporter exports the day");
-    assert_eq!(report.records as i64, RECORDS);
-    assert_eq!(report.broken, None);
+    let (contents, compressed, digest) = archived(client.as_ref(), &key).await;
+    assert_eq!(contents, expected);
+    let upload_peak = peak_resident_bytes();
+
+    let [start_resident, comparison_peak] =
+        child(COMPARISON_DATABASE, &owner_url, COMPARISON_MEMORY)[..]
+    else {
+        panic!("the comparison prints two figures");
+    };
+    let control = child(CONTROL_DATABASE, &owner_url, CONTROL_PEAK)[0];
+    // Written past the test harness's capture, so a passing CI log shows it.
+    writeln!(
+        io::stdout(),
+        "audit export of {RECORDS} records, {} JSON bytes, {compressed} compressed\n\
+         upload phase: peak resident memory {upload_peak} bytes (limit {MAX_PEAK_BYTES}), \
+         second create refused\n\
+         comparison phase: start resident memory {start_resident} bytes, \
+         peak {comparison_peak} bytes (limit {MAX_PEAK_BYTES} and start + \
+         {MAX_COMPARISON_GROWTH_BYTES})\n\
+         whole-day control: {control} bytes",
+        expected.bytes
+    )
+    .expect("stdout");
 
     let keys: Vec<Path> = client
         .list(Some(&Path::from("audit/2001/02")))
@@ -323,24 +402,22 @@ async fn a_large_day_exports_once_within_the_memory_bound() {
         .await
         .expect("list");
     assert_eq!(keys, vec![key.clone()]);
-    let (contents, compressed) = archived(client.as_ref(), &key).await;
-    assert_eq!(contents, expected);
-    assert_eq!(completions(&mut owner).await, vec![RECORDS]);
-
-    // Read last, so it covers the interrupted export, both replicas and the
-    // archive check.
-    let peak = peak_resident_bytes();
-    let control = whole_day_control_peak(&owner_url);
-    // Written past the test harness's capture, so a passing CI log shows it.
-    writeln!(
-        io::stdout(),
-        "audit export of {RECORDS} records, {} JSON bytes, {compressed} compressed: \
-         peak resident memory {peak} bytes (limit {MAX_PEAK_BYTES}), \
-         whole-day control {control} bytes",
-        expected.bytes
-    )
-    .expect("stdout");
-    assert!(peak <= MAX_PEAK_BYTES, "peak resident memory {peak} bytes");
+    let after = client.head(&key).await.expect("head");
+    assert_eq!(
+        (after.e_tag, after.last_modified),
+        (uploaded.e_tag, uploaded.last_modified)
+    );
+    assert_eq!(
+        archived(client.as_ref(), &key).await,
+        (expected, compressed, digest)
+    );
+    assert_eq!(completions(&mut owner).await, vec![(RECORDS, true)]);
+    assert!(upload_peak <= MAX_PEAK_BYTES, "upload peak {upload_peak}");
+    assert!(
+        comparison_peak <= MAX_PEAK_BYTES
+            && comparison_peak - start_resident <= MAX_COMPARISON_GROWTH_BYTES,
+        "comparison went from {start_resident} to {comparison_peak} bytes"
+    );
     assert!(
         control > MAX_PEAK_BYTES,
         "the whole-day control stayed at {control} bytes, so this day proves nothing"

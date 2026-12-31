@@ -1,13 +1,17 @@
 """Regression tests for the checks that decide how much CI work to run."""
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+SCRIPT = Path(__file__).resolve().parents[1] / "ci_rust.py"
+sys.path.insert(0, str(SCRIPT.parent))
 import ci_rust as ci  # noqa: E402
 
 
@@ -119,6 +123,166 @@ class Selection(unittest.TestCase):
         self.assertEqual(ci.command("workspace", both), cargo + ["-p", "app"])
         self.assertEqual(ci.command("engine", both), cargo + ["-p", ci.ENGINE])
         self.assertEqual(ci.command("combined", both), cargo + ["-p", "app", "-p", ci.ENGINE])
+
+
+# Stands in for cargo as a real child process. `test` runs the Python in
+# FAKE_TEST, which writes to both streams the way cargo and its binaries do.
+FAKE_CARGO = """#!{python}
+import os, sys
+if sys.argv[1] != "test":
+    sys.exit(1)
+
+def status(text):  # cargo's colored status lines, on stderr
+    os.write(2, ("\\x1b[1m\\x1b[92m     " + text.replace(" ", "\\x1b[0m ", 1) + "\\n").encode())
+
+def running(target, name):
+    status(f"Running {{target}} (/ci/target/debug/deps/{{name}}-0123456789abcdef)")
+
+def out(text):
+    os.write(1, (text + "\\n").encode())
+
+exec(os.environ["FAKE_TEST"])
+"""
+
+TWO_PACKAGES = """
+running("unittests src/lib.rs", "one")
+out("test result: ok. 1 passed")
+running("tests/changed.rs", "changed")
+os.write(2, b"changed: from stderr\\n")
+out("memory: 123 bytes")
+out("test result: \\x1b[32mok\\x1b[0m. 2 passed")
+running("tests/same.rs", "same")
+out("output of the unchanged binary")
+out("test result: ok. 3 passed")
+running("tests/changed.rs", "changed")
+out("second package")
+out("test result: FAILED. 0 passed; 1 failed")
+running("tests/crash.rs", "crash")
+out("about to crash")
+status("Doc-tests one")
+out("test result: ok. 4 passed")
+sys.exit(101)
+"""
+
+
+class Recap(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "repo"
+        bin_dir = Path(temp.name) / "bin"
+        bin_dir.mkdir()
+        cargo = bin_dir / "cargo"
+        cargo.write_text(FAKE_CARGO.format(python=sys.executable))
+        cargo.chmod(0o755)
+        # A clean environment: the CI_* variables of this job must not leak in.
+        self.env = {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HOME": temp.name}
+        self.root.mkdir()
+        self.git("init", "-q")
+        for name in ["crates/a/tests/changed.rs", "crates/a/tests/same.rs", "bins/b/tests/changed.rs"]:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("old\n")
+        base = self.commit()
+        (self.root / "crates/a/tests/changed.rs").write_text("new\n")
+        (self.root / "bins/b/tests/changed.rs").write_text("new\n")
+        self.merge_request = {"CI_MERGE_REQUEST_DIFF_BASE_SHA": base, "CI_COMMIT_SHA": self.commit()}
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=self.root, env=self.env, encoding="utf-8")
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "c")
+        return self.git("rev-parse", "HEAD").strip()
+
+    def ci(self, fake_test, env=None):
+        env = {**self.env, **(self.merge_request if env is None else env), "FAKE_TEST": fake_test}
+        done = subprocess.run([sys.executable, "-B", str(SCRIPT), "workspace"], cwd=self.root,
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual(done.stderr, b"")
+        log, marker, recap = done.stdout.decode().partition("\n== Rust test recap ==\n")
+        self.assertTrue(marker, done.stdout)
+        return done.returncode, log, recap
+
+    def test_repeats_changed_files_and_lists_every_binary(self):
+        status, log, recap = self.ci(TWO_PACKAGES)
+        self.assertEqual(status, 101)
+        # Both streams reach the log unchanged, in the order they were written.
+        self.assertIn("\x1b[0m tests/changed.rs", log)
+        self.assertLess(log.index("changed: from stderr"), log.index("memory: 123 bytes"))
+        self.assertLess(log.index("memory: 123 bytes"), log.index("tests/same.rs"))
+        repeated, _, listed = recap.partition("-- All test binaries\n")
+        for line in ["changed: from stderr", "memory: 123 bytes", "second package"]:
+            self.assertIn(line, repeated)
+        self.assertNotIn("output of the unchanged binary", repeated)
+        self.assertNotIn("about to crash", repeated)
+        self.assertEqual(listed.splitlines(), [
+            "unittests src/lib.rs (one-0123456789abcdef): test result: ok. 1 passed",
+            "tests/changed.rs (changed-0123456789abcdef): test result: \x1b[32mok\x1b[0m. 2 passed",
+            "tests/same.rs (same-0123456789abcdef): test result: ok. 3 passed",
+            "tests/changed.rs (changed-0123456789abcdef): test result: FAILED. 0 passed; 1 failed",
+            "tests/crash.rs (crash-0123456789abcdef): no test result line",
+            "Doc-tests one: test result: ok. 4 passed",
+        ])
+
+    def test_exit_status(self):
+        self.assertEqual(self.ci("out('done')")[0], 0)
+        status, _, recap = self.ci("running('tests/changed.rs', 'c'); os.kill(os.getpid(), 9)")
+        self.assertEqual(status, 137)
+        self.assertIn("tests/changed.rs (c-0123456789abcdef): no test result line", recap)
+
+    def test_without_a_base_only_lists_binaries(self):
+        for env, reason in [({}, "missing MR base"),
+                            ({**self.merge_request, "CI_COMMIT_SHA": "c" * 40},
+                             "checkout does not match MR"),
+                            ({**self.merge_request, "CI_MERGE_REQUEST_DIFF_BASE_SHA": "d" * 40},
+                             "CalledProcessError")]:
+            with self.subTest(reason=reason):
+                status, _, recap = self.ci(TWO_PACKAGES, env)
+                self.assertEqual(status, 101)
+                self.assertIn(f"No valid merge request base ({reason})", recap)
+                self.assertNotIn("memory: 123 bytes", recap)
+                self.assertIn("tests/crash.rs (crash-0123456789abcdef): no test result line", recap)
+
+    def test_size_limit_names_what_was_left_out(self):
+        status, _, recap = self.ci("""
+running("tests/changed.rs", "big")
+for _ in range(3000):
+    out("x" * 99)
+out("test result: ok. 1 passed")
+running("tests/changed.rs", "small")
+out("small output")
+""")
+        self.assertEqual(status, 0)
+        repeated, _, listed = recap.partition("-- All test binaries\n")
+        self.assertIn("Left out, over the 102400 byte limit: tests/changed.rs (big-0123456789abcdef)",
+                      repeated)
+        self.assertIn("small output", repeated)
+        self.assertNotIn("xxx", recap)
+        self.assertIn("(big-0123456789abcdef): test result: ok. 1 passed", listed)
+        self.assertLess(len(recap), ci.RECAP_LIMIT)
+
+    def test_leftover_process_does_not_hold_the_job(self):
+        started = time.monotonic()
+        status, log, _ = self.ci(
+            "import subprocess; subprocess.Popen(['sleep', '40']); out('last line'); sys.exit(3)")
+        self.assertEqual(status, 3)
+        self.assertIn("last line", log)
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_recap_problem_keeps_the_status(self):
+        for method in ["feed", "render"]:
+            for code in [0, 7]:
+                log = io.TextIOWrapper(io.BytesIO())
+                with self.subTest(method=method, code=code), patch.object(sys, "stdout", log), \
+                        patch.object(ci.Recap, method, side_effect=KeyError("broken")):
+                    child = [sys.executable, "-c", f"print('ran'); raise SystemExit({code})"]
+                    self.assertEqual(ci.run_tests(child, {}), code)
+                    self.assertIn(b"ran\n\n== Rust test recap ==\nRecap failed (KeyError",
+                                  log.buffer.getvalue())
 
 
 if __name__ == "__main__":
