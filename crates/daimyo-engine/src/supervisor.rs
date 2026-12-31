@@ -22,6 +22,7 @@ use daimyo_types::contract::{TaskContext, TaskMessage, TaskResume, env, ports};
 use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::interruption::Interruption;
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo};
 use daimyo_types::workload::Workload;
 use futures::StreamExt;
@@ -41,6 +42,39 @@ use crate::machine::{TaskInput, next_state};
 /// A single malformed item between good ones is still skipped; any good
 /// item resets the count.
 const MALFORMED_BOUND: u32 = 3;
+
+/// Marker stored inside `backend_handle` while a committed durable resume
+/// waits for its replacement handle (§8.7).
+const DURABLE_RESUME_PENDING_KEY: &str = "durable_resume_pending";
+
+/// Whether `row` already spent a resume whose replacement handle is not yet
+/// persisted.
+fn resume_pending(row: &tasks::TaskRow) -> bool {
+    row.backend_handle
+        .as_ref()
+        .and_then(|value| value.get(DURABLE_RESUME_PENDING_KEY))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Copies `handle` with `durable_resume_pending: true` so the old handle stays
+/// readable for grant recovery and teardown while adoption skips reattach.
+fn mark_resume_pending(handle: Option<&Value>) -> Value {
+    let mut map = handle
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    map.insert(DURABLE_RESUME_PENDING_KEY.to_owned(), Value::Bool(true));
+    Value::Object(map)
+}
+
+/// Whether `value` contains real backend handle fields beyond the pending
+/// resume marker.
+fn has_real_handle(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.keys().any(|k| k != DURABLE_RESUME_PENDING_KEY))
+}
 
 /// The first wait before a lost durable task is relaunched (§8.7).
 const RESUME_RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -78,13 +112,33 @@ const SEVER_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const SEVER_UNRESPONSIVE: u32 = 26;
 
 /// The wait before reopening a stream severed `attempt` times in a row with no
-/// relayed progress (1-based): 0.5 s, 1 s, 2 s, … capped at [`SEVER_BACKOFF_MAX`].
-fn sever_backoff(attempt: u32) -> Duration {
+/// relayed progress (1-based): 0.5 s, 1 s, 2 s, … capped at `cap`.
+fn sever_backoff(attempt: u32, cap: Duration) -> Duration {
     let doublings = attempt.saturating_sub(1).min(16);
     SEVER_BACKOFF_FIRST
         .saturating_mul(1_u32 << doublings)
-        .min(SEVER_BACKOFF_MAX)
+        .min(cap)
 }
+
+/// The severing that makes an instance unresponsive when reopens wait at most
+/// `cap`: a lower cap reopens more often over the same ten minutes.
+fn sever_unresponsive(cap: Duration) -> u32 {
+    let window: Duration = (1..SEVER_UNRESPONSIVE)
+        .map(|attempt| sever_backoff(attempt, SEVER_BACKOFF_MAX))
+        .sum();
+    let mut waited = Duration::ZERO;
+    let mut attempt = 1;
+    while waited < window {
+        waited += sever_backoff(attempt, cap);
+        attempt += 1;
+    }
+    attempt
+}
+
+/// The longest wait between two reopens of a molecule run's stream. A runner
+/// that cuts a run keeps it for 20 s: a server whose stream dropped before the
+/// cut has to reopen inside that window.
+const RUNNER_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// How often a supervisor looks for a cancellation request while streaming.
 const CANCEL_POLL: Duration = Duration::from_millis(250);
@@ -281,6 +335,10 @@ struct Supervisor {
     /// Counts as gone for [`Self::lost_or_resume`]: a durable task resumes,
     /// and that resume finishes this pod before it starts the next one.
     unresponsive: bool,
+    /// Why the task's run was lost, once known.
+    interruption: Option<Interruption>,
+    /// `interruption` is a report this task already resumed for.
+    resume_recorded: bool,
     /// The resume context the relaunched agent receives (§8.7); `None` on a
     /// first launch.
     resume: Option<TaskResume>,
@@ -333,6 +391,8 @@ impl Supervisor {
             skip_replayed: 0,
             reattached: 0,
             unresponsive: false,
+            interruption: None,
+            resume_recorded: false,
             resume: None,
             cache_affinity,
         })
@@ -342,6 +402,11 @@ impl Supervisor {
     async fn run(&mut self, shutdown: &CancellationToken) -> SuperviseOutcome {
         let mut outcome = match self.row.state {
             TaskState::Admitted => self.start(shutdown).await,
+            // A pending durable resume already spent its budget and event:
+            // relaunch from the journal without reattaching to the old run.
+            TaskState::Running if resume_pending(&self.row) => {
+                self.adopt_pending_resume(shutdown).await
+            }
             // A task that was waiting for cluster capacity holds no instance
             // yet: its launch resumes instead of a reattach.
             TaskState::Starting if self.row.backend_handle.is_none() => self.start(shutdown).await,
@@ -381,6 +446,21 @@ impl Supervisor {
                 SuperviseOutcome::LostLease
             }
         }
+    }
+
+    /// Adopts a task whose durable resume was already committed (§8.7).
+    async fn adopt_pending_resume(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        if self.cancel_requested().await? {
+            return self.end_without_agent(false).await;
+        }
+        if self.past_deadline() {
+            return self.end_without_agent(true).await;
+        }
+        self.resume_recorded = true;
+        Box::pin(self.resume(shutdown)).await
     }
 
     /// Ends a supervision whose claim is gone.
@@ -1071,7 +1151,7 @@ impl Supervisor {
             // backoff before the reopen. Adoption enters with a zero streak
             // and resubscribes at once.
             if self.reattached > 0 {
-                let wait = sever_backoff(self.reattached);
+                let wait = sever_backoff(self.reattached, self.sever_cap());
                 let timer = self.reattach_timer.clone();
                 if let Some(ended) = Box::pin(self.wait_for_resume(wait, shutdown, timer)).await? {
                     return Ok(ended);
@@ -1081,6 +1161,15 @@ impl Supervisor {
             if !matches!(outcome, SuperviseOutcome::RetryReattach) {
                 return Ok(outcome);
             }
+        }
+    }
+
+    /// The longest wait between two reopens of this task's stream.
+    fn sever_cap(&self) -> Duration {
+        if crate::interruption::on_a_runner(self.row.backend_handle.as_ref()) {
+            RUNNER_BACKOFF_MAX
+        } else {
+            SEVER_BACKOFF_MAX
         }
     }
 
@@ -1142,13 +1231,9 @@ impl Supervisor {
             else {
                 return self.replaced_instance().await;
             };
-            let replayed: A2aStream = Box::pin(
-                futures::stream::iter(vec![Ok(StreamItem::Started {
-                    task_id: a2a_task_id,
-                })])
-                .chain(opened),
-            );
-            opened = replayed;
+            opened = opened.prepend(StreamItem::Started {
+                task_id: a2a_task_id,
+            });
             // The replay repeats every event the A2A task produced; the ones
             // already stored are skipped, and the cap keeps counting each
             // agent event once (§8.5).
@@ -1216,6 +1301,12 @@ impl Supervisor {
                     match item {
                         Some(Ok(item)) => {
                             malformed = 0;
+                            if matches!(item, StreamItem::Terminal(Terminal::Canceled))
+                                && let Some(cut) = stream.runner_cut()
+                            {
+                                let why = cut.interruption.clone();
+                                return Box::pin(self.run_cut(why)).await;
+                            }
                             // The tail arrives on the resubscribe's terminal
                             // event at the latest: a terminal event is the
                             // A2A task's final verdict, so it moves the Daimyo task even
@@ -1273,7 +1364,7 @@ impl Supervisor {
             None => return Box::pin(self.lost_or_resume(None)).await,
         };
         match alive {
-            Ok(Some(_)) if self.reattached + 1 >= SEVER_UNRESPONSIVE => {
+            Ok(Some(_)) if self.reattached + 1 >= sever_unresponsive(self.sever_cap()) => {
                 warn!(error = %err, relayed, attempt = self.reattached, "stream severed {SEVER_UNRESPONSIVE} times with no progress; the agent is unresponsive");
                 self.unresponsive = true;
                 Box::pin(self.lost_or_resume(None)).await
@@ -1677,7 +1768,7 @@ impl Supervisor {
                 self.relayed = stored;
                 stream
             }
-            None => Box::pin(futures::stream::pending()),
+            None => A2aStream::pending(),
         };
         self.await_agent_stop(client, &mut stream, deadline, grace, shutdown)
             .await
@@ -1771,7 +1862,7 @@ impl Supervisor {
                         if daimyo_store::jsonb::text_opt(self.row.a2a_task_id.as_deref())
                             != Some(daimyo_store::jsonb::text(&task_id))
                         {
-                            *stream = Box::pin(futures::stream::pending());
+                            *stream = A2aStream::pending();
                         }
                     }
                     _ => break,
@@ -1815,7 +1906,7 @@ impl Supervisor {
                 .durability
                 .is_some_and(|durability| durability.resumes())
             && !self.past_deadline()
-            && self.row.resumes_used < self.resume_budget()
+            && (self.resume_recorded || self.row.resumes_used < self.resume_budget())
             && self.instance_gone().await
         {
             return Ok(SuperviseOutcome::Resume);
@@ -1831,7 +1922,9 @@ impl Supervisor {
     async fn instance_gone(&self) -> bool {
         // The sever bound already decided this live agent is unresponsive.
         // Waiting out `GONE_WAIT` would still see the pod and refuse a resume.
-        if self.unresponsive {
+        // A runner that reported a cut still answers for the run until it is
+        // deleted, and nothing runs in it any more.
+        if self.unresponsive || self.interruption.is_some() {
             return true;
         }
         let Some(handle) = self.row.backend_handle.clone().map(Handle) else {
@@ -1846,6 +1939,41 @@ impl Supervisor {
                 }
                 _ => return false,
             }
+        }
+    }
+
+    /// The runner stopped the running turn and reported why. That is a lost
+    /// instance, whatever the runner still answers.
+    async fn run_cut(&mut self, why: Interruption) -> Result<SuperviseOutcome, StepError> {
+        // A verdict the task already holds is a replay, not a turn to lose.
+        if !matches!(self.row.state, TaskState::Starting | TaskState::Running) {
+            return Ok(SuperviseOutcome::Terminal(self.row.state));
+        }
+        if self.row.state == TaskState::Starting {
+            self.transition(TaskInput::Streamed, TaskPatch::default())
+                .await?;
+        }
+        let task = self.task_id()?;
+        let mut tx = self.claimed_tx().await?;
+        let recorded = resume_pending(&self.row)
+            || crate::interruption::resumed_for(&mut tx, &task, &why)
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+        drop(tx);
+        self.resume_recorded = recorded;
+        self.interruption = Some(why);
+        self.lost_or_resume(None).await
+    }
+
+    /// Records `runner unreachable` for a run that is confirmed gone and that
+    /// no report explains.
+    async fn note_unreported(&mut self) {
+        if self.interruption.is_some() || self.unresponsive {
+            return;
+        }
+        if let Some(handle) = self.row.backend_handle.clone().map(Handle) {
+            self.interruption =
+                crate::interruption::unreported(self.deps.backend.as_ref(), &handle).await;
         }
     }
 
@@ -1872,13 +2000,49 @@ impl Supervisor {
         // The replacement pod is a new instance: a later loss checks it
         // instead of treating this bound as still in force.
         self.unresponsive = false;
+        let pending = self.resume_recorded;
+        if pending {
+            if self.interruption.is_none() {
+                let task = self.task_id()?;
+                let last = {
+                    let mut tx = self.claimed_tx().await?;
+                    crate::interruption::last_resumed(&mut tx, &task)
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?
+                };
+                self.interruption = last;
+            }
+        } else {
+            self.note_unreported().await;
+        }
         let task = self.task_id()?;
-        let used = {
+        // The handle of the lost run, and the grants it held: read and delete
+        // it as soon as the reason is stored, since a runner that cut the run
+        // waits for the delete.
+        let old_handle = self
+            .row
+            .backend_handle
+            .clone()
+            .filter(has_real_handle)
+            .map(Handle);
+        let used = if std::mem::take(&mut self.resume_recorded) {
+            self.row.resumes_used
+        } else {
             let mut tx = self.claimed_tx().await?;
             let used = tasks::bump_resumes(&mut tx, &task)
                 .await
                 .map_err(|err| StepError::Failed(err.to_string()))?;
-            let cloud = self.events.resumed(used);
+            let pending_handle = mark_resume_pending(self.row.backend_handle.as_ref());
+            sqlx::query(
+                "UPDATE tasks SET a2a_task_id = NULL, backend_handle = $2, updated_at = now() \
+                 WHERE id = $1",
+            )
+            .bind(task.as_str())
+            .bind(&pending_handle)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+            let cloud = self.events.resumed(used, self.interruption.as_ref());
             let subject = self.events.event_subject();
             task_events::append_progress(&mut tx, &task, cloud, &subject)
                 .await
@@ -1886,6 +2050,11 @@ impl Supervisor {
             tx.commit()
                 .await
                 .map_err(|err| StepError::Failed(err.to_string()))?;
+            self.row.backend_handle = Some(pending_handle);
+            self.row.a2a_task_id = None;
+            if let Some(why) = &self.interruption {
+                crate::interruption::log_stored(&task, why);
+            }
             used
         };
         self.row.resumes_used = used;
@@ -1894,6 +2063,35 @@ impl Supervisor {
             resume = used,
             "the instance is gone; resuming the durable task from its journal"
         );
+        // The grants: the set the lost pod held, read back from its Secret.
+        // A Secret that is gone (reaped, or a backend that cannot read it)
+        // falls back to a fresh mint — a new model key with the same budget.
+        let mut grants = match &old_handle {
+            Some(handle) => match self.deps.backend.read_grants(handle).await {
+                Ok(grants) => Some(grants),
+                Err(err) => {
+                    warn!(error = %err, "the minted grants were unreadable; minting a fresh set");
+                    None
+                }
+            },
+            None => None,
+        };
+        // Kubernetes tokens are bound to the Secret UID, so deleting the lost
+        // instance also invalidates its tokens. Mint against the new reservation.
+        if self
+            .compiled
+            .grants
+            .iter()
+            .any(|grant| grant.kubernetes.is_some())
+        {
+            grants = None;
+        }
+        self.confirm_claim().await?;
+        if let Some(handle) = old_handle
+            && let Err(err) = self.deps.backend.finish(&handle).await
+        {
+            warn!(error = %err, "cleaning up the lost pod failed");
+        }
         // The journal: the recovery point, the call the crash interrupted,
         // and the presigned restore of the chain. A manifest that cannot be
         // read relaunches the task without a restore: the agent starts over
@@ -1924,10 +2122,16 @@ impl Supervisor {
                     Ok(calls) => calls,
                     Err(reason) => {
                         warn!(task_id = %task, error = %reason, "the journal could not be read; not resumed");
+                        let message = match &self.interruption {
+                            Some(why) => {
+                                format!("{}; {}", why.message(), crate::journal::UNRESUMABLE)
+                            }
+                            None => crate::journal::UNRESUMABLE.to_owned(),
+                        };
                         self.transition(
                             TaskInput::PodGone,
                             TaskPatch {
-                                failure_message: Some(crate::journal::UNRESUMABLE.to_owned()),
+                                failure_message: Some(message),
                                 ..TaskPatch::default()
                             },
                         )
@@ -1949,36 +2153,6 @@ impl Supervisor {
                     journal: prefix.clone(),
                 });
             }
-        }
-        // The grants: the set the lost pod held, read back from its Secret.
-        // A Secret that is gone (reaped, or a backend that cannot read it)
-        // falls back to a fresh mint — a new model key with the same budget.
-        let old_handle = self.row.backend_handle.clone().map(Handle);
-        let mut grants = match &old_handle {
-            Some(handle) => match self.deps.backend.read_grants(handle).await {
-                Ok(grants) => Some(grants),
-                Err(err) => {
-                    warn!(error = %err, "the minted grants were unreadable; minting a fresh set");
-                    None
-                }
-            },
-            None => None,
-        };
-        // Kubernetes tokens are bound to the Secret UID, so deleting the lost
-        // instance also invalidates its tokens. Mint against the new reservation.
-        if self
-            .compiled
-            .grants
-            .iter()
-            .any(|grant| grant.kubernetes.is_some())
-        {
-            grants = None;
-        }
-        self.confirm_claim().await?;
-        if let Some(handle) = old_handle
-            && let Err(err) = self.deps.backend.finish(&handle).await
-        {
-            warn!(error = %err, "cleaning up the lost pod failed");
         }
         if grants.is_none() {
             grants = Some(self.mint_grants().await?);
@@ -2036,13 +2210,21 @@ impl Supervisor {
             };
             // The lost instance's handle may name another host, or be cleared by
             // now: an instance that came up after the end is removed by its own.
-            let recorded = match self.persist_handle(&handle).await {
+            // Keep `durable_resume_pending` on the replacement handle until the new
+            // A2A task id is stored in `set_a2a_task_id`, so a stop between launch
+            // and the first `Started` event resumes from the journal instead of
+            // restarting without `resume` or hitting a messageId conflict (§8.7).
+            let pending_handle = Handle(mark_resume_pending(Some(&handle.0)));
+            let recorded = match self.persist_handle(&pending_handle).await {
                 Ok(()) => self.confirm_claim().await,
                 Err(err) => Err(err),
             };
             if let Err(err) = recorded {
                 return Err(self.finish_if_ended(&handle, err).await);
             }
+            // The new run is its own: what lost the old one does not explain its
+            // loss.
+            self.interruption = None;
             let client = A2aClient::new(self.deps.a2a_http.clone(), url)
                 .with_traceparent(self.trace.traceparent());
             match client.message_stream(&self.message()).await {
@@ -2211,7 +2393,13 @@ impl Supervisor {
     async fn lost(&mut self, relaunch: Option<String>) -> Result<SuperviseOutcome, StepError> {
         match self.row.state {
             TaskState::Running => {
-                self.transition_noted(TaskInput::PodGone, TaskPatch::default(), relaunch)
+                self.note_unreported().await;
+                let message = match (&self.interruption, relaunch) {
+                    (Some(why), Some(relaunch)) => Some(format!("{}; {relaunch}", why.message())),
+                    (Some(why), None) => Some(why.message()),
+                    (None, relaunch) => relaunch,
+                };
+                self.transition_noted(TaskInput::PodGone, TaskPatch::default(), message)
                     .await?
             }
             TaskState::Canceling => {
@@ -2400,6 +2588,13 @@ impl Supervisor {
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
+        // Logged at the commit: settling the task deletes the run, which is
+        // what tells its runner that the reason is stored.
+        if input == TaskInput::PodGone
+            && let Some(why) = &self.interruption
+        {
+            crate::interruption::log_stored(&task, why);
+        }
         let admitted = transitioned.admitted_calls;
         self.row = transitioned.task;
         // The calls the cascade flagged while still admitted end now, before any
@@ -2773,16 +2968,30 @@ impl Supervisor {
     }
 
     /// Persists the agent-side task id before the task reaches `running` (§8.5).
+    /// Also removes any `durable_resume_pending` marker from `backend_handle`
+    /// so a later real loss of the replacement spends a resume (§8.7).
     async fn set_a2a_task_id(&mut self, a2a_task_id: &str) -> Result<(), StepError> {
         let task = self.task_id()?;
+        let a2a_task_id = daimyo_store::jsonb::text(a2a_task_id);
         let mut tx = self.claimed_tx().await?;
-        tasks::set_a2a_task_id(&mut tx, &task, a2a_task_id)
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let updated_handle: Option<Value> = sqlx::query_scalar(
+            "UPDATE tasks \
+             SET a2a_task_id = $2, \
+                 backend_handle = backend_handle - 'durable_resume_pending', \
+                 updated_at = now() \
+             WHERE id = $1 \
+             RETURNING backend_handle",
+        )
+        .bind(task.as_str())
+        .bind(a2a_task_id.as_ref())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| StepError::Failed(err.to_string()))?;
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
-        self.row.a2a_task_id = Some(a2a_task_id.to_owned());
+        self.row.a2a_task_id = Some(a2a_task_id.into_owned());
+        self.row.backend_handle = updated_handle;
         Ok(())
     }
 
@@ -3407,7 +3616,10 @@ enum StepError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SEVER_UNRESPONSIVE, resume_backoff, sever_backoff};
+    use super::{
+        RUNNER_BACKOFF_MAX, SEVER_BACKOFF_MAX, SEVER_UNRESPONSIVE, resume_backoff, sever_backoff,
+        sever_unresponsive,
+    };
     use daimyo_types::contract::TaskContext;
     use daimyo_types::grants::{GrantsFile, IssuedGrant, SecretString};
     use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
@@ -3450,12 +3662,25 @@ mod tests {
     /// the schedule saturates at its cap instead of overflowing (§8.5).
     #[test]
     fn the_sever_backoff_doubles_from_half_a_second_to_its_cap() {
-        assert_eq!(sever_backoff(1), Duration::from_millis(500));
-        assert_eq!(sever_backoff(2), Duration::from_secs(1));
-        assert_eq!(sever_backoff(3), Duration::from_secs(2));
-        assert_eq!(sever_backoff(7), Duration::from_secs(30));
-        assert_eq!(sever_backoff(u32::MAX), Duration::from_secs(30));
-        let window: Duration = (1..SEVER_UNRESPONSIVE).map(sever_backoff).sum();
+        assert_eq!(
+            sever_backoff(1, SEVER_BACKOFF_MAX),
+            Duration::from_millis(500)
+        );
+        assert_eq!(sever_backoff(2, SEVER_BACKOFF_MAX), Duration::from_secs(1));
+        assert_eq!(sever_backoff(3, SEVER_BACKOFF_MAX), Duration::from_secs(2));
+        assert_eq!(sever_backoff(7, SEVER_BACKOFF_MAX), Duration::from_secs(30));
+        assert_eq!(
+            sever_backoff(u32::MAX, SEVER_BACKOFF_MAX),
+            Duration::from_secs(30)
+        );
+        let window: Duration = (1..SEVER_UNRESPONSIVE)
+            .map(|attempt| sever_backoff(attempt, SEVER_BACKOFF_MAX))
+            .sum();
+        // A molecule run reopens sooner and waits just as long in total.
+        let molecule: Duration = (1..sever_unresponsive(RUNNER_BACKOFF_MAX))
+            .map(|attempt| sever_backoff(attempt, RUNNER_BACKOFF_MAX))
+            .sum();
+        assert!(molecule >= window && molecule < window + RUNNER_BACKOFF_MAX);
         assert!(
             window >= Duration::from_secs(10 * 60) && window < Duration::from_secs(11 * 60),
             "the unresponsive window is about ten minutes, got {window:?}"

@@ -140,6 +140,7 @@ fn located(app: &App, run: &Run) -> Json<Value> {
         "bootId": app.pool.boot_id,
         "path": format!("/a2a/{}/{}", run.workload, run.secret),
         "capabilities": [daimyo_launcher::SCOPED_GIT_WRITES_CAPABILITY],
+        "runnerName": app.pool.name,
     }))
 }
 
@@ -424,6 +425,8 @@ enum RpcError {
     OkStatus(JsonRpcError),
     Conflict(JsonRpcError),
     ServiceUnavailable(JsonRpcError),
+    /// The run is being cut: answered as a run this runner no longer holds.
+    Gone,
 }
 
 impl From<JsonRpcError> for RpcError {
@@ -533,6 +536,7 @@ async fn rpc(
             Json(JsonRpcResponse::<Value>::failure(id, error)),
         )
             .into_response(),
+        Err(RpcError::Gone) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -618,6 +622,7 @@ fn task_error(error: RunError) -> RpcError {
             CODE_TASK_NOT_CANCELABLE,
             "task cannot be canceled",
         )),
+        RunError::Cut => RpcError::Gone,
         RunError::NotSteerable => RpcError::OkStatus(JsonRpcError::new(
             -32003,
             "task is not steerable for this operation",
@@ -687,6 +692,7 @@ mod tests {
         let config = RunnerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             metrics_addr: None,
+            name: "test-runner".to_owned(),
             components: components_dir,
             runs: tmp.0.join("runs"),
             token_file: tmp.0.join("unused"),
@@ -810,6 +816,58 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn start_and_locate_return_runner_name() {
+        let tmp = TempDir::new("runner-name");
+        let (app, image) = test_app(&tmp);
+        let expected_name = app.pool.name.clone();
+        let spec = test_spec(&image);
+        let workload = spec.target.workload.to_string();
+        let svc = router(app);
+
+        let create_resp = svc
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/runs")
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&spec).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["runnerName"], expected_name);
+
+        let get_resp = svc
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/runs/{workload}"))
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let got: Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got["runnerName"], expected_name);
     }
 
     #[tokio::test]

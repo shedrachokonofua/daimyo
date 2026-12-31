@@ -23,7 +23,8 @@ use crate::harness::HarnessDoc;
 use crate::memory::resolve_pvc_mounts;
 use crate::metrics::RunnerMetrics;
 use crate::model::{build_gateway_model_client, build_model_client};
-use crate::run::{Run, RunCacheSeed, RunDirs, Shared, restore_host_job_reports};
+use crate::run::{Run, RunCacheSeed, RunDirs, Shared, TIDY_BOUND, restore_host_job_reports};
+use daimyo_types::interruption::InterruptionCause;
 
 /// How long past its deadline a run is kept before the reaper removes it:
 /// the engine finishes every run it knows of, so only an orphan lives this long.
@@ -97,6 +98,8 @@ pub struct Pool {
     /// This runner process's identity; a restart is a new boot id, so the
     /// engine can tell its runs are gone (SPEC-0003 D-M10).
     pub boot_id: String,
+    /// The runner's name, which its handles and cut reports carry.
+    pub name: String,
     shared: Shared,
     agents: HashMap<String, Arc<[u8]>>,
     runs_dir: PathBuf,
@@ -202,6 +205,7 @@ impl Pool {
         });
         let draining = Arc::new(AtomicBool::new(false));
         Ok(Self {
+            name: config.name.clone(),
             boot_id: ulid::Ulid::generate().to_string(),
             shared: Shared {
                 registry,
@@ -257,9 +261,10 @@ impl Pool {
     }
 
     /// Waits up to `timeout` for all active turns and preparing/retiring slots
-    /// to settle, then flushes or force-retires remaining runs concurrently
-    /// against one absolute stop deadline inside the shutdown grace margin.
-    pub async fn drain(&self, timeout: Duration) {
+    /// to settle, then flushes idle runs or cuts and retires remaining runs
+    /// concurrently against one absolute stop deadline inside the shutdown
+    /// grace margin.
+    pub async fn drain(self: &Arc<Self>, timeout: Duration) {
         self.drain_with_budget(
             timeout,
             DEFAULT_SHUTDOWN_FINALIZE_BUDGET,
@@ -269,7 +274,7 @@ impl Pool {
     }
 
     pub(crate) async fn drain_with_budget(
-        &self,
+        self: &Arc<Self>,
         graceful_timeout: Duration,
         finalize_budget: Duration,
         max_concurrency: usize,
@@ -282,16 +287,19 @@ impl Pool {
                 let guard = self.runs.read().await;
                 let mut transition = 0usize;
                 let mut active = Vec::new();
-                for slot in guard.values() {
+                for (workload, slot) in guard.iter() {
                     match slot {
                         Slot::Preparing(_) | Slot::Retiring(_) => transition += 1,
-                        Slot::Active(run) => active.push(Arc::clone(run)),
+                        Slot::Active(run) => {
+                            transition += usize::from(run.is_cut());
+                            active.push((workload.clone(), Arc::clone(run)));
+                        }
                     }
                 }
                 (transition, active)
             };
             let mut busy_turns = 0usize;
-            for run in &active_runs {
+            for (_, run) in &active_runs {
                 if run.busy().await {
                     busy_turns += 1;
                 }
@@ -308,7 +316,7 @@ impl Pool {
                     stop_deadline,
                     futures::stream::iter(active_runs).for_each_concurrent(
                         concurrency,
-                        |run| async move {
+                        |(_, run)| async move {
                             run.flush_for_shutdown().await;
                         },
                     ),
@@ -326,45 +334,81 @@ impl Pool {
             }
             let now = Instant::now();
             if now >= graceful_deadline {
-                let stop_deadline = tokio::time::Instant::now() + finalize_budget;
-                let remaining_workloads: Vec<String> = {
-                    let guard = self.runs.read().await;
-                    guard.keys().cloned().collect()
-                };
-                let count = remaining_workloads.len();
                 tracing::warn!(
                     busy_turns,
                     in_transition,
-                    remaining = count,
                     max_concurrency = concurrency,
                     finalize_ms = finalize_budget.as_millis() as u64,
-                    "drain timeout reached; canceling and retiring remaining runs in parallel"
+                    "drain timeout reached; cutting and retiring remaining runs in parallel"
                 );
-                let finished = tokio::time::timeout_at(
-                    stop_deadline,
-                    futures::stream::iter(remaining_workloads).for_each_concurrent(
-                        concurrency,
-                        |workload| async move {
-                            self.remove(&workload).await;
-                        },
-                    ),
-                )
-                .await
-                .is_ok();
-                if !finished {
-                    let still_left = self.runs.read().await.len();
-                    tracing::warn!(
-                        still_left,
-                        finalize_ms = finalize_budget.as_millis() as u64,
-                        "shutdown stop deadline expired before all runs finished retiring"
-                    );
-                }
-                return;
+                break;
             }
             let sleep_for =
                 Duration::from_millis(200).min(graceful_deadline.saturating_duration_since(now));
             tokio::time::sleep(sleep_for).await;
         }
+        let stop_deadline = tokio::time::Instant::now() + finalize_budget;
+        let slots: Vec<(String, Option<Arc<Run>>)> = {
+            let guard = self.runs.read().await;
+            guard
+                .iter()
+                .map(|(workload, slot)| match slot {
+                    Slot::Active(run) => (workload.clone(), Some(Arc::clone(run))),
+                    _ => (workload.clone(), None),
+                })
+                .collect()
+        };
+        let finished = tokio::time::timeout_at(
+            stop_deadline,
+            futures::stream::iter(slots).for_each_concurrent(
+                concurrency,
+                |(workload, run)| async move {
+                    match run {
+                        Some(run) => {
+                            self.cut(workload, Arc::clone(&run), InterruptionCause::DrainTimeout)
+                                .await;
+                            run.cut_removed().await;
+                        }
+                        None => self.remove(&workload).await,
+                    }
+                },
+            ),
+        )
+        .await
+        .is_ok();
+        if !finished {
+            let still_left = self.runs.read().await.len();
+            tracing::warn!(
+                still_left,
+                finalize_ms = finalize_budget.as_millis() as u64,
+                "shutdown stop deadline expired before all runs finished retiring"
+            );
+        }
+    }
+
+    /// Starts cutting `run` for `cause`, unless a cut already owns it. The
+    /// run stays readable until the cut removes it.
+    async fn cut(self: &Arc<Self>, workload: String, run: Arc<Run>, cause: InterruptionCause) {
+        if !run.claim_cut().await {
+            return;
+        }
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            run.deliver_cut(cause, &pool.name).await;
+            let done = {
+                let mut runs = pool.runs.write().await;
+                match runs.get(&workload) {
+                    Some(Slot::Active(held)) if Arc::ptr_eq(held, &run) => {
+                        Some(pool.start_retire_locked(&mut runs, &workload))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(mut done) = done {
+                let _ = done.wait_for(|done| *done).await;
+            }
+            run.finish_cut();
+        });
     }
 
     /// The agent digests this runner can run, `sha256:<hex>`.
@@ -416,6 +460,13 @@ impl Pool {
                 let mut runs = self.runs.write().await;
                 match runs.get(&workload) {
                     Some(Slot::Preparing(rx)) | Some(Slot::Retiring(rx)) => Some(rx.clone()),
+                    // The cut removes the run; the next look finds the slot free.
+                    Some(Slot::Active(run)) if run.is_cut() => {
+                        let run = Arc::clone(run);
+                        drop(runs);
+                        run.cut_removed().await;
+                        continue;
+                    }
                     Some(Slot::Active(_)) => {
                         let rx = self.start_retire_locked(&mut runs, &workload);
                         Some(rx)
@@ -565,8 +616,17 @@ impl Pool {
         tokio::spawn(async move {
             // The turn must be over before its directory moves or goes: a turn
             // still running would journal the deletion as the workspace's state.
-            run.retire().await;
-            if cache.workspaces_enabled() && run.is_session() {
+            if run.is_cut() {
+                if tokio::time::timeout(TIDY_BOUND, run.retire())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(workload = %wl, "a cut run's last flushes did not finish");
+                }
+            } else {
+                run.retire().await;
+            }
+            if cache.workspaces_enabled() && run.is_session() && !run.is_cut() {
                 let (manifest_sha256, snapshot_key) = run.cache_keys().await;
                 if (manifest_sha256.is_some() || snapshot_key.is_some())
                     && let Err(error) = cache
@@ -614,11 +674,13 @@ impl Pool {
             enum Action {
                 WaitAndReturn(watch::Receiver<bool>),
                 WaitAndRetry(watch::Receiver<bool>),
+                AwaitCut(Arc<Run>),
                 CleanStray,
             }
             let action = {
                 let mut runs = self.runs.write().await;
                 match runs.get(workload) {
+                    Some(Slot::Active(run)) if run.is_cut() => Action::AwaitCut(Arc::clone(run)),
                     Some(Slot::Active(_)) => {
                         let rx = self.start_retire_locked(&mut runs, workload);
                         Action::WaitAndReturn(rx)
@@ -637,6 +699,11 @@ impl Pool {
                     let _ = rx.wait_for(|done| *done).await;
                     continue;
                 }
+                Action::AwaitCut(run) => {
+                    run.acknowledge_cut();
+                    run.cut_removed().await;
+                    return;
+                }
                 Action::CleanStray => {
                     let root = self.runs_dir.join(workload);
                     if validate_segment(workload).is_ok()
@@ -654,7 +721,7 @@ impl Pool {
     /// Checks every active run's disk usage (without following symlinks) and
     /// cancels/evicts any run exceeding `max_run_disk_bytes` before kubelet
     /// evicts the shared runner pod.
-    pub async fn check_disk_quotas(&self) {
+    pub async fn check_disk_quotas(self: &Arc<Self>) {
         if self.max_run_disk_bytes == 0 {
             return;
         }
@@ -663,7 +730,9 @@ impl Pool {
             guard
                 .iter()
                 .filter_map(|(wl, slot)| match slot {
-                    Slot::Active(run) => Some((wl.clone(), run.dirs.root.clone(), Arc::clone(run))),
+                    Slot::Active(run) if !run.is_cut() => {
+                        Some((wl.clone(), run.dirs.root.clone(), Arc::clone(run)))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -681,8 +750,13 @@ impl Pool {
                     "run exceeded per-run disk usage cap; canceling and evicting run"
                 );
                 self.shared.metrics.disk_evictions_total.inc();
-                run.cancel_all().await;
-                self.remove(&workload).await;
+                if run.busy().await {
+                    // Not awaited: the cut waits on the server, the reaper
+                    // does not.
+                    self.cut(workload, run, InterruptionCause::DiskCap).await;
+                } else {
+                    self.remove(&workload).await;
+                }
             }
         }
     }
@@ -700,7 +774,9 @@ impl Pool {
                 .await
                 .iter()
                 .filter_map(|(workload, slot)| match slot {
-                    Slot::Active(run) if run.deadline + REAP_AFTER_DEADLINE < now => {
+                    Slot::Active(run)
+                        if !run.is_cut() && run.deadline + REAP_AFTER_DEADLINE < now =>
+                    {
                         Some(workload.clone())
                     }
                     _ => None,
@@ -1905,6 +1981,7 @@ mod tests {
         let config = RunnerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             metrics_addr: None,
+            name: "test-runner".to_owned(),
             components: components_dir,
             runs: runs_dir,
             token_file: tmp.0.join("unused-token"),
@@ -2290,7 +2367,9 @@ mod tests {
         // that waited for them would return with the runs gone.
         let slots = pool.runs.read().await;
         assert_eq!(slots.len(), 2, "drain must not wait for a hung retirement");
-        assert!(slots.values().all(|slot| matches!(slot, Slot::Retiring(_))));
+        assert!(slots.values().all(|slot| {
+            matches!(slot, Slot::Retiring(_)) || matches!(slot, Slot::Active(run) if run.is_cut())
+        }));
         drop(slots);
         drop(guards);
     }

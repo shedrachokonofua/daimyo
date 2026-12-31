@@ -52,6 +52,11 @@ use crate::model::{
     ServedModelInfo, ServedModelTracker,
 };
 
+mod cut;
+
+pub(crate) use cut::TIDY_BOUND;
+use cut::{CutMark, CutState};
+
 /// Where a run keeps molecule's serialized session state, inside its
 /// workspace so the journal and snapshots carry it (SPEC-0003 §7).
 pub const STATE_DIR: &str = ".daimyo/molecule/turns";
@@ -961,6 +966,9 @@ struct TaskRecord {
     accepting_steers: bool,
     turn_number: Option<u32>,
     operation: crate::harness::Operation,
+    /// The engine task the turn works on.
+    engine_task: String,
+    cut: Option<CutMark>,
 }
 
 impl TaskRecord {
@@ -1029,6 +1037,7 @@ pub struct Run {
     /// Set once the run is being torn down: a turn still finishing must not
     /// journal the workspace its teardown is about to delete.
     removed: std::sync::atomic::AtomicBool,
+    cut: CutState,
     /// Monotonic counter bumped on every workspace mutation (turn start, file
     /// PUT, live inputs) to fence `snapshot_key` against concurrent edits.
     workspace_mutation_seq: std::sync::atomic::AtomicU64,
@@ -1074,6 +1083,9 @@ pub enum RunError {
     /// The task already ended.
     #[error("task cannot be canceled")]
     NotCancelable,
+    /// The runner is cutting the run: it takes no new turn or steer.
+    #[error("the run is being cut")]
+    Cut,
 }
 
 impl Drop for Run {
@@ -1195,6 +1207,7 @@ impl Run {
             jobs,
             reporter,
             removed: std::sync::atomic::AtomicBool::new(false),
+            cut: CutState::default(),
             workspace_mutation_seq: std::sync::atomic::AtomicU64::new(0),
             snapshot_key: std::sync::Mutex::new(
                 (!cache_seed.had_initial_files)
@@ -1340,6 +1353,8 @@ impl Run {
             accepting_steers: true,
             turn_number: Some(1),
             operation,
+            engine_task: task_id.clone(),
+            cut: None,
         });
         if !delivery_id.is_empty() {
             state.delivery_order.push_back(delivery_id.to_owned());
@@ -1388,12 +1403,27 @@ impl Run {
         if self.grants.current().file.memory.is_some() {
             let _ = self.sync_memory().await;
         }
-        if let Some(journal) = &self.journal
-            && !self.retired()
-            && let Err(error) = offload(async { journal.lock().await.sync().await })
-        {
+        if let Err(error) = self.sync_journal() {
             tracing::warn!(workload = %self.workload, %error, "shutdown journal sync failed");
         }
+    }
+
+    /// Syncs the journal of a run that is neither cut nor being torn down:
+    /// a cut run's journal is synced by the cut alone.
+    fn sync_journal(&self) -> Result<(), daimyo_sidecar::error::Error> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        if self.retired() || self.is_cut() {
+            return Ok(());
+        }
+        offload(async {
+            tokio::select! {
+                biased;
+                () = self.cut.abandoned.cancelled() => Ok(()),
+                result = async { journal.lock().await.sync().await } => result,
+            }
+        })
     }
 
     /// Tears the run down: cancels its turn and waits until the turn is over
@@ -1413,7 +1443,12 @@ impl Run {
             sync_task.abort();
         }
         self.cancel_all().await;
-        let bound = CANCEL_GRACE + Duration::from_secs(10);
+        crate::tool_calls::run_removed(&self.workload);
+        let bound = if self.is_cut() {
+            Duration::ZERO
+        } else {
+            CANCEL_GRACE + Duration::from_secs(10)
+        };
         if tokio::time::timeout(bound, self.turn.lock()).await.is_err() {
             tracing::warn!(workload = %self.workload, "a turn outlived its cancel; removing the run anyway");
         }
@@ -1566,6 +1601,9 @@ impl Run {
                 return Ok((existing.fallback_events.clone(), None));
             }
 
+            if self.is_cut() {
+                return Err(RunError::Cut);
+            }
             if self
                 .shared
                 .draining
@@ -1573,7 +1611,6 @@ impl Run {
             {
                 return Err(RunError::Draining);
             }
-
             let task_id = ulid::Ulid::generate().to_string();
             let (live, receiver) = broadcast::channel(1024);
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1603,6 +1640,8 @@ impl Run {
                     .as_ref()
                     .map(|session| session.turn),
                 operation: operation.clone(),
+                engine_task: task_message.task.id.to_string(),
+                cut: None,
             });
             if !delivery_id.is_empty() {
                 while state.delivery_order.len() >= MAX_DELIVERY_RECORDS {
@@ -1671,9 +1710,7 @@ impl Run {
                 }
             }
             if !receipts.is_empty()
-                && let Some(journal) = &run.journal
-                && !run.retired()
-                && let Err(error) = offload(async { journal.lock().await.sync().await })
+                && let Err(error) = run.sync_journal()
             {
                 terminal = failed(format!("the steering journal could not be synced: {error}"));
             }
@@ -1698,6 +1735,9 @@ impl Run {
             .ok_or(RunError::NotFound)?;
         if record.operation.name != operation {
             return Err(RunError::NotSteerable);
+        }
+        if self.is_cut() {
+            return Err(RunError::Cut);
         }
         let mut result = if let Some((previous, result)) = record.steers.get(&message_id) {
             if previous != &input {
@@ -1804,6 +1844,7 @@ impl Run {
             return Err(RunError::NotCancelable);
         }
         record.cancel.send(true).ok();
+        crate::tool_calls::turn_canceled(id);
         Ok(record.task.clone())
     }
 
@@ -1829,6 +1870,9 @@ impl Run {
         let mut state = self.tasks.write().await;
         let is_final = matches!(&result, StreamResult::StatusUpdate(ev) if ev.is_final);
         if let Some(record) = state.tasks.iter_mut().find(|record| record.task.id == id) {
+            if CutMark::withholds(record, &result) {
+                return;
+            }
             record.apply(&result);
             if durable {
                 record.events.push(result.clone());
@@ -2259,9 +2303,7 @@ async fn persist_boundary(
     }
     let work = run.dirs.work.clone();
     tokio::task::spawn_blocking(move || write_checkpoint(&work, turn, &bytes)).await??;
-    if let Some(journal) = &run.journal {
-        offload(async { journal.lock().await.sync().await })?;
-    }
+    run.sync_journal()?;
     Ok(())
 }
 
@@ -2628,7 +2670,8 @@ impl Turn {
         let turn_span = tracing::info_span!(
             "molecule_turn",
             workload = %self.run.workload,
-            task = %self.task_id,
+            task_id = %message.task.id,
+            a2a_task_id = %self.task_id,
             org = %self.run.org(),
             agent = %self.run.spec.target.agent,
             turn = ?turn_number,
@@ -3142,7 +3185,7 @@ impl Turn {
         );
         handle.set_grace_period(CANCEL_GRACE);
         self.emit_status(TaskState::Working, None).await;
-        tracing::info!(workload = %run.workload, task = %self.task_id, turn = ?turn_number,
+        tracing::info!(workload = %run.workload, task_id = %message.task.id, a2a_task_id = %self.task_id, turn = ?turn_number,
             start_ms = started.elapsed().as_millis() as u64, "turn started");
 
         // Detached children retain the event sink, so queue closure does
@@ -3192,6 +3235,7 @@ impl Turn {
                         && !run.retired() && !*cancel.borrow()
                     {
                         turn_cancel.cancel();
+                        crate::tool_calls::turn_canceled(&self.task_id);
                         handle.cancel("checkpoint failed");
                         checkpoint_failure = Some(error);
                     }
@@ -3203,10 +3247,7 @@ impl Turn {
                         None => std::future::pending::<tokio::time::Instant>().await,
                     }
                 } => {
-                    if !run.retired()
-                        && let Some(journal) = &run.journal
-                        && let Err(error) = offload(async { journal.lock().await.sync().await })
-                    {
+                    if let Err(error) = run.sync_journal() {
                         tracing::warn!(%error, "periodic journal sync failed");
                     }
                 }
@@ -3214,6 +3255,10 @@ impl Turn {
                     if changed.is_ok() && *cancel.borrow() {
                         foreground.store(true, std::sync::atomic::Ordering::SeqCst);
                         turn_cancel.cancel();
+                        crate::tool_calls::turn_canceled(&self.task_id);
+                        if run.is_cut() {
+                            handle.set_grace_period(cut::CANCEL_GRACE);
+                        }
                         handle.cancel("canceled by daimyo");
                         if let Some(jobs) = &run.jobs {
                             jobs.end_reply().await;
@@ -3258,7 +3303,8 @@ impl Turn {
         }
         // `agent_ready_ms`: message to the agent's first model request, i.e.
         // instance start plus the agent's own setup (SPEC-0003 §12).
-        tracing::info!(workload = %run.workload, task = %self.task_id,
+        tracing::info!(workload = %run.workload, task_id = %message.task.id,
+            a2a_task_id = %self.task_id,
             agent_ready_ms = first_call.get().map(|elapsed: &Duration| elapsed.as_millis() as u64),
             first_event_ms = first_event.map(|elapsed| elapsed.as_millis() as u64),
             total_ms = started.elapsed().as_millis() as u64, "turn ended");
@@ -3274,10 +3320,7 @@ impl Turn {
             }
             Err(error) => failed(format!("{error:#}")),
         };
-        if let Some(journal) = &run.journal
-            && !run.retired()
-            && let Err(error) = offload(async { journal.lock().await.sync().await })
-        {
+        if let Err(error) = run.sync_journal() {
             return failed(format!(
                 "the turn's workspace could not be journaled: {error}"
             ));
@@ -4018,6 +4061,8 @@ mod tests {
             accepting_steers: true,
             turn_number: None,
             operation: serde_json::from_value(json!({"name": "test"})).unwrap(),
+            engine_task: "engine-t1".to_owned(),
+            cut: None,
         };
         assert!(record.task.artifacts.is_none());
 

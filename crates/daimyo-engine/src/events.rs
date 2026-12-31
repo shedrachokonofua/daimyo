@@ -5,6 +5,7 @@ use daimyo_types::events::{
     source, task_subject,
 };
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
+use daimyo_types::interruption::Interruption;
 use daimyo_types::task::{FailureReason, TaskState};
 use serde_json::{Value, json};
 
@@ -60,13 +61,18 @@ impl TaskEvents {
 
     /// A `daimyo.task.resumed.v1` event: a durable task was relaunched from
     /// its journal (§8.7). `attempt` is the resume's number, from 1.
-    pub fn resumed(&self, attempt: i32) -> CloudEvent {
+    /// `interruption` says why the earlier run was lost, when that is known.
+    pub fn resumed(&self, attempt: i32, interruption: Option<&Interruption>) -> CloudEvent {
+        let mut data = json!({ "attempt": attempt });
+        if let Some(interruption) = interruption {
+            data["interruption"] = json!(interruption);
+        }
         CloudEvent::new(
             source(&self.org, &self.project),
             self.subject(),
             TASK_RESUMED_V1,
             0,
-            json!({ "attempt": attempt }),
+            data,
         )
     }
 

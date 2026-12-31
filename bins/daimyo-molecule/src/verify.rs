@@ -451,6 +451,7 @@ pub async fn verify_cold_launch(options: VerifyOptions) -> anyhow::Result<Verify
         listen: "127.0.0.1:0".parse()?,
         metrics_addr: None,
         token_file,
+        name: "verify-launch".to_owned(),
         components: options.components.clone(),
         runs: runs_dir,
         max_runs: 4,

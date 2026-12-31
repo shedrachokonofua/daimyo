@@ -19,6 +19,7 @@ mod engine;
 mod events;
 pub mod file_sets;
 pub mod files;
+mod interruption;
 pub(crate) mod journal;
 mod machine;
 pub mod machine_host;

@@ -61,10 +61,18 @@ tokio.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 toml.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 ulid.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+daimyo-authz = { workspace = true }
+daimyo-broker = { workspace = true }
+daimyo-config = { workspace = true }
+daimyo-engine = { workspace = true }
+daimyo-identity = { workspace = true }
+daimyo-store = { workspace = true }
+sqlx = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tempfile = "3"
 tower = { workspace = true, features = ["util"] }

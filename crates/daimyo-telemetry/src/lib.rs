@@ -43,9 +43,11 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::{JsonFields, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, FormattedFields, MakeWriter};
+use tracing_subscriber::layer::Identity;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{Layer, Registry};
 
 /// The installed telemetry: keeps the tracer provider so pending spans can
 /// be flushed before the process exits.
@@ -79,6 +81,14 @@ impl Telemetry {
 /// An exporter that cannot be built is logged and skipped: telemetry never
 /// prevents serving. A second call keeps the first subscriber.
 pub fn init(service: &'static str, otlp_endpoint: Option<&str>) -> Telemetry {
+    init_with(service, otlp_endpoint, Identity::new())
+}
+
+/// [`init`] with `extra`, a layer of the service's own, beside the logs.
+pub fn init_with<L>(service: &'static str, otlp_endpoint: Option<&str>, extra: L) -> Telemetry
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
     let (provider, failure) = match otlp_endpoint.filter(|endpoint| !endpoint.is_empty()) {
         None => (None, None),
         Some(endpoint) => match otlp_exporter(endpoint) {
@@ -86,7 +96,7 @@ pub fn init(service: &'static str, otlp_endpoint: Option<&str>) -> Telemetry {
             Err(err) => (None, Some(err)),
         },
     };
-    let installed = subscriber(service, std::io::stderr, provider.as_ref())
+    let installed = subscriber_with(service, std::io::stderr, provider.as_ref(), extra)
         .try_init()
         .is_ok();
     if !installed {
@@ -114,6 +124,21 @@ pub fn subscriber<W>(
 where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
+    subscriber_with(service, writer, provider, Identity::new())
+}
+
+/// [`subscriber`] with `extra`, a layer of the service's own. The filter of
+/// the logs applies to it too.
+pub fn subscriber_with<W, L>(
+    service: &'static str,
+    writer: W,
+    provider: Option<&SdkTracerProvider>,
+    extra: L,
+) -> impl Subscriber + Send + Sync + for<'a> LookupSpan<'a>
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+    L: Layer<Registry> + Send + Sync + 'static,
+{
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let logs = tracing_subscriber::fmt::layer()
         .fmt_fields(JsonFields::new())
@@ -122,6 +147,7 @@ where
     let spans = provider
         .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer(service)));
     tracing_subscriber::registry()
+        .with(extra)
         .with(filter)
         .with(logs)
         .with(spans)
