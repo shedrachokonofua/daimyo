@@ -20710,3 +20710,536 @@ async fn pod_replacement_adopted_admitted_turn_fails_before_model_call() {
         backend.messages()
     );
 }
+
+// Retry accounting of a session supervisor, through the whole engine.
+
+/// What the session's pod answers, switched while the engine runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Pod {
+    Reachable,
+    /// The pod is listed at an address nothing answers on.
+    Silent,
+    /// The apiserver cannot be asked about the pod.
+    Unknown,
+    Gone,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Launch {
+    /// Becomes ready, but nothing answers at its address.
+    Silent,
+    Broken,
+}
+
+/// The fake backend with a session pod the test can break and repair. Task
+/// pods, such as a grader's, are left alone.
+struct SwitchBackend {
+    inner: FakeBackend,
+    /// Serves every pod in place of the echo agent: it grades and revises.
+    agent: Option<agent::ScriptedAgent>,
+    pod: std::sync::Mutex<Pod>,
+    launch: std::sync::Mutex<Launch>,
+    starts: std::sync::atomic::AtomicUsize,
+    locates: std::sync::atomic::AtomicUsize,
+}
+
+fn silent_url() -> Url {
+    // Port 9 (discard) has no listener on loopback.
+    Url::parse("http://127.0.0.1:9/").unwrap()
+}
+
+impl SwitchBackend {
+    fn set_pod(&self, pod: Pod) {
+        *self.pod.lock().unwrap() = pod;
+    }
+    fn set_launch(&self, launch: Launch) {
+        *self.launch.lock().unwrap() = launch;
+    }
+    fn url(&self, echo: Url) -> Url {
+        self.agent
+            .as_ref()
+            .map_or(echo, |agent| agent.url().clone())
+    }
+    fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn locates(&self) -> usize {
+        self.locates.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for SwitchBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if !matches!(spec.target.workload, Workload::Session(_)) {
+            let (handle, url) = self.inner.start(spec).await?;
+            return Ok((handle, self.url(url)));
+        }
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let launch = *self.launch.lock().unwrap();
+        if launch == Launch::Broken {
+            return Err(LaunchError::Start {
+                task: spec.target.workload.to_string(),
+                timeout: Duration::from_secs(1),
+                detail: "simulated broken runner image".to_owned(),
+            });
+        }
+        let (handle, url) = self.inner.start(spec).await?;
+        {
+            // A new pod replaces a gone one. It exists, but does not answer.
+            let mut pod = self.pod.lock().unwrap();
+            if *pod == Pod::Gone {
+                *pod = Pod::Silent;
+            }
+        }
+        let url = if launch == Launch::Silent {
+            silent_url()
+        } else {
+            self.url(url)
+        };
+        Ok((handle, url))
+    }
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.locates
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pod = *self.pod.lock().unwrap();
+        match pod {
+            Pod::Reachable => Ok(self.inner.locate(handle).await?.map(|url| self.url(url))),
+            Pod::Silent => Ok(Some(silent_url())),
+            Pod::Unknown => Err(LaunchError::Handle("apiserver unreachable".to_owned())),
+            Pod::Gone => Ok(None),
+        }
+    }
+    async fn read_grants(
+        &self,
+        handle: &Handle,
+    ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+        self.inner.read_grants(handle).await
+    }
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        self.inner.sidecar_supports_scoped_git(handle).await
+    }
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// One session under a running engine whose first poll interval, and so whose
+/// first retry delay, is 250 ms.
+struct RetryRun {
+    harness: Harness,
+    backend: Arc<SwitchBackend>,
+    sessions: Sessions,
+    deps: Arc<EngineDeps>,
+    id: SessionId,
+    log: support::log::LogCapture,
+    /// Retry warnings already checked.
+    seen: usize,
+    stop: Vec<(tokio::task::JoinHandle<()>, CancellationToken)>,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+impl RetryRun {
+    /// Creates a session with one queued turn and a pod that launches but does
+    /// not answer, so that the first supervision fails after its launch.
+    /// The engine starts with [RetryRun::start].
+    async fn new(input: Value, outcome: Option<daimyo_types::outcome::ResolvedOutcome>) -> Self {
+        let log = support::log::LogCapture::default();
+        let subscriber = log.capture_current_thread();
+        let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+        let agent = match outcome {
+            Some(_) => Some(agent::ScriptedAgent::spawn().await),
+            None => None,
+        };
+        let backend = Arc::new(SwitchBackend {
+            inner: FakeBackend::new(),
+            agent,
+            pod: std::sync::Mutex::new(Pod::Unknown),
+            launch: std::sync::Mutex::new(Launch::Silent),
+            starts: Default::default(),
+            locates: Default::default(),
+        });
+        let deps = deps_with_authz(&harness, backend.clone(), false, permitting()).await;
+        // A lease far longer than the 60 s delay cap: a lease that ends
+        // within a minute can only be a retry delay.
+        let deps = with_cfg(&deps, |cfg| {
+            cfg.poll_interval = Duration::from_millis(250);
+            cfg.lease_ttl = Duration::from_secs(600);
+        });
+        let sessions = Sessions::new(deps.clone());
+        let created = sessions
+            .create(
+                &harness.principal(),
+                &CreateSession {
+                    memory: Vec::new(),
+                    message: Some(input),
+                    outcome,
+                    ..harness.create(None)
+                },
+            )
+            .await
+            .expect("created");
+        Self {
+            harness,
+            backend,
+            sessions,
+            deps,
+            id: created.id,
+            log,
+            seen: 0,
+            stop: Vec::new(),
+            _subscriber: subscriber,
+        }
+    }
+
+    fn start(&mut self) {
+        self.stop.push(start(self.deps.clone()));
+    }
+
+    async fn execute(&self, sql: &'static str) {
+        let mut conn = PgConnection::connect(&self.harness.owner_url)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+
+    /// Fails the database write that admits the queued turn numbered 2: a
+    /// supervision error that needs no help from the pod.
+    async fn refuse_turn_two(&self) {
+        self.execute(
+            "CREATE FUNCTION refuse_turn_two() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'injected admission failure'; END $$;
+             CREATE TRIGGER refuse_turn_two BEFORE UPDATE ON tasks
+             FOR EACH ROW WHEN (NEW.input->>'n' = '2')
+             EXECUTE FUNCTION refuse_turn_two()",
+        )
+        .await;
+    }
+
+    /// Ends a retry delay now. False while no retry delay is stored.
+    async fn expire_delay(&self) -> bool {
+        let mut conn = PgConnection::connect(&self.harness.owner_url)
+            .await
+            .unwrap();
+        let expired = sqlx::query(
+            "UPDATE sessions SET lease_expires_at = now() - interval '1 second'
+             WHERE id = $1 AND lease_expires_at
+               BETWEEN now() + interval '2 seconds' AND now() + interval '61 seconds'",
+        )
+        .bind(self.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap()
+        .rows_affected();
+        conn.close().await.unwrap();
+        expired == 1
+    }
+
+    fn retries(&self) -> Vec<(u64, String)> {
+        self.log
+            .events("session supervision failed, retrying")
+            .iter()
+            .map(|event| {
+                (
+                    event["attempt"].as_u64().unwrap(),
+                    event["backoff"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    async fn next_retry_logged(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while self.retries().len() <= self.seen {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no further retry after {:?}",
+                self.retries()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits for the next retry warning and checks it. A delay of 4 s or more
+    /// is not waited out: it is expired in the database.
+    async fn retry(&mut self, attempt: u64, backoff: &str) {
+        self.next_retry_logged().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            self.retries()[self.seen],
+            (attempt, backoff.to_owned()),
+            "all retries: {:?}",
+            self.retries()
+        );
+        self.seen += 1;
+        if !["250ms", "500ms", "1s", "2s"].contains(&backoff) {
+            while !self.expire_delay().await {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the {backoff} delay never reached the session row: {:?}; {:?}",
+                    self.harness.row(&self.id).await,
+                    self.retries()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// Like [RetryRun::retry], but repairs the pod before ending the delay.
+    async fn retry_after_repair(&mut self, attempt: u64, backoff: &str) {
+        self.next_retry_logged().await;
+        self.backend.set_pod(Pod::Reachable);
+        self.retry(attempt, backoff).await;
+    }
+
+    /// Waits until turn 1 is in `state`.
+    async fn turn_one_is(&self, state: TaskState) {
+        until_turn(&self.harness, &self.id, |turn| {
+            numbered(turn, 1) && turn.state == state
+        })
+        .await;
+    }
+
+    /// The failures from `first` to `last` in the delay sequence.
+    async fn retries_through(&mut self, first: u64, last: u64) {
+        const DELAYS: [&str; 9] = [
+            "250ms", "500ms", "1s", "2s", "4s", "8s", "16s", "32s", "60s",
+        ];
+        for attempt in first..=last {
+            let delay = DELAYS[usize::try_from(attempt).unwrap().min(DELAYS.len()) - 1];
+            self.retry(attempt, delay).await;
+        }
+    }
+
+    /// Expires each retry delay until turn `n` ends.
+    async fn turn_ends(&self, n: i64) -> daimyo_store::tasks::TaskRow {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut conn = PgConnection::connect(&self.harness.owner_url)
+                .await
+                .unwrap();
+            let turns = daimyo_store::sessions::turns(&mut conn, &self.id)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+            if let Some(turn) = turns
+                .into_iter()
+                .find(|turn| numbered(turn, n) && turn.state.is_terminal())
+            {
+                return turn;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn {n} never ended; retries: {:?}",
+                self.retries()
+            );
+            self.expire_delay().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn stop(self) {
+        for (engine, shutdown) in self.stop {
+            shutdown.cancel();
+            engine.await.expect("stops");
+        }
+    }
+}
+
+/// Seven failures, then a committed successful turn, then one failure in the
+/// same supervision run: the failure is the first again.
+async fn a_successful_turn_restarts_the_delays(
+    input: Value,
+    outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+) {
+    let graded = outcome.is_some();
+    let mut run = RetryRun::new(input, outcome).await;
+    send(&run.sessions, &run.harness, &run.id, 2).await;
+    run.refuse_turn_two().await;
+    run.start();
+    if graded {
+        let shutdown = CancellationToken::new();
+        let token = shutdown.clone();
+        let deps = run.deps.clone();
+        let tasks = tokio::spawn(async move { daimyo_engine::Engine::new(deps).run(token).await });
+        run.stop.push((tasks, shutdown));
+    }
+    run.retries_through(1, 6).await;
+    // Repaired before the seventh delay ends, so the next supervisor adopts.
+    run.retry_after_repair(7, "16s").await;
+    let adoptions = run.backend.locates();
+    let first = run.turn_ends(1).await;
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    run.retry(1, "250ms").await;
+    // One adoption: the supervisor that committed the turn is the one that
+    // failed, so no clean exit reset the count in between.
+    assert_eq!(run.backend.locates(), adoptions + 1);
+    assert_eq!(run.backend.starts(), 1);
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn a_successful_turn_resets_the_retry_delay() {
+    a_successful_turn_restarts_the_delays(json!({"n": 1}), None).await;
+}
+
+#[tokio::test]
+async fn an_accepted_grade_resets_the_retry_delay() {
+    a_successful_turn_restarts_the_delays(
+        json!({"mode": "draft", "n": 1}),
+        Some(graded_outcome(3)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failures_after_a_launch_leave_the_next_pod_its_ten_starts() {
+    let mut run = RetryRun::new(json!({"n": 1}), None).await;
+    run.start();
+    run.retries_through(1, 6).await;
+    run.backend.set_pod(Pod::Silent);
+    // Delivery failures after the launch climb to the cap and stay there.
+    run.retries_through(7, 10).await;
+    run.backend.set_launch(Launch::Broken);
+    run.backend.set_pod(Pod::Gone);
+    let first = run.turn_ends(1).await;
+    assert_eq!(first.state, TaskState::Failed, "{first:?}");
+    assert_eq!(run.backend.starts(), 1 + 10, "{:?}", run.retries());
+    // The nine retried starts stayed at the cap, and the tenth failed the turn.
+    let starts: Vec<_> = (11..=19).map(|n| (n, "60s".to_owned())).collect();
+    assert_eq!(run.retries()[10..], starts);
+
+    // Failing the turn ended the supervision cleanly: the count starts over.
+    run.seen = run.retries().len();
+    send(&run.sessions, &run.harness, &run.id, 2).await;
+    run.retry(1, "250ms").await;
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn a_recovered_session_gives_a_replacement_pod_ten_starts() {
+    let mut run = RetryRun::new(json!({"n": 1}), None).await;
+    send(&run.sessions, &run.harness, &run.id, 2).await;
+    run.refuse_turn_two().await;
+    run.start();
+    run.retries_through(1, 8).await;
+    run.retry_after_repair(9, "60s").await;
+    let first = run.turn_ends(1).await;
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    run.backend.set_launch(Launch::Broken);
+    run.retry(1, "250ms").await;
+    run.backend.set_pod(Pod::Gone);
+    // After one more failure, every new supervisor sees the pod gone, so the
+    // admission of turn 2 can be allowed again: the tenth start fails it.
+    run.retry(2, "500ms").await;
+    run.execute("DROP TRIGGER refuse_turn_two ON tasks").await;
+    let second = run.turn_ends(2).await;
+    assert_eq!(second.state, TaskState::Failed, "{second:?}");
+    assert_eq!(run.backend.starts(), 1 + 10, "{:?}", run.retries());
+    run.stop().await;
+}
+
+/// What happens to turn 1 between three failures and a fourth.
+#[derive(Debug)]
+enum NotSuccess {
+    PodReady,
+    Canceled,
+    CanceledBeforeDelivery,
+    GradingRetryAndRefusedCommit,
+}
+
+#[tokio::test]
+async fn only_a_committed_successful_turn_resets_the_retry_delay() {
+    for case in [
+        NotSuccess::PodReady,
+        NotSuccess::Canceled,
+        NotSuccess::CanceledBeforeDelivery,
+        NotSuccess::GradingRetryAndRefusedCommit,
+    ] {
+        let (input, outcome) = match case {
+            NotSuccess::Canceled => (json!({"sleepMs": 30_000, "n": 1}), None),
+            NotSuccess::GradingRetryAndRefusedCommit => {
+                (json!({"mode": "draft", "n": 1}), Some(graded_outcome(3)))
+            }
+            _ => (json!({"n": 1}), None),
+        };
+        let graded = outcome.is_some();
+        let mut run = RetryRun::new(input, outcome).await;
+        send(&run.sessions, &run.harness, &run.id, 2).await;
+        run.refuse_turn_two().await;
+        run.start();
+        if graded {
+            // Fails at COMMIT, after the accepted grade's writes.
+            run.execute(
+                "CREATE FUNCTION refuse_success() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'injected commit failure'; END $$;
+                 CREATE CONSTRAINT TRIGGER refuse_success AFTER UPDATE ON tasks
+                 DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW WHEN (NEW.state = 'succeeded' AND NEW.input->>'n' = '1')
+                 EXECUTE FUNCTION refuse_success()",
+            )
+            .await;
+            let shutdown = CancellationToken::new();
+            let token = shutdown.clone();
+            let deps = run.deps.clone();
+            let tasks =
+                tokio::spawn(async move { daimyo_engine::Engine::new(deps).run(token).await });
+            run.stop.push((tasks, shutdown));
+        }
+        run.retries_through(1, 2).await;
+        let turn = until_turn(&run.harness, &run.id, |turn| numbered(turn, 1)).await;
+        let turn: TaskId = turn[0].id.parse().unwrap();
+        let cancel = async || {
+            let mut conn = PgConnection::connect(&run.harness.owner_url).await.unwrap();
+            daimyo_store::tasks::request_cancel(&mut conn, &turn)
+                .await
+                .unwrap();
+            conn.close().await.unwrap();
+        };
+        match case {
+            NotSuccess::PodReady => {
+                run.backend.set_pod(Pod::Gone);
+                run.retry(3, "1s").await;
+                // The replacement became ready, and only its delivery failed.
+                assert_eq!(run.backend.starts(), 2);
+            }
+            NotSuccess::Canceled => {
+                run.backend.set_pod(Pod::Reachable);
+                run.turn_one_is(TaskState::Running).await;
+                cancel().await;
+                run.retry(3, "1s").await;
+            }
+            NotSuccess::CanceledBeforeDelivery => {
+                cancel().await;
+                run.backend.set_pod(Pod::Reachable);
+                run.retry(3, "1s").await;
+            }
+            NotSuccess::GradingRetryAndRefusedCommit => {
+                run.backend.set_pod(Pod::Reachable);
+                run.retry(3, "1s").await;
+                let mut conn = PgConnection::connect(&run.harness.owner_url).await.unwrap();
+                let grades = daimyo_store::grades::list(&mut conn, &turn).await.unwrap();
+                conn.close().await.unwrap();
+                assert!(grades.iter().any(|grade| !grade.passed), "{grades:?}");
+            }
+        }
+        run.stop().await;
+    }
+}

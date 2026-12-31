@@ -6,6 +6,18 @@ use std::sync::Arc;
 pub struct LogCapture(Arc<std::sync::Mutex<Vec<serde_json::Map<String, Value>>>>);
 
 impl LogCapture {
+    /// Captures what the current thread logs until the guard drops.
+    ///
+    /// With a single scoped subscriber alive, a callsite that another test's
+    /// thread reaches first is cached as disabled for every thread. A second
+    /// subscriber, never made a default, keeps tracing asking all of them.
+    pub fn capture_current_thread(&self) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt;
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
     pub fn events(&self, message: &str) -> Vec<serde_json::Map<String, Value>> {
         self.0
             .lock()
