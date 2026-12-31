@@ -172,10 +172,15 @@ enum NextTurnInputsError {
     Other(String),
 }
 
+struct SnapshotTarget {
+    bucket: String,
+    key: String,
+}
+
 #[derive(Default)]
 struct NextTurnInputs {
     legacy_files: Option<Value>,
-    presigned: Option<String>,
+    downloads: crate::files::Downloads,
     readonly_input_slots: Vec<String>,
     mounted_file_set_inputs: Vec<Value>,
     assignment: Option<String>,
@@ -2146,7 +2151,7 @@ impl Guard {
                 let snapshot_bytes = self.row.workspace_bytes.unwrap_or(0);
                 if snapshot_bytes > 0
                     && (snapshot_bytes as u64) < chain_bytes
-                    && let Some(url) = self.covered_snapshot().await?
+                    && let Some(target) = self.covered_snapshot().await?
                 {
                     tracing::info!(
                         session = %self.row.id,
@@ -2155,20 +2160,16 @@ impl Guard {
                         snapshot_bytes,
                         "preferring proven covering cold snapshot over multi-increment journal chain",
                     );
-                    restore = Some(url);
+                    restore = Some(target);
                 }
             }
             if restore.is_none() {
                 journal_restore = match &journal_manifest {
-                    Some(manifest) => {
-                        crate::journal::restore(
-                            &self.deps,
-                            &self.bucket().await?,
-                            &self.journal_prefix(),
-                            manifest,
-                        )
-                        .await
-                    }
+                    Some(manifest) => crate::journal::Restore::select(
+                        &self.bucket().await?,
+                        &self.journal_prefix(),
+                        manifest,
+                    ),
                     None => None,
                 };
             }
@@ -2193,7 +2194,7 @@ impl Guard {
         // A fork restores its copied journal chain; otherwise the saved
         // workspace snapshot remains the cold path (§11a.2, §8.7).
         if !skip_s3_restore && restore.is_none() && journal_restore.is_none() {
-            restore = self.restore_url().await?;
+            restore = self.snapshot_target().await?;
         }
         let resumed = restore.is_some() || journal_restore.is_some() || pvc_backed;
         // A cold→hot transition this supervisor is the first to serve
@@ -2223,7 +2224,7 @@ impl Guard {
             // never emit orphaned or backoff-inflated `claim` samples.
             self.cold_resume = Some(resume);
         }
-        // Run independent launch preparation I/O in parallel: presigning the
+        // Run independent launch preparation I/O in parallel: selecting the
         // next turn's file inputs, minting grants, and resolving memory mounts.
         // Using `tokio::join!` (rather than cancelling mid-flight) ensures any
         // successfully minted credentials are explicitly torn down on error.
@@ -2252,7 +2253,7 @@ impl Guard {
         };
         let (inputs_res, mint_res, memory_res) =
             tokio::join!(self.next_turn_inputs(), self.mint_set(), memory_fut);
-        let next_inputs = match inputs_res {
+        let mut next_inputs = match inputs_res {
             Ok(next) => next,
             Err(NextTurnInputsError::AvailabilityHold { turn, message }) => {
                 if mint_res.is_ok() {
@@ -2322,7 +2323,7 @@ impl Guard {
             self.tear_down().await;
             return Err(SupError::Other(error.to_owned()));
         }
-        let memory = match memory_res {
+        let mut memory = match memory_res {
             Ok(memory) => memory,
             Err((true, err)) => {
                 self.fail_start(&format!("resolving the memory mounts failed: {err}"))
@@ -2374,12 +2375,14 @@ impl Guard {
         } else {
             daimyo_launcher::WorkspaceVolume::EmptyDir
         };
+        let mut links = crate::supervisor::LaunchLinks {
+            files: std::mem::take(&mut next_inputs.downloads),
+            memory: std::mem::take(&mut memory.fetch),
+            journal: journal_restore,
+        };
         let mut spec = self
             .launch_spec(
                 set.file.clone(),
-                restore,
-                journal_restore,
-                next_inputs.presigned.clone(),
                 next_inputs.readonly_input_slots.clone(),
                 memory,
                 generation.as_deref(),
@@ -2447,100 +2450,123 @@ impl Guard {
             spec.grants = spec.grants.without_scoped_git_writes();
         }
         let prepared = Instant::now();
-        let started = match self.deps.backend.start(&spec).await {
-            Err(err @ daimyo_launcher::LaunchError::MissingComponent { .. }) => {
-                if let Some(current) = self.deps.retired_molecule_fallback(&spec) {
-                    warn!(
-                        session = %self.row.id,
-                        revision = %self.pod_revision,
-                        retired = %spec.image,
-                        current,
-                        "no molecule runner holds the session revision's retired agent component; launching on the pool's current component"
-                    );
-                    spec.image = current.to_owned();
-                    self.deps.backend.start(&spec).await
-                } else {
-                    Err(err)
-                }
-            }
-            other => other,
-        };
-        let (handle, url) = match started {
-            Ok(started) => started,
-            Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
-                let fallback = if matches!(
-                    &err,
-                    daimyo_launcher::LaunchError::Restore { container, .. }
-                        if container == "restore-journal"
-                            || (container == daimyo_launcher::BOOTSTRAP_CONTAINER
-                                && spec.journal_restore.is_some())
-                ) {
-                    match self.covered_snapshot().await {
-                        Ok(fallback) => fallback,
-                        Err(err @ SupError::Data(_)) => return Err(err),
-                        Err(proof_error) => {
-                            warn!(session = %self.row.id, error = %proof_error, "covering snapshot could not be proven");
-                            None
-                        }
+        let mut retired_retry = false;
+        let mut restore_failure = None;
+        let (handle, url) = loop {
+            let signed = async {
+                links.sign(&mut spec, self.deps.as_ref()).await?;
+                spec.restore = match &restore {
+                    Some(target) => {
+                        let archive = self
+                            .deps
+                            .archive
+                            .as_ref()
+                            .ok_or("workspace storage is not configured")?;
+                        let workspace =
+                            daimyo_archive::SessionWorkspace::new(archive.stores().clone());
+                        Some(
+                            workspace
+                                .presign_get(&target.bucket, &target.key, PRESIGN_TTL)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                        )
                     }
-                } else {
-                    None
+                    None => None,
                 };
-                if let Some(url) = fallback {
-                    warn!(session = %self.row.id, error = %err, workspace = ?self.row.workspace_ref,
-                        "bypassing failed journal restore with a covering complete snapshot");
-                    spec.journal_restore = None;
-                    spec.restore = Some(url);
-                    if let Some(resume) = &mut self.cold_resume {
-                        resume.workspace = restored_bucket(None, &self.row);
+                Ok::<_, String>(())
+            }
+            .await;
+            if let Err(reason) = signed {
+                self.fail_start(&reason).await?;
+                return Ok(None);
+            }
+            match self.deps.backend.start(&spec).await {
+                Ok(started) => {
+                    if restore_failure.is_some() {
+                        self.deps
+                            .metrics
+                            .observe_restore_failure(&self.row.org_id, "snapshot_fallback");
                     }
-                    match self.deps.backend.start(&spec).await {
-                        Ok(started) => {
-                            self.deps
-                                .metrics
-                                .observe_restore_failure(&self.row.org_id, "snapshot_fallback");
-                            started
-                        }
-                        Err(fallback_error) => {
-                            self.deps
-                                .metrics
-                                .observe_restore_failure(&self.row.org_id, "cold");
-                            self.fail_start(&format!("workspace restore failed: {err}; covering snapshot restore failed: {fallback_error}; saved workspace preserved"))
-                                .await?;
-                            return Ok(None);
-                        }
-                    }
-                } else {
+                    break started;
+                }
+                Err(fallback_error) if restore_failure.is_some() => {
+                    let err = restore_failure.expect("checked above");
                     self.deps
                         .metrics
                         .observe_restore_failure(&self.row.org_id, "cold");
-                    self.fail_start(&format!("workspace restore failed; no proven covering snapshot; saved workspace preserved: {err}"))
-                        .await?;
+                    self.fail_start(&format!("workspace restore failed: {err}; covering snapshot restore failed: {fallback_error}; saved workspace preserved")).await?;
                     return Ok(None);
                 }
-            }
-            Err(err) if err.to_string().contains("availability hold:") => {
-                self.fail_start_with_reason(
-                    &err.to_string(),
-                    Some(FailureReason::AvailabilityHold),
-                )
-                .await?;
-                return Ok(None);
-            }
-            Err(err) if self.row.runtime == "molecule" && err.is_capacity() => {
-                self.capacity_wait = self.defer_molecule_capacity(&err.to_string()).await?;
-                return Ok(None);
-            }
-            Err(err) if self.failed + 1 < START_ATTEMPTS => {
-                // Usually transient (a full ResourceQuota, a node short of
-                // memory): hand the grants back and let the run loop retry
-                // after a backoff, the turns still queued.
-                self.tear_down().await;
-                return Err(SupError::Other(format!("session pod did not start: {err}")));
-            }
-            Err(err) => {
-                self.fail_start(&err.to_string()).await?;
-                return Ok(None);
+                Err(daimyo_launcher::LaunchError::MissingComponent { .. })
+                    if !retired_retry && self.deps.retired_molecule_fallback(&spec).is_some() =>
+                {
+                    let current = self
+                        .deps
+                        .retired_molecule_fallback(&spec)
+                        .expect("checked above");
+                    warn!(session = %self.row.id, revision = %self.pod_revision, retired = %spec.image, current, "launching on the pool's current component");
+                    spec.image = current.to_owned();
+                    retired_retry = true;
+                }
+                Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
+                    let fallback = if matches!(
+                        &err,
+                        daimyo_launcher::LaunchError::Restore { container, .. }
+                            if container == "restore-journal"
+                                || (container == daimyo_launcher::BOOTSTRAP_CONTAINER
+                                    && spec.journal_restore.is_some())
+                    ) {
+                        match self.covered_snapshot().await {
+                            Ok(fallback) => fallback,
+                            Err(err @ SupError::Data(_)) => return Err(err),
+                            Err(proof_error) => {
+                                warn!(session = %self.row.id, error = %proof_error, "covering snapshot could not be proven");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(target) = fallback {
+                        warn!(session = %self.row.id, error = %err, workspace = ?self.row.workspace_ref,
+                        "bypassing failed journal restore with a covering complete snapshot");
+                        links.journal = None;
+                        restore = Some(target);
+                        restore_failure = Some(err);
+                        if let Some(resume) = &mut self.cold_resume {
+                            resume.workspace = restored_bucket(None, &self.row);
+                        }
+                    } else {
+                        self.deps
+                            .metrics
+                            .observe_restore_failure(&self.row.org_id, "cold");
+                        self.fail_start(&format!("workspace restore failed; no proven covering snapshot; saved workspace preserved: {err}")).await?;
+                        return Ok(None);
+                    }
+                }
+                Err(err) if err.to_string().contains("availability hold:") => {
+                    self.fail_start_with_reason(
+                        &err.to_string(),
+                        Some(FailureReason::AvailabilityHold),
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+                Err(err) if self.row.runtime == "molecule" && err.is_capacity() => {
+                    self.capacity_wait = self.defer_molecule_capacity(&err.to_string()).await?;
+                    return Ok(None);
+                }
+                Err(err) if self.failed + 1 < START_ATTEMPTS => {
+                    // Usually transient (a full ResourceQuota, a node short of
+                    // memory): hand the grants back and let the run loop retry
+                    // after a backoff, the turns still queued.
+                    self.tear_down().await;
+                    return Err(SupError::Other(format!("session pod did not start: {err}")));
+                }
+                Err(err) => {
+                    self.fail_start(&err.to_string()).await?;
+                    return Ok(None);
+                }
             }
         };
         // Fail closed on DB errors when re-checking session revocation after `start` (R2 §2.3, R3 G2).
@@ -2730,7 +2756,7 @@ impl Guard {
 
     /// Re-read the current committed manifest: a snapshot must cover state-only
     /// flushes too, and its proof must name exactly the object being restored.
-    async fn covered_snapshot(&self) -> Result<Option<url::Url>, SupError> {
+    async fn covered_snapshot(&self) -> Result<Option<SnapshotTarget>, SupError> {
         let Some(key) = &self.row.workspace_ref else {
             return Ok(None);
         };
@@ -2754,7 +2780,7 @@ impl Guard {
         if !snapshot_covers(saved.as_ref(), key, &current) {
             return Ok(None);
         }
-        self.restore_url().await
+        self.snapshot_target().await
     }
 
     /// Runs one turn against the session pod and settles it.
@@ -4743,7 +4769,6 @@ impl Guard {
             .and_then(|value| serde_json::from_value(value).ok())
     }
 
-    /// A presigned GET for the saved workspace, when the session has one.
     /// The journal prefix of this session (§8.7).
     fn journal_prefix(&self) -> String {
         daimyo_archive::journal::session_prefix(&self.row.project, &self.row.agent, &self.row.id)
@@ -4817,20 +4842,17 @@ impl Guard {
         Ok(set)
     }
 
-    async fn restore_url(&self) -> Result<Option<url::Url>, SupError> {
+    async fn snapshot_target(&self) -> Result<Option<SnapshotTarget>, SupError> {
         let Some(key) = &self.row.workspace_ref else {
             return Ok(None);
         };
-        let Some(archive) = &self.deps.archive else {
+        if self.deps.archive.is_none() {
             return Ok(None);
-        };
-        let bucket = self.bucket().await?;
-        let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
-        workspace
-            .presign_get(&bucket, key, PRESIGN_TTL)
-            .await
-            .map(Some)
-            .map_err(|err| err.to_string().into())
+        }
+        Ok(Some(SnapshotTarget {
+            bucket: self.bucket().await?,
+            key: key.clone(),
+        }))
     }
 
     /// A queued turn forces a cold/hot cycle rather than vetoing idle cooling.
@@ -7050,7 +7072,7 @@ impl Guard {
     }
 
     /// The next pending turn's file inputs, inherited active `fileSet` mounts,
-    /// stale slot prunes, and presigned fetch payload (§11c.2, §8.6).
+    /// stale slot prunes, and selected downloads (§11c.2, §8.6).
     ///
     /// A pod launch copies the inputs of the turn it is about to serve and
     /// re-stages any active `fileSet` inherited from an earlier delivered turn
@@ -7152,7 +7174,7 @@ impl Guard {
 
         let org = self.org().map_err(NextTurnInputsError::Other)?;
         let inherited_ref = inherited_source.as_ref().map(|(tid, files)| (tid, files));
-        let presigned = crate::files::presign_inputs_for_task_with_inherited(
+        let downloads = crate::files::resolve_inputs(
             &self.deps,
             &org,
             turn_id.as_ref(),
@@ -7175,7 +7197,7 @@ impl Guard {
         })?;
         Ok(NextTurnInputs {
             legacy_files: (!turn_legacy.is_empty()).then_some(Value::Array(turn_legacy)),
-            presigned,
+            downloads,
             readonly_input_slots,
             mounted_file_set_inputs,
             assignment,
@@ -7203,13 +7225,9 @@ impl Guard {
     }
 
     /// The launch spec: the session id is the pod's workload identity (X2).
-    #[allow(clippy::too_many_arguments)]
     fn launch_spec(
         &self,
         grants: GrantsFile,
-        restore: Option<url::Url>,
-        journal_restore: Option<daimyo_launcher::JournalRestore>,
-        files: Option<String>,
         readonly_input_slots: Vec<String>,
         memory: crate::memory::ResolvedMounts,
         generation: Option<&str>,
@@ -7240,10 +7258,10 @@ impl Guard {
             deadline: self.row.expires_at,
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
             namespace: daimyo_types::crd::tasks_namespace(&self.org()?),
-            restore,
-            journal_restore,
-            files,
-            memory_fetch: memory.fetch,
+            restore: None,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
             workspace_readonly_in_sidecar: true,
             readonly_input_slots,
             mounts: self.compiled.mounts.clone(),
