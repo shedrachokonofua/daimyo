@@ -2033,7 +2033,11 @@ fn parse_rfc3339_utc_micros(value: &Value, field: &str) -> chrono::DateTime<chro
         .split_once('.')
         .map(|(_, tail)| tail.trim_end_matches('Z'))
         .unwrap_or_else(|| panic!("{field} must include microsecond precision: {raw}"));
-    assert_eq!(frac.len(), 6, "{field} must have exactly 6 fractional digits: {raw}");
+    assert_eq!(
+        frac.len(),
+        6,
+        "{field} must have exactly 6 fractional digits: {raw}"
+    );
     assert!(
         frac.bytes().all(|b| b.is_ascii_digit()),
         "{field} fractional part must be digits: {raw}"
@@ -2075,11 +2079,20 @@ async fn assert_new_admission_matches_db(
     expected_seconds: i64,
 ) -> String {
     assert_no_forbidden_admission_fields(event);
-    assert_eq!(event.get("org").and_then(Value::as_str), Some(world.org.as_str()));
+    assert_eq!(
+        event.get("org").and_then(Value::as_str),
+        Some(world.org.as_str())
+    );
     assert_eq!(event.get("project").and_then(Value::as_str), Some("siege"));
-    assert_eq!(event.get("workflow").and_then(Value::as_str), Some(workflow));
+    assert_eq!(
+        event.get("workflow").and_then(Value::as_str),
+        Some(workflow)
+    );
     assert_eq!(event.get("generation").and_then(Value::as_i64), Some(1));
-    assert_eq!(event.get("new_admission").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        event.get("new_admission").and_then(Value::as_bool),
+        Some(true)
+    );
 
     let run_id = event
         .get("run")
@@ -2133,19 +2146,25 @@ async fn trigger_logs_committed_admission_deadlines_for_three_day_and_default_ti
     let mut three_day = started_workflow(&three_day_subject);
     three_day["timeout"] = json!("3d");
     world.mirror_workflow("review-three-day", three_day).await;
-    world.mirror_workflow("review-default", started_workflow(&default_subject)).await;
+    world
+        .mirror_workflow("review-default", started_workflow(&default_subject))
+        .await;
 
     let consumer = world.consumer();
     let capture = AdmissionLogCapture::default();
 
-    world.publish(&ext_event(&world, &three_day_subject), &three_day_subject).await;
+    world
+        .publish(&ext_event(&world, &three_day_subject), &three_day_subject)
+        .await;
     drain_capturing(&world, &consumer, 1, &capture).await;
 
     let events = capture.events(TRIGGER_STARTED_MESSAGE);
     assert_eq!(events.len(), 1, "expected one admission event: {events:?}");
     assert_new_admission_matches_db(&world, &events[0], "review-three-day", 259_200).await;
 
-    world.publish(&ext_event(&world, &default_subject), &default_subject).await;
+    world
+        .publish(&ext_event(&world, &default_subject), &default_subject)
+        .await;
     drain_capturing(&world, &consumer, 2, &capture).await;
 
     let events = capture.events(TRIGGER_STARTED_MESSAGE);
@@ -2219,12 +2238,27 @@ async fn redelivered_and_signal_trigger_events_record_existing_run_without_times
     assert_eq!(events.len(), 3, "{events:?}");
     for existing in &events[1..] {
         assert_no_forbidden_admission_fields(existing);
-        assert_eq!(existing.get("org").and_then(Value::as_str), Some(world.org.as_str()));
-        assert_eq!(existing.get("project").and_then(Value::as_str), Some("siege"));
-        assert_eq!(existing.get("workflow").and_then(Value::as_str), Some("review-signal"));
+        assert_eq!(
+            existing.get("org").and_then(Value::as_str),
+            Some(world.org.as_str())
+        );
+        assert_eq!(
+            existing.get("project").and_then(Value::as_str),
+            Some("siege")
+        );
+        assert_eq!(
+            existing.get("workflow").and_then(Value::as_str),
+            Some("review-signal")
+        );
         assert_eq!(existing.get("generation").and_then(Value::as_i64), Some(1));
-        assert_eq!(existing.get("run").and_then(Value::as_str), Some(run_id.as_str()));
-        assert_eq!(existing.get("new_admission").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            existing.get("run").and_then(Value::as_str),
+            Some(run_id.as_str())
+        );
+        assert_eq!(
+            existing.get("new_admission").and_then(Value::as_bool),
+            Some(false)
+        );
         assert!(
             !existing.contains_key("admitted_at"),
             "existing run must omit admitted_at: {existing:?}"
@@ -2279,7 +2313,9 @@ async fn rejected_and_uncommitted_trigger_starts_emit_no_admission_evidence() {
     let capture = AdmissionLogCapture::default();
 
     // Schema validation rejects the start permanently.
-    world.publish(&ext_event(&world, &rejected_subject), &rejected_subject).await;
+    world
+        .publish(&ext_event(&world, &rejected_subject), &rejected_subject)
+        .await;
     drain_capturing(&world, &consumer, 1, &capture).await;
     assert_eq!(runs_of(&world, "rejected").await, 0);
     assert!(capture.events(TRIGGER_STARTED_MESSAGE).is_empty());
@@ -2311,7 +2347,9 @@ async fn rejected_and_uncommitted_trigger_starts_emit_no_admission_evidence() {
     // A database failure before commit leaves no run and emits no success event.
     // Run last so the unacked message cannot redeliver into earlier assertions.
     let uncommitted_subject = format!("daimyo.{}.ext.uncommitted", world.org);
-    world.mirror_workflow("uncommitted", started_workflow(&uncommitted_subject)).await;
+    world
+        .mirror_workflow("uncommitted", started_workflow(&uncommitted_subject))
+        .await;
     owner_sql(
         &world,
         "CREATE FUNCTION refuse_run() RETURNS trigger LANGUAGE plpgsql
@@ -2320,7 +2358,12 @@ async fn rejected_and_uncommitted_trigger_starts_emit_no_admission_evidence() {
              FOR EACH ROW EXECUTE FUNCTION refuse_run();",
     )
     .await;
-    world.publish(&ext_event(&world, &uncommitted_subject), &uncommitted_subject).await;
+    world
+        .publish(
+            &ext_event(&world, &uncommitted_subject),
+            &uncommitted_subject,
+        )
+        .await;
     drain_capturing(&world, &consumer, 4, &capture).await;
     assert_eq!(runs_of(&world, "uncommitted").await, 0);
     assert_eq!(
