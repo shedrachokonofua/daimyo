@@ -152,6 +152,23 @@ pub struct SubscriptionView {
 }
 
 /// `PUT /v1/subscriptions/by-name/{name}`: creates or replaces a runtime subscription.
+#[utoipa::path(
+    put,
+    path = "/v1/subscriptions/by-name/{name}",
+    tag = "subscriptions",
+    params(("name" = String, Path, description = "Subscription name")),
+    request_body = PutSubscriptionRequest,
+    responses(
+        (status = 200, description = "Subscription updated.", body = Object),
+        (status = 201, description = "Subscription created.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "Referenced source or destination not found.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Revision conflict or subscription limit reached.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid subscription definition.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn put_subscription(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -415,6 +432,18 @@ pub async fn put_subscription(
 }
 
 /// `GET /v1/subscriptions`: lists runtime subscriptions owned by caller (or org for org admins).
+#[utoipa::path(
+    get,
+    path = "/v1/subscriptions",
+    tag = "subscriptions",
+    params(("includeDeleted" = Option<bool>, Query, description = "Include soft-deleted audit records when true.")),
+    responses(
+        (status = 200, description = "Runtime subscriptions visible to caller.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn list_subscriptions(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -446,6 +475,19 @@ pub async fn list_subscriptions(
 }
 
 /// `GET /v1/subscriptions/{id}`: inspects a subscription with full health and recent dispositions.
+#[utoipa::path(
+    get,
+    path = "/v1/subscriptions/{id}",
+    tag = "subscriptions",
+    params(("id" = String, Path, description = "Subscription id")),
+    responses(
+        (status = 200, description = "Subscription details and health summary.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn get_subscription(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -499,6 +541,20 @@ pub async fn get_subscription(
 }
 
 /// `POST /v1/subscriptions/{id}/pause`: stops new work while keeping checkpoint.
+#[utoipa::path(
+    post,
+    path = "/v1/subscriptions/{id}/pause",
+    tag = "subscriptions",
+    params(("id" = String, Path, description = "Subscription id")),
+    responses(
+        (status = 200, description = "Subscription paused.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Subscription cannot be paused in its current status.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn pause_subscription(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -547,6 +603,20 @@ pub async fn pause_subscription(
 }
 
 /// `POST /v1/subscriptions/{id}/resume`: resumes a paused subscription after revalidating access.
+#[utoipa::path(
+    post,
+    path = "/v1/subscriptions/{id}/resume",
+    tag = "subscriptions",
+    params(("id" = String, Path, description = "Subscription id")),
+    responses(
+        (status = 200, description = "Subscription resumed.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Subscription is expired or not paused.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn resume_subscription(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -604,6 +674,20 @@ pub async fn resume_subscription(
 }
 
 /// `POST /v1/subscriptions/{id}/evaluate`: schedules an immediate evaluation.
+#[utoipa::path(
+    post,
+    path = "/v1/subscriptions/{id}/evaluate",
+    tag = "subscriptions",
+    params(("id" = String, Path, description = "Subscription id")),
+    responses(
+        (status = 202, description = "Evaluation scheduled.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Subscription cannot be evaluated in its current status.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn evaluate_subscription_now(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -648,6 +732,19 @@ pub async fn evaluate_subscription_now(
 }
 
 /// `DELETE /v1/subscriptions/{id}`: fences and detaches subscription, retaining audit history.
+#[utoipa::path(
+    delete,
+    path = "/v1/subscriptions/{id}",
+    tag = "subscriptions",
+    params(("id" = String, Path, description = "Subscription id")),
+    responses(
+        (status = 204, description = "Subscription deleted."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn delete_subscription(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -683,6 +780,23 @@ pub async fn delete_subscription(
 
 /// `GET /v1/subscriptions/{id}/findings`: resumable replay of keyed findings ordered
 /// by monotonic `changeSeq` with per-row access recheck.
+#[utoipa::path(
+    get,
+    path = "/v1/subscriptions/{id}/findings",
+    tag = "subscriptions",
+    params(
+        ("id" = String, Path, description = "Subscription id"),
+        ("after" = Option<i64>, Query, description = "Return findings changed after this changeSeq."),
+        ("limit" = Option<i64>, Query, description = "Maximum findings to return (1..=500, default 100)."),
+    ),
+    responses(
+        (status = 200, description = "Page of subscription findings.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn list_subscription_findings(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -823,6 +937,20 @@ pub async fn list_subscription_findings(
 }
 
 /// `POST /v1/subscriptions/{id}/explain`: dry-run sample check without inference or dispatch.
+#[utoipa::path(
+    post,
+    path = "/v1/subscriptions/{id}/explain",
+    tag = "subscriptions",
+    params(("id" = String, Path, description = "Subscription id")),
+    request_body = Object,
+    responses(
+        (status = 200, description = "Dry-run explanation for the sample event.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such subscription.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn explain_subscription(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,
@@ -867,6 +995,19 @@ pub async fn explain_subscription(
 }
 
 /// `POST /v1/triggers/explain`: dry-run source + filter + policy check for ordinary triggers.
+#[utoipa::path(
+    post,
+    path = "/v1/triggers/explain",
+    tag = "subscriptions",
+    request_body = Object,
+    responses(
+        (status = 200, description = "Dry-run explanation for the trigger sample.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid trigger source.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn explain_trigger(
     axum::Extension(_principal): axum::Extension<Principal>,
     Json(body): Json<ExplainTriggerRequest>,

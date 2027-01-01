@@ -1038,6 +1038,7 @@ async fn seed_org_and_agent(
                     auth: None,
                     tools: Some(vec![McpTool::Plain("*".to_owned())]),
                     files: None,
+                    events: None,
                 }),
                 s3: None,
                 tunnel: None,

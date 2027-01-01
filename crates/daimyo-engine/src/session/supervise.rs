@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -424,8 +425,9 @@ impl SessionEngine {
         let (completed_tx, mut completed_rx) = tokio::sync::mpsc::unbounded_channel();
         // The session each live supervisor drives, by its tokio task id.
         let mut held: HashMap<tokio::task::Id, SessionId> = HashMap::new();
-        // Consecutive failed supervisions per session, reset by a clean end.
-        let mut failures: HashMap<SessionId, u32> = HashMap::new();
+        // Lent to each session's supervisor, so this loop keeps what the
+        // supervisor recorded even when it fails or panics.
+        let mut retries: HashMap<SessionId, Arc<RetryRecord>> = HashMap::new();
         let mut deferred: HashMap<SessionId, Instant> = HashMap::new();
         let mut wake = LogWake::work(&self.deps.store, "sessions");
         let mut scan = true;
@@ -445,12 +447,12 @@ impl SessionEngine {
                 let mut rescan = batch.len() as i64 >= CLAIM_BATCH;
                 for session in batch {
                     deferred.remove(&session);
-                    let failed = failures.get(&session).copied().unwrap_or(0);
+                    let retry = retries.entry(session.clone()).or_default().clone();
                     let task = supervisors.spawn(supervise(
                         self.deps.clone(),
                         session.clone(),
                         shutdown.clone(),
-                        failed,
+                        retry,
                         completed_tx.clone(),
                     ));
                     held.insert(task.id(), session);
@@ -474,14 +476,7 @@ impl SessionEngine {
                 _ = shutdown.cancelled() => break,
                 Some((id, outcome)) = completed_rx.recv() => {
                     if let Some(session) = held.remove(&id) {
-                        if let Some(due) = self
-                            .finished(
-                                &mut failures,
-                                session.clone(),
-                                outcome,
-                            )
-                            .await
-                        {
+                        if let Some(due) = self.finished(&mut retries, session.clone(), outcome).await {
                             deferred.insert(session, due);
                         }
                         scan = true;
@@ -500,14 +495,7 @@ impl SessionEngine {
                     let Some(session) = held.remove(&id) else {
                         continue;
                     };
-                    if let Some(due) = self
-                        .finished(
-                            &mut failures,
-                            session.clone(),
-                            outcome,
-                        )
-                        .await
-                    {
+                    if let Some(due) = self.finished(&mut retries, session.clone(), outcome).await {
                         deferred.insert(session, due);
                     }
                     scan = true;
@@ -529,35 +517,37 @@ impl SessionEngine {
 
     async fn finished(
         &self,
-        failures: &mut HashMap<SessionId, u32>,
+        retries: &mut HashMap<SessionId, Arc<RetryRecord>>,
         session: SessionId,
         outcome: Result<SuperviseExit, String>,
     ) -> Option<Instant> {
         match outcome {
             Ok(SuperviseExit::Clean) => {
-                failures.remove(&session);
+                retries.remove(&session);
                 None
             }
             Ok(SuperviseExit::Closed { ended }) => {
-                failures.remove(&session);
+                retries.remove(&session);
                 release_closed(&self.deps, session, ended);
                 None
             }
             Ok(SuperviseExit::CapacityWait(backoff)) => {
                 // Physical runner saturation is a bounded wait, never a broken
-                // startup: keep the generic failure streak clear.
-                failures.remove(&session);
+                // startup: forget both failure streaks.
+                retries.remove(&session);
                 warn!(%session, ?backoff, "molecule runner pool full; deferring session launch");
                 self.defer(&session, backoff).await
             }
             Err(err) => {
-                let attempt = failures.entry(session.clone()).or_default();
-                *attempt += 1;
-                let mut backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
+                let attempt = retries
+                    .entry(session.clone())
+                    .or_default()
+                    .supervision_failed();
+                let mut backoff = retry_backoff(self.deps.cfg.poll_interval, attempt);
                 if backoff > RUNNER_BACKOFF_CAP && self.on_a_runner(&session).await {
                     backoff = RUNNER_BACKOFF_CAP;
                 }
-                warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
+                warn!(%session, error = %err, attempt, ?backoff, "session supervision failed, retrying");
                 self.defer(&session, backoff).await
             }
         }
@@ -706,6 +696,52 @@ async fn sessions_with_pending(conn: &mut sqlx::PgConnection) -> Vec<SessionId> 
         })
 }
 
+/// What one session's earlier supervisions on this replica still count
+/// against it. Held in memory: the engine loop owns it and lends it to the
+/// session's one live supervisor, so the counters need no ordering between
+/// threads beyond the hand-over of the task itself.
+#[derive(Default)]
+struct RetryRecord {
+    /// Failed supervisions since the last turn committed as succeeded, clean
+    /// end or capacity wait. Sets the delay before the next claim.
+    delay_streak: AtomicU32,
+    /// Failed pod starts since the last launch or success. Bounded by
+    /// [`START_ATTEMPTS`].
+    start_streak: AtomicU32,
+}
+
+impl RetryRecord {
+    fn delay_streak(&self) -> u32 {
+        self.delay_streak.load(Ordering::Relaxed)
+    }
+
+    /// Counts a failed supervision and returns its attempt number.
+    fn supervision_failed(&self) -> u32 {
+        self.delay_streak.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Counts a failed pod start and returns whether another may follow.
+    fn start_failed(&self) -> bool {
+        self.start_streak.fetch_add(1, Ordering::Relaxed) + 1 < START_ATTEMPTS
+    }
+
+    /// A pod launched: the next one gets the whole start allowance.
+    fn launched(&self) {
+        self.start_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// A turn committed as succeeded: later failures are unrelated to earlier ones.
+    fn turn_succeeded(&self) {
+        self.delay_streak.store(0, Ordering::Relaxed);
+        self.start_streak.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a failure has delayed the session since it last did well.
+    fn delayed(&self) -> bool {
+        self.delay_streak() > 0
+    }
+}
+
 /// Start at the poll interval or 250 ms, whichever is shorter, then double
 /// for each earlier failure up to [`RETRY_BACKOFF_CAP`].
 fn retry_backoff(poll_interval: Duration, attempt: u32) -> Duration {
@@ -830,7 +866,7 @@ async fn supervise(
     deps: Arc<EngineDeps>,
     session: SessionId,
     shutdown: CancellationToken,
-    failed: u32,
+    retry: Arc<RetryRecord>,
     completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<SuperviseExit, String>)>,
 ) -> Result<SuperviseExit, String> {
     let (archive_tx, mut archive_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -838,9 +874,8 @@ async fn supervise(
     // Keep renewing the original claim during recovery. Releasing it for
     // backoff would let a second replica deliver the still-open turn.
     let work = async {
-        let result = match Guard::load(&deps, &session, archive_tx.clone()).await {
+        let result = match Guard::load(&deps, &session, retry.clone(), archive_tx.clone()).await {
             Ok(mut guard) => {
-                guard.failed = failed;
                 guard.lost = lost.clone();
                 Box::pin(guard.run(&shutdown)).await
             }
@@ -850,7 +885,7 @@ async fn supervise(
             Ok(exit) => Ok(exit),
             Err(SupError::Other(msg)) => Err(msg),
             Err(SupError::Data(original)) => {
-                let mut attempt = failed;
+                let mut attempt = retry.delay_streak();
                 loop {
                     let delay = match Box::pin(try_commit_data_error_close(
                         &deps, &session, &original,
@@ -995,8 +1030,8 @@ struct Guard {
     grants_digest: String,
     /// The next turn resumes a workspace this supervisor just restored.
     resumed: bool,
-    /// Supervisions of this session that failed in a row before this one.
-    failed: u32,
+    /// The engine loop's record of this session's failure streaks.
+    retry: Arc<RetryRecord>,
     /// Cancelled once a lease renewal finds another replica holds the session.
     lost: CancellationToken,
     /// The mint id of the grant set the pod holds, once this supervisor
@@ -1070,6 +1105,7 @@ impl Guard {
     async fn load(
         deps: &Arc<EngineDeps>,
         session: &SessionId,
+        retry: Arc<RetryRecord>,
         archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
     ) -> Result<Self, SupError> {
         let mut tx = deps.store.engine_tx().await?;
@@ -1137,7 +1173,7 @@ impl Guard {
             grants_digest,
             pod_revision: pod_rev,
             resumed: false,
-            failed: 0,
+            retry,
             lost: CancellationToken::new(),
             grants_set: None,
             revoke_superseded_at: None,
@@ -1183,7 +1219,7 @@ impl Guard {
                 return Err(error.into());
             };
             tracing::error!(session = %self.row.id, %task, sqlstate = error.sqlstate(), "database rejected turn data");
-            let mut attempt = self.failed;
+            let mut attempt = self.retry.delay_streak();
             let stopping = Instant::now();
             loop {
                 self.check_lease()?;
@@ -2220,7 +2256,7 @@ impl Guard {
                 ready: None,
             };
             // `claim` is recorded alongside `launch` once the pod starts (only
-            // on the first attempt `self.failed == 0`), so failed start retries
+            // when no earlier failure delayed this launch), so failed start retries
             // never emit orphaned or backoff-inflated `claim` samples.
             self.cold_resume = Some(resume);
         }
@@ -2295,12 +2331,12 @@ impl Guard {
             Err(err @ SupError::Data(_)) => return Err(err),
             // The broker rolled back what it minted; a mint failure is a
             // start failure, retried like one and then failing the turns.
-            Err(err) if self.failed + 1 < START_ATTEMPTS => {
-                return Err(SupError::Other(format!(
-                    "minting the session's grants failed: {err}"
-                )));
-            }
             Err(err) => {
+                if self.retry.start_failed() {
+                    return Err(SupError::Other(format!(
+                        "minting the session's grants failed: {err}"
+                    )));
+                }
                 self.fail_start(&format!("minting the session's grants failed: {err}"))
                     .await?;
                 return Ok(None);
@@ -2316,7 +2352,7 @@ impl Guard {
                 .is_some_and(|resume| !resume.interrupted.is_empty())
         {
             let error = "session resume replay guard cannot be armed";
-            if self.failed + 1 >= START_ATTEMPTS {
+            if !self.retry.start_failed() {
                 self.fail_start(error).await?;
                 return Ok(None);
             }
@@ -2556,14 +2592,14 @@ impl Guard {
                     self.capacity_wait = self.defer_molecule_capacity(&err.to_string()).await?;
                     return Ok(None);
                 }
-                Err(err) if self.failed + 1 < START_ATTEMPTS => {
-                    // Usually transient (a full ResourceQuota, a node short of
-                    // memory): hand the grants back and let the run loop retry
-                    // after a backoff, the turns still queued.
-                    self.tear_down().await;
-                    return Err(SupError::Other(format!("session pod did not start: {err}")));
-                }
                 Err(err) => {
+                    if self.retry.start_failed() {
+                        // Usually transient (a full ResourceQuota, a node short of
+                        // memory): hand the grants back and let the run loop retry
+                        // after a backoff, the turns still queued.
+                        self.tear_down().await;
+                        return Err(SupError::Other(format!("session pod did not start: {err}")));
+                    }
                     self.fail_start(&err.to_string()).await?;
                     return Ok(None);
                 }
@@ -2599,14 +2635,13 @@ impl Guard {
         {
             // Only a failed probe or read is known to be pre-install.
             // An uncertain delivery must never enter this retry path.
-            if self.failed + 1 < START_ATTEMPTS
-                && (err.is_transport()
-                    || matches!(
-                        err,
-                        daimyo_launcher::LaunchError::ExecTimeout(_)
-                            | daimyo_launcher::LaunchError::PodVanished(_)
-                    ))
-            {
+            let retryable = err.is_transport()
+                || matches!(
+                    err,
+                    daimyo_launcher::LaunchError::ExecTimeout(_)
+                        | daimyo_launcher::LaunchError::PodVanished(_)
+                );
+            if retryable && self.retry.start_failed() {
                 self.row.pod_handle = Some(handle.0.clone());
                 if self.tear_down().await {
                     return Err(format!("checking scoped git grants before launch: {err}").into());
@@ -2712,6 +2747,7 @@ impl Guard {
                 .map_err(SupError::from)?;
         }
         tx.commit().await.map_err(SupError::from)?;
+        self.retry.launched();
         if self.cold_resume.is_some() {
             self.row.warmed_at = None;
             self.row.warm_trigger = None;
@@ -2737,7 +2773,7 @@ impl Guard {
             resume.ready = Some(now);
             let launch = now.duration_since(resume.claimed).as_secs_f64();
             if let Some(resume) = &self.cold_resume {
-                if self.failed == 0 {
+                if !self.retry.delayed() {
                     self.observe_cold_resume_stage(resume, "claim", resume.claim_seconds);
                 }
                 self.observe_cold_resume_stage(resume, "launch", launch);
@@ -4037,6 +4073,9 @@ impl Guard {
         )
         .await?;
         tx.commit().await?;
+        if to == TaskState::Succeeded {
+            self.retry.turn_succeeded();
+        }
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
         Ok(())
