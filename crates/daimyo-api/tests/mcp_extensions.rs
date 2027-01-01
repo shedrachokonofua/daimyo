@@ -1183,7 +1183,8 @@ async fn mcp_events_list_poll_header_validation_pagination_and_max_age_truncatio
             "task.events",
             "session.events",
             "workflow.events",
-            "approval.events"
+            "approval.events",
+            "machine.events"
         ]
     );
 

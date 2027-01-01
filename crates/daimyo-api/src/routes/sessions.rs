@@ -2012,6 +2012,22 @@ pub async fn explain_machine(
 }
 
 /// `DELETE /v1/sessions/{id}/alarms/by-name/{name}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{id}/alarms/by-name/{name}",
+    tag = "sessions",
+    params(
+        ("id" = String, Path, description = "Session id"),
+        ("name" = String, Path, description = "Alarm name"),
+    ),
+    responses(
+        (status = 204, description = "The alarm was canceled."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied or external workload.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session or open alarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn cancel_alarm_by_name(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
@@ -2028,6 +2044,22 @@ pub async fn cancel_alarm_by_name(
 }
 
 /// `POST /v1/sessions/{id}/machine/continue`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/machine/continue",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = Object,
+    responses(
+        (status = 201, description = "Continuation created.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session, or it runs no machine.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Continuation conflict.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid continuation request.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn continue_machine(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,

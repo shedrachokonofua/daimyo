@@ -1685,7 +1685,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_exposes_all_four_events_with_all_three_delivery_modes() {
+    fn catalog_exposes_all_five_events_with_all_three_delivery_modes() {
         let catalog = event_catalog();
         let names: Vec<&str> = catalog
             .iter()
@@ -1693,7 +1693,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec![EVENT_TASK, EVENT_SESSION, EVENT_WORKFLOW, EVENT_APPROVAL]
+            vec![
+                EVENT_TASK,
+                EVENT_SESSION,
+                EVENT_WORKFLOW,
+                EVENT_APPROVAL,
+                EVENT_MACHINE
+            ]
         );
         for item in &catalog {
             assert_eq!(item["delivery"], json!(["poll", "push", "webhook"]));

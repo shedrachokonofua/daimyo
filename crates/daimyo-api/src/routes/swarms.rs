@@ -2376,6 +2376,22 @@ pub async fn delete_swarm_trigger(
 }
 
 /// `POST /v1/swarms/{id}/machine/continue`: explicit continuation across Machine lifetimes.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/machine/continue",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = Object,
+    responses(
+        (status = 201, description = "Continuation created.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, or it runs no active machine.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Continuation conflict.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid continuation request.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
 pub async fn continue_swarm_machine(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
