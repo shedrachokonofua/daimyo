@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::WorkflowAdmission;
-use crate::admission::{AuthzSource, StartTriggeredOutcome, TriggerKeyPolicy};
+use crate::admission::{AdmissionEvidence, AuthzSource, StartAdmissionOutcome, TriggerKeyPolicy};
 use crate::engine::{WorkflowDeps, WorkflowEngine};
 use crate::launcher::{
     CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, SwarmTriggerRequest,
@@ -711,7 +711,7 @@ impl TriggerConsumer {
                     }
                 };
                 let start = admission
-                    .start_with_trigger_key(
+                    .start_with_trigger_key_detailed(
                         &principal,
                         StartWorkflow {
                             org: org.clone(),
@@ -725,10 +725,57 @@ impl TriggerConsumer {
                     )
                     .await;
                 match start {
-                    Ok(StartTriggeredOutcome::Started(view)) => {
-                        info!(org = %org, workflow = %name, run = %view.id, "workflow trigger started a workflow run")
-                    }
-                    Ok(StartTriggeredOutcome::InCooldown { cooldown_until }) => {
+                    Ok(StartAdmissionOutcome::Started { view, admission }) => match admission {
+                        Some(AdmissionEvidence {
+                            admitted_at,
+                            deadline: Some(deadline),
+                        }) => {
+                            let admitted_at =
+                                admitted_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+                            let deadline =
+                                deadline.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+                            info!(
+                                org = %org,
+                                project = %view.project,
+                                workflow = %name,
+                                generation = view.generation,
+                                run = %view.id,
+                                new_admission = true,
+                                admitted_at = admitted_at.as_str(),
+                                deadline = deadline.as_str(),
+                                "workflow trigger started a workflow run"
+                            );
+                        }
+                        Some(AdmissionEvidence {
+                            admitted_at,
+                            deadline: None,
+                        }) => {
+                            let admitted_at =
+                                admitted_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+                            info!(
+                                org = %org,
+                                project = %view.project,
+                                workflow = %name,
+                                generation = view.generation,
+                                run = %view.id,
+                                new_admission = true,
+                                admitted_at = admitted_at.as_str(),
+                                "workflow trigger started a workflow run"
+                            );
+                        }
+                        None => {
+                            info!(
+                                org = %org,
+                                project = %view.project,
+                                workflow = %name,
+                                generation = view.generation,
+                                run = %view.id,
+                                new_admission = false,
+                                "workflow trigger started a workflow run"
+                            );
+                        }
+                    },
+                    Ok(StartAdmissionOutcome::InCooldown { cooldown_until }) => {
                         info!(
                             org = %org,
                             workflow = %name,
@@ -737,7 +784,7 @@ impl TriggerConsumer {
                             "workflow trigger skipped: trigger key is in cooldown"
                         );
                     }
-                    Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id }) => {
+                    Ok(StartAdmissionOutcome::ActiveOverlap { active_run_id }) => {
                         match trigger.on_overlap.unwrap_or_default() {
                             TriggerOverlap::Signal | TriggerOverlap::Skip => {
                                 info!(
@@ -1402,11 +1449,11 @@ async fn start_batch(
         .start_in(conn, &principal, request, key_policy)
         .await
     {
-        Ok(StartTriggeredOutcome::Started(view)) => Settled::Started(view.id.to_string()),
-        Ok(StartTriggeredOutcome::InCooldown { cooldown_until }) => {
+        Ok(StartAdmissionOutcome::Started { view, .. }) => Settled::Started(view.id.to_string()),
+        Ok(StartAdmissionOutcome::InCooldown { cooldown_until }) => {
             Settled::Skip(format!("in cooldown until {cooldown_until}"))
         }
-        Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id }) => {
+        Ok(StartAdmissionOutcome::ActiveOverlap { active_run_id }) => {
             let reason = format!("run {active_run_id} is active");
             match trigger.on_overlap.unwrap_or_default() {
                 TriggerOverlap::Signal | TriggerOverlap::Skip => Settled::Skip(reason),
