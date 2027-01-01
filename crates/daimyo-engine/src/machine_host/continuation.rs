@@ -141,6 +141,24 @@ pub async fn continue_machine(
         Problem::new(ProblemKind::Internal)
             .with_detail(format!("predecessor definition is unreadable: {e}"))
     })?;
+    // Refuse continuation while the current state has active polling probes
+    // (`every`) so scheduled probes are never silently discarded (R4-5).
+    if let Ok(snap) =
+        serde_json::from_value::<daimyo_machine::eval::Snapshot>(predecessor.snapshot.clone())
+        && let Ok(ceiling) = serde_json::from_value(revalidated_ceiling.clone())
+    {
+        let host = daimyo_machine::eval::HostContext { now, ceiling };
+        if let Ok(probes) = daimyo_machine::eval::recovery_probes(&def, &snap, &host)
+            && !probes.is_empty()
+        {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "cannot continue machine {} while state {:?} has {} active polling probe(s)",
+                predecessor.id,
+                snap.state,
+                probes.len()
+            )));
+        }
+    }
     // Never silently renew expired authority, accept a past deadline, or exceed `maxLifetime`.
     let max_allowed = def
         .max_lifetime

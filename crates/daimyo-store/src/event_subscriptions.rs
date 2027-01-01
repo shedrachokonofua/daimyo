@@ -241,6 +241,30 @@ pub async fn upsert(
             .await?;
     }
 
+    // For machine-target subscriptions, `(org, project, target_kind, instance_id, name)`
+    // identifies a single slot regardless of which owner wrote it last so replacing
+    // a machine trigger as another authorized caller never leaves two active rows (M-1).
+    let is_machine = matches!(input.target_kind, "session_machine" | "swarm_machine");
+    if is_machine {
+        sqlx::query(
+            "UPDATE event_subscriptions \
+             SET status = 'deleted', deleted_at = now(), generation = generation + 1, \
+                 in_flight_until = NULL, in_flight_generation = NULL, \
+                 next_check_at = NULL, inactivity_deadline_at = NULL, updated_at = now() \
+             WHERE org_id = $1 AND project = $2 AND target_kind = $3 \
+               AND target_ref_key = $4 AND name = $5 AND owner_sub <> $6 \
+               AND status <> 'deleted'",
+        )
+        .bind(input.org_id)
+        .bind(input.project)
+        .bind(input.target_kind)
+        .bind(input.target_ref_key)
+        .bind(input.name)
+        .bind(input.owner_sub)
+        .execute(&mut *conn)
+        .await?;
+    }
+
     let existing: Option<EventSubscriptionRow> = sqlx::query_as(concat!(
         "SELECT ",
         sub_cols!(),

@@ -130,6 +130,17 @@ pub(crate) async fn put_trigger_in(
                     "swarm machine triggers require an explicit agent grant binding for MCP/observedRead sources",
                 ));
             }
+            if req.policy.as_ref().is_some_and(|p| {
+                p.check.is_some()
+                    || p.inactivity
+                        .as_ref()
+                        .and_then(|i| i.recheck.as_ref())
+                        .is_some()
+            }) {
+                return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+                    "swarm machine triggers do not support policy.check or inactivity.recheck without an agent grant binding",
+                ));
+            }
             (
                 "swarm_machine",
                 json!({"instanceId": instance.id, "swarmId": instance.host_id}),

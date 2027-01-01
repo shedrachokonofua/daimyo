@@ -122,7 +122,7 @@ pub async fn continue_atomic(
 ) -> Result<ContinueOutcome> {
     let pred = sqlx::query(
         "SELECT id, org_id, project, def, snapshot, state, status, roles, continued_by, \
-                carried_transitions, carried_reads, carried_escalations \
+                turn_task, call_grants_from, carried_transitions, carried_reads, carried_escalations \
          FROM machine_instances WHERE id = $1 FOR UPDATE",
     )
     .bind(params.predecessor_id)
@@ -138,11 +138,21 @@ pub async fn continue_atomic(
 
     let org_id: String = pred.get("org_id");
     let project: String = pred.get("project");
+    let status: String = pred.get("status");
+    let turn_task: Option<String> = pred.get("turn_task");
+    let call_grants_from: Option<String> = pred.get("call_grants_from");
     let mut snapshot: Value = pred.get("snapshot");
-    let turn_in_flight = snapshot
+    let snapshot_turn_in_flight = snapshot
         .get("turnInFlight")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Faulted machines record `turnEnded` without evaluating it, so
+    // `snapshot.turnInFlight` can stay stale `true`; trust `turn_task` instead (R4-6).
+    let turn_in_flight = if status == "faulted" {
+        turn_task.is_some()
+    } else {
+        snapshot_turn_in_flight || turn_task.is_some()
+    };
     let pending_effects: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM machine_effects \
          WHERE instance_id = $1 AND status = 'pending' AND NOT dispatch_canceled",
@@ -152,7 +162,7 @@ pub async fn continue_atomic(
     .await?;
     // Refuse to continue while a turn or pending effect is still in flight so
     // the successor cannot be stranded waiting for work bound to the fenced
-    // predecessor (N-8 / H-15).
+    // predecessor (N-8 / H-15 / R4-6).
     if turn_in_flight || pending_effects > 0 {
         return Ok(ContinueOutcome::WorkInFlight {
             pending_effects,
@@ -208,14 +218,16 @@ pub async fn continue_atomic(
     .await?;
 
     // Insert successor first so `predecessor.continued_by` satisfies its FK.
+    // Carry `call_grants_from` so swarm calls continue to find their grant source (R4-5).
     // The `FOR UPDATE` lock on `predecessor` plus `machine_single_successor`
     // prevent a second concurrent successor.
     sqlx::query(
         "INSERT INTO machine_instances ( \
             id, org_id, project, host_kind, host_id, def, def_hash, revision, snapshot, state, \
-            status, ceiling, principal, roles, next_seq, journal_seq, needs_pump, lifetime_at, \
-            predecessor_id, carried_transitions, carried_reads, carried_escalations \
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14,0,$15,$16,$17,$18,$19,$20)",
+            status, ceiling, principal, roles, call_grants_from, next_seq, journal_seq, \
+            needs_pump, lifetime_at, predecessor_id, carried_transitions, carried_reads, \
+            carried_escalations \
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14,$15,0,$16,$17,$18,$19,$20,$21)",
     )
     .bind(params.successor_id)
     .bind(&org_id)
@@ -230,6 +242,7 @@ pub async fn continue_atomic(
     .bind(params.ceiling)
     .bind(params.principal)
     .bind(&roles)
+    .bind(&call_grants_from)
     .bind(pending_count + 1)
     .bind(pending_count > 0)
     .bind(params.lifetime_at)
@@ -321,6 +334,21 @@ pub async fn continue_atomic(
         .bind(params.predecessor_id)
         .execute(&mut *conn)
         .await?;
+
+    // Reparent open machine approvals so v2 states waiting on an approval
+    // resolve into the successor instead of faulting with `missingQuestion` (R4-5).
+    sqlx::query(
+        "UPDATE approvals \
+         SET machine_instance_id = $2, \
+             swarm_id = CASE WHEN $3 = 'swarm' THEN $4 ELSE swarm_id END \
+         WHERE machine_instance_id = $1 AND kind = 'machine' AND state = 'open'",
+    )
+    .bind(params.predecessor_id)
+    .bind(params.successor_id)
+    .bind(params.host_kind)
+    .bind(params.host_id)
+    .execute(&mut *conn)
+    .await?;
 
     // Transfer trigger subscriptions while bumping generation on successor and fencing predecessor.
     let transferred_subscriptions = crate::machine_triggers::transfer_subscriptions(

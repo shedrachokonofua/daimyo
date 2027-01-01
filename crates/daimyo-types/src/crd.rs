@@ -4439,6 +4439,17 @@ impl WorkflowSpec {
                 return Err(format!("triggers[{index}]: {first}"));
             }
             if let Some(hb) = &trigger.heartbeat {
+                if hb.check.is_some()
+                    || hb
+                        .inactivity
+                        .as_ref()
+                        .and_then(|i| i.recheck.as_ref())
+                        .is_some()
+                {
+                    return Err(format!(
+                        "triggers[{index}].heartbeat: check and inactivity.recheck require an agent grant binding and are not supported on Workflow triggers"
+                    ));
+                }
                 let issues = crate::trigger_source::validate_heartbeat_policy(hb);
                 if let Some(first) = issues.into_iter().next() {
                     return Err(format!("triggers[{index}].heartbeat: {first}"));

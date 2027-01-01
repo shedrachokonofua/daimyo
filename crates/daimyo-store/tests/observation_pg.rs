@@ -688,6 +688,144 @@ async fn machine_continuation_transfers_state_fences_predecessor_and_keeps_budge
             turn_in_flight: true,
         }
     );
+
+    // R4-6: faulted machine with stale `snapshot.turnInFlight = true` and `turn_task = NULL` CAN continue!
+    seed_machine_instance(&mut conn, "flt-ok", "acme", "core", "swarm", "sw1", 2).await;
+    sqlx::query(
+        "UPDATE machine_instances \
+         SET status = 'faulted', fault = '{\"reason\":\"lifetime\"}'::jsonb, turn_task = NULL, call_grants_from = 'lead', \
+             snapshot = jsonb_set(snapshot, '{turnInFlight}', 'true'::jsonb) \
+         WHERE id = 'flt-ok'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    // Seed swarms and an open machine approval pointing at `flt-ok` (R4-5).
+    for sid in ["sw1", "sw2"] {
+        sqlx::query(
+            "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at) \
+             VALUES ($1, 'acme', 'core', 'user:alice', 'open', 3600, now() + interval '1 hour')",
+        )
+        .bind(sid)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO approvals (id, org_id, project, kind, workflow_run_id, step_path, title, assignees, form, decisions, state, machine_instance_id, machine_key, machine_effect, swarm_id) \
+         VALUES ('ap-cont', 'acme', 'core', 'machine', '', '', 'Continue?', ARRAY['user:alice'], '{}'::jsonb, ARRAY['approve'], 'open', 'flt-ok', 'k-cont', 'eff-1', 'sw1')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let flt_res = machine_continuation::continue_atomic(
+        &mut conn,
+        &machine_continuation::ContinueMachineParams {
+            predecessor_id: "flt-ok",
+            successor_id: "flt-succ",
+            host_kind: "swarm",
+            host_id: "sw2",
+            def: &json!({"version": 2, "maxTransitions": 100}),
+            def_hash: "hash",
+            revision: None,
+            ceiling: &json!({}),
+            principal: &owner,
+            lifetime_at: None,
+            successor_max_transitions: 100,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        flt_res,
+        machine_continuation::ContinueOutcome::Continued { .. }
+    ));
+    let (succ_grants_from, succ_tif): (Option<String>, bool) = sqlx::query_as(
+        "SELECT call_grants_from, COALESCE((snapshot->>'turnInFlight')::boolean, false) \
+         FROM machine_instances WHERE id = 'flt-succ'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(succ_grants_from.as_deref(), Some("lead"));
+    assert!(!succ_tif);
+    let (ap_inst, ap_swarm): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT machine_instance_id, swarm_id FROM approvals WHERE id = 'ap-cont'")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(ap_inst.as_deref(), Some("flt-succ"));
+    assert_eq!(ap_swarm.as_deref(), Some("sw2"));
+
+    // R4-6: faulted machine WITH `turn_task IS NOT NULL` is still refused.
+    seed_machine_instance(&mut conn, "flt-busy", "acme", "core", "session", "s-fb", 2).await;
+    sqlx::query("UPDATE machine_instances SET status = 'faulted', fault = '{\"reason\":\"lifetime\"}'::jsonb, turn_task = 't-live' WHERE id = 'flt-busy'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let flt_busy = machine_continuation::continue_atomic(
+        &mut conn,
+        &machine_continuation::ContinueMachineParams {
+            predecessor_id: "flt-busy",
+            successor_id: "flt-busy-succ",
+            host_kind: "session",
+            host_id: "s-fb2",
+            def: &json!({"version": 2, "maxTransitions": 100}),
+            def_hash: "hash",
+            revision: None,
+            ceiling: &json!({}),
+            principal: &owner,
+            lifetime_at: None,
+            successor_max_transitions: 100,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        flt_busy,
+        machine_continuation::ContinueOutcome::WorkInFlight {
+            pending_effects: 0,
+            turn_in_flight: true,
+        }
+    );
+
+    // M-1: replacing a machine trigger as a different authorized owner retires the old row.
+    let bob = json!({"kind": "user", "org": "acme", "id": "bob", "groups": []});
+    let _ = event_subscriptions::upsert(
+        &mut conn,
+        &event_subscriptions::UpsertEventSubscription {
+            id: "esub-bob",
+            org_id: "acme",
+            project: "core",
+            name: "watch",
+            owner_sub: "user:bob",
+            owner_principal: &bob,
+            created_by: "user:bob",
+            target_kind: "session_machine",
+            target_ref: &json!({"instanceId": "succ", "sessionId": "s-succ"}),
+            target_ref_key: "succ",
+            source: &src,
+            reader_key: &key,
+            filter: None,
+            input_expr: None,
+            policy: None,
+            expires_at: None,
+            next_check_at: Some(Utc::now()),
+            expected_revision: None,
+            bound_agent: None,
+            bound_task_id: None,
+            max_per_owner: 100,
+            max_per_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    let old_alice = event_subscriptions::get(&mut conn, "esub1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_alice.status, "deleted");
 }
 
 #[tokio::test]

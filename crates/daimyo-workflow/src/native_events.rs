@@ -1139,6 +1139,7 @@ pub fn approval_finding_value(
         "state": row.state.as_str(),
         "title": row.title,
         "project": row.project,
+        "stepPath": (!row.step_path.is_empty()).then_some(&row.step_path),
         "workflowRunId": (!row.workflow_run_id.is_empty()).then_some(&row.workflow_run_id),
         "taskId": row.task_id,
         "sessionId": row.session_id,
@@ -1149,4 +1150,45 @@ pub fn approval_finding_value(
     });
     let observed_at = row.resolved_at.unwrap_or(row.updated_at);
     (finding_key, payload, observed_at)
+}
+
+/// Builds the single canonical `daimyo.approval.v1` CloudEvent used by both
+/// snapshot reconciliation and the retained JetStream stream branch so filters
+/// evaluate identical payloads regardless of arrival path (R4-2).
+pub fn canonical_approval_event(
+    org_id: &str,
+    row: &ApprovalRow,
+    state_override: Option<&str>,
+    stream_data: Option<&Value>,
+    revision: i64,
+    time: DateTime<Utc>,
+) -> CloudEvent {
+    let (_, mut payload, _) = approval_finding_value(row, time);
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(st) = state_override {
+            obj.insert("state".into(), Value::String(st.to_owned()));
+        }
+        // Preserve stream-only tool/server/decision metadata when absent on the row.
+        if let Some(extra) = stream_data.and_then(Value::as_object) {
+            for k in ["tool", "server", "stepPath", "decision"] {
+                if (!obj.contains_key(k) || obj.get(k).is_some_and(Value::is_null))
+                    && let Some(v) = extra.get(k)
+                    && !v.is_null()
+                {
+                    obj.insert(k.to_owned(), v.clone());
+                }
+            }
+        }
+    }
+    let state_str = payload["state"].as_str().unwrap_or("open").to_owned();
+    let mut ev = CloudEvent::new(
+        format!("/orgs/{org_id}/approvals/{}", row.id),
+        format!("approvals/{}", row.id),
+        daimyo_types::events::APPROVAL_V1,
+        revision,
+        payload,
+    );
+    ev.id = format!("approval:{}:{state_str}", row.id);
+    ev.time = time;
+    ev
 }

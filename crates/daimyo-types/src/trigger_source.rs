@@ -740,6 +740,8 @@ pub enum DeliveryDisposition {
     SuppressedSelf,
     /// Deduplicated against a previously handled occurrence.
     SuppressedDuplicate,
+    /// Suppressed because target policy dropped the delivery (e.g. `onClosed: drop`).
+    SuppressedPolicy,
     /// Delivery or evaluation failed.
     Failed,
     /// Source read was incomplete, revoked, truncated, or cursor expired.
@@ -759,6 +761,7 @@ impl DeliveryDisposition {
             Self::SuppressedProgress => "suppressed_progress",
             Self::SuppressedSelf => "suppressed_self",
             Self::SuppressedDuplicate => "suppressed_duplicate",
+            Self::SuppressedPolicy => "suppressed_policy",
             Self::Failed => "failed",
             Self::Degraded => "degraded",
         }

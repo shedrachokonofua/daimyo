@@ -348,7 +348,19 @@ pub async fn put_subscription(
             );
         }
     };
-    let target_ref_key = canonical_json_digest(&normalized_target_ref);
+    // Use `instanceId` as `target_ref_key` for machine targets so API PUT,
+    // machine PUT, and continuation transfer share one identity key (M-1).
+    let target_ref_key = if matches!(
+        body.target_kind,
+        SubscriptionTargetKind::SessionMachine | SubscriptionTargetKind::SwarmMachine
+    ) {
+        normalized_target_ref["instanceId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| canonical_json_digest(&normalized_target_ref))
+    } else {
+        canonical_json_digest(&normalized_target_ref)
+    };
     let auth_eq = match (&grant_agent, &grant_digest) {
         (Some(ag), Some(dg)) => format!("{owner_sub}|{ag}|{dg}"),
         _ => owner_sub.clone(),
@@ -1319,60 +1331,77 @@ async fn authorize_and_normalize_destination(
                         Problem::new(ProblemKind::PolicyDenied).with_detail(e.to_string())
                     })?;
             } else if let Some(raw_key) = target_ref.pointer("/swarm/key").and_then(Value::as_str) {
-                let mut conn = state.store().engine_conn().await.map_err(|e| {
-                    Problem::new(ProblemKind::Unavailable).with_detail(e.to_string())
-                })?;
-                let existing = daimyo_store::swarms::find_by_key_active_in_project(
-                    &mut conn, &org, project, raw_key,
-                )
-                .await
-                .map_err(|e| Problem::new(ProblemKind::Unavailable).with_detail(e.to_string()))?;
-                let authorizer = state.engine.authz.authorizer(&org).await?;
-                if let Some(swarm) = existing {
-                    let sid: SwarmId = swarm.id.parse().map_err(|_| {
-                        Problem::new(ProblemKind::Internal).with_detail("invalid stored swarm id")
+                // `swarm.key` is evaluated as CEL at delivery time. Only authorize against
+                // a concrete swarm / SwarmCreate at create time when `raw_key` is a
+                // constant CEL literal; dynamic expressions defer to delivery time (M-2).
+                let const_key = daimyo_expr::Expr::compile(raw_key)
+                    .ok()
+                    .and_then(|e| {
+                        let scope = daimyo_expr::Scope::new();
+                        e.eval(&scope, "swarm.key").ok()
+                    })
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                if let Some(literal_key) = const_key {
+                    let mut conn = state.store().engine_conn().await.map_err(|e| {
+                        Problem::new(ProblemKind::Unavailable).with_detail(e.to_string())
                     })?;
-                    authorizer
-                        .authorize(
-                            state.store(),
-                            &AuthzRequest {
-                                principal: principal.clone(),
-                                action: Action::SwarmPost,
-                                resource: Resource::Swarm {
-                                    org,
-                                    project: project.clone(),
-                                    swarm: sid,
-                                    owner: swarm.owner,
-                                    state: swarm.state.as_str().to_owned(),
-                                },
-                                context: AuthzContext::default(),
-                            },
-                            None,
-                        )
-                        .await
-                        .map_err(|e| {
-                            Problem::new(ProblemKind::PolicyDenied).with_detail(e.to_string())
+                    let existing = daimyo_store::swarms::find_by_key_active_in_project(
+                        &mut conn,
+                        &org,
+                        project,
+                        &literal_key,
+                    )
+                    .await
+                    .map_err(|e| {
+                        Problem::new(ProblemKind::Unavailable).with_detail(e.to_string())
+                    })?;
+                    let authorizer = state.engine.authz.authorizer(&org).await?;
+                    if let Some(swarm) = existing {
+                        let sid: SwarmId = swarm.id.parse().map_err(|_| {
+                            Problem::new(ProblemKind::Internal)
+                                .with_detail("invalid stored swarm id")
                         })?;
-                } else {
-                    // Key-only target may match a future swarm or create one; require SwarmCreate at project scope.
-                    authorizer
-                        .authorize(
-                            state.store(),
-                            &AuthzRequest {
-                                principal: principal.clone(),
-                                action: Action::SwarmCreate,
-                                resource: Resource::Project {
-                                    org,
-                                    project: project.clone(),
+                        authorizer
+                            .authorize(
+                                state.store(),
+                                &AuthzRequest {
+                                    principal: principal.clone(),
+                                    action: Action::SwarmPost,
+                                    resource: Resource::Swarm {
+                                        org,
+                                        project: project.clone(),
+                                        swarm: sid,
+                                        owner: swarm.owner,
+                                        state: swarm.state.as_str().to_owned(),
+                                    },
+                                    context: AuthzContext::default(),
                                 },
-                                context: AuthzContext::default(),
-                            },
-                            None,
-                        )
-                        .await
-                        .map_err(|e| {
-                            Problem::new(ProblemKind::PolicyDenied).with_detail(e.to_string())
-                        })?;
+                                None,
+                            )
+                            .await
+                            .map_err(|e| {
+                                Problem::new(ProblemKind::PolicyDenied).with_detail(e.to_string())
+                            })?;
+                    } else {
+                        authorizer
+                            .authorize(
+                                state.store(),
+                                &AuthzRequest {
+                                    principal: principal.clone(),
+                                    action: Action::SwarmCreate,
+                                    resource: Resource::Project {
+                                        org,
+                                        project: project.clone(),
+                                    },
+                                    context: AuthzContext::default(),
+                                },
+                                None,
+                            )
+                            .await
+                            .map_err(|e| {
+                                Problem::new(ProblemKind::PolicyDenied).with_detail(e.to_string())
+                            })?;
+                    }
                 }
             } else {
                 return Err(Problem::new(ProblemKind::InvalidInput).with_detail(

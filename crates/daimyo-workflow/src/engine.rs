@@ -2624,67 +2624,103 @@ async fn start_step(
                         }
                     }
                     // Capture the exact head cursor at wait creation time for
-                    // PostgreSQL-backed task streams so events arriving before
-                    // the first ObservationRunner tick are never missed (N-5 / H-13).
-                    // If the task is already terminal and an event matches the
-                    // wait filter, rewind right before that event so tick 1 wakes.
-                    if let daimyo_types::trigger_source::TriggerSource::Native(native) = other
-                        && native.event == daimyo_types::trigger_source::NativeEventKind::TaskEvents
-                        && let Some(raw_tid) = native.task_id.as_deref()
-                        && let Ok(task_id) = raw_tid.parse::<daimyo_types::ids::TaskId>()
-                    {
-                        let head_seq = daimyo_store::task_events::head_sequence(conn, &task_id)
-                            .await
-                            .map_err(into_problem)?;
-                        let mut start_seq = head_seq;
-                        if let Some(task_row) = daimyo_store::tasks::get(conn, &task_id)
-                            .await
-                            .map_err(into_problem)?
-                            && task_row.state.is_terminal()
-                        {
-                            let rows =
-                                daimyo_store::task_events::list_after(conn, &task_id, Some(0), 500)
-                                    .await
-                                    .map_err(into_problem)?;
-                            let compiled_filter = wait
-                                .filter
-                                .as_deref()
-                                .and_then(|f| daimyo_expr::Expr::compile(f).ok());
-                            for r in rows.iter().rev() {
-                                if r.event.r#type == "daimyo.task.state.v1" {
-                                    let matches_filter = match &compiled_filter {
-                                        None => true,
-                                        Some(expr) => {
-                                            let ev_json = serde_json::to_value(&r.event)
-                                                .unwrap_or(Value::Null);
-                                            let scope =
-                                                daimyo_expr::Scope::new().with_event(ev_json);
-                                            expr.eval_bool(&scope, "waitEvent.filter")
-                                                .unwrap_or(false)
+                    // PostgreSQL-backed task and session streams so events arriving
+                    // before the first ObservationRunner tick are never missed (R4-4).
+                    // If a task is already terminal, query its latest `daimyo.task.state.v1`
+                    // events descending (no 500-event ceiling!) and rewind right before
+                    // the matching event so tick 1 wakes.
+                    if let daimyo_types::trigger_source::TriggerSource::Native(native) = other {
+                        let initial_cursor = match native.event {
+                            daimyo_types::trigger_source::NativeEventKind::TaskEvents => {
+                                if let Some(raw_tid) = native.task_id.as_deref()
+                                    && let Ok(task_id) =
+                                        raw_tid.parse::<daimyo_types::ids::TaskId>()
+                                {
+                                    let head_seq =
+                                        daimyo_store::task_events::head_sequence(conn, &task_id)
+                                            .await
+                                            .map_err(into_problem)?;
+                                    let mut start_seq = head_seq;
+                                    if let Some(task_row) = daimyo_store::tasks::get(conn, &task_id)
+                                        .await
+                                        .map_err(into_problem)?
+                                        && task_row.state.is_terminal()
+                                    {
+                                        let rows: Vec<(i64, Value)> = sqlx::query_as(
+                                            "SELECT sequence, event FROM task_events \
+                                             WHERE task_id = $1 AND event->>'type' = 'daimyo.task.state.v1' \
+                                             ORDER BY sequence DESC LIMIT 20",
+                                        )
+                                        .bind(task_id.as_str())
+                                        .fetch_all(&mut *conn)
+                                        .await
+                                        .map_err(into_problem)?;
+                                        let compiled_filter = wait
+                                            .filter
+                                            .as_deref()
+                                            .and_then(|f| daimyo_expr::Expr::compile(f).ok());
+                                        for (seq, ev_json) in rows {
+                                            let matches_filter = match &compiled_filter {
+                                                None => true,
+                                                Some(expr) => {
+                                                    let scope = daimyo_expr::Scope::new()
+                                                        .with_event(ev_json);
+                                                    expr.eval_bool(&scope, "waitEvent.filter")
+                                                        .unwrap_or(false)
+                                                }
+                                            };
+                                            if matches_filter {
+                                                start_seq = (seq - 1).max(0);
+                                                break;
+                                            }
                                         }
-                                    };
-                                    if matches_filter {
-                                        start_seq = (r.sequence - 1).max(0);
-                                        break;
                                     }
+                                    Some(crate::native_events::encode_cursor(
+                                        "task",
+                                        task_id.as_str(),
+                                        start_seq,
+                                    ))
+                                } else {
+                                    None
                                 }
                             }
+                            daimyo_types::trigger_source::NativeEventKind::SessionEvents => {
+                                if let Some(raw_sid) = native.session_id.as_deref()
+                                    && let Ok(session_id) =
+                                        raw_sid.parse::<daimyo_types::ids::SessionId>()
+                                {
+                                    daimyo_store::sessions::sync_log(conn, &session_id)
+                                        .await
+                                        .map_err(into_problem)?;
+                                    let head_seq = daimyo_store::sessions::head_log_sequence(
+                                        conn,
+                                        &session_id,
+                                    )
+                                    .await
+                                    .map_err(into_problem)?;
+                                    Some(crate::native_events::encode_cursor(
+                                        "session",
+                                        session_id.as_str(),
+                                        head_seq,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(cursor) = initial_cursor {
+                            sqlx::query(
+                                "UPDATE event_subscriptions \
+                                 SET cursor = $2, checkpoint_established = true, updated_at = now() \
+                                 WHERE id = $1",
+                            )
+                            .bind(&sub_id)
+                            .bind(&cursor)
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(into_problem)?;
                         }
-                        let initial_cursor = crate::native_events::encode_cursor(
-                            "task",
-                            task_id.as_str(),
-                            start_seq,
-                        );
-                        sqlx::query(
-                            "UPDATE event_subscriptions \
-                             SET cursor = $2, checkpoint_established = true, updated_at = now() \
-                             WHERE id = $1",
-                        )
-                        .bind(&sub_id)
-                        .bind(&initial_cursor)
-                        .execute(&mut *conn)
-                        .await
-                        .map_err(into_problem)?;
                     }
                     let _ = daimyo_store::log_wake::notify_work(conn, "observations").await;
                     event_waits::insert_with_source(

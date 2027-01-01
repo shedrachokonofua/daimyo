@@ -1627,3 +1627,360 @@ async fn controller_owned_agent_mcp_trigger_uses_own_grants_under_baseline_polic
     );
     assert_eq!(sub_after.cursor.as_deref(), Some("c1"));
 }
+
+#[tokio::test]
+async fn cooldown_stops_burst_conflict_caps_retries_drops_are_suppressed_and_approval_event_is_canonical()
+ {
+    struct Round4Launcher {
+        mode: &'static str,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl TaskLauncher for Round4Launcher {
+        async fn start_task(
+            &self,
+            _: &Principal,
+            req: CreateTaskRequest,
+        ) -> Result<TaskRef, Problem> {
+            self.calls.lock().unwrap().push(req.idempotency_key.clone());
+            if self.mode == "conflict_on_first" && req.idempotency_key.ends_with("ev-c1") {
+                return Err(Problem::new(ProblemKind::Conflict).with_detail("session is closed"));
+            }
+            Ok(TaskRef {
+                id: TaskId::generate(),
+            })
+        }
+        async fn task_state(&self, _: &TaskId) -> Result<TaskSnapshot, Problem> {
+            Err(Problem::new(ProblemKind::NotFound))
+        }
+        async fn cancel_task(&self, _: &Principal, _: &TaskId) -> Result<(), Problem> {
+            Ok(())
+        }
+        async fn start_session_turn(
+            &self,
+            _: &Principal,
+            _: SessionTurnRequest,
+        ) -> Result<SessionTurnOutcome, Problem> {
+            Ok(SessionTurnOutcome::Dropped {
+                reason: "closed".into(),
+            })
+        }
+        async fn post_swarm_trigger(
+            &self,
+            _: &Principal,
+            _: SwarmTriggerRequest,
+        ) -> Result<bool, Problem> {
+            Ok(false)
+        }
+    }
+
+    let store = setup_store().await;
+    let mut conn = store.engine_conn().await.unwrap();
+    sqlx::query(
+        "INSERT INTO orgs (org_id, spec) VALUES ('acme', '{}'::jsonb) ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO projects (org_id, name, spec) VALUES ('acme', 'core', '{}'::jsonb) ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    seed_approval(
+        &mut conn,
+        "ap-canon",
+        "acme",
+        "core",
+        "run-c1",
+        "user:alice",
+    )
+    .await;
+    let ap_row = daimyo_store::approvals::get(&mut conn, "ap-canon")
+        .await
+        .unwrap()
+        .unwrap();
+    let ev_canon = daimyo_workflow::native_events::canonical_approval_event(
+        "acme",
+        &ap_row,
+        Some("open"),
+        Some(&json!({"tool": "bash", "server": "sh"})),
+        1,
+        Utc::now(),
+    );
+    assert_eq!(ev_canon.id, "approval:ap-canon:open");
+    assert_eq!(ev_canon.data["title"], "Approve deploy");
+    assert_eq!(ev_canon.data["assignees"], json!(["user:alice"]));
+    assert_eq!(ev_canon.data["stepPath"], "s1");
+    assert_eq!(ev_canon.data["tool"], "bash");
+    assert_eq!(ev_canon.data["server"], "sh");
+
+    let org: OrgName = "acme".parse().unwrap();
+    let alice = Principal::User {
+        org,
+        id: "alice".into(),
+        groups: vec![],
+    };
+    let owner_json = serde_json::to_value(&alice).unwrap();
+    let src = json!({"kind": "nats", "subject": "daimyo.acme.ext.burst.>"});
+    let rk = event_subscriptions::compute_reader_key(
+        "acme",
+        "user:alice",
+        &src,
+        "agent_operation",
+        "incremental",
+    );
+    let now = Utc::now();
+
+    // 1. Cooldown burst (R4-3): 3 queued rows with 10m cooldown -> 1 delivered, 2 suppressed.
+    let _ = event_subscriptions::upsert(
+        &mut conn,
+        &event_subscriptions::UpsertEventSubscription {
+            id: "sub-cool",
+            org_id: "acme",
+            project: "core",
+            name: "cool",
+            owner_sub: "user:alice",
+            owner_principal: &owner_json,
+            created_by: "user:alice",
+            target_kind: "agent_operation",
+            target_ref: &json!({"agent": "worker", "operation": "op"}),
+            target_ref_key: "worker:op",
+            source: &src,
+            reader_key: &rk,
+            filter: None,
+            input_expr: None,
+            policy: Some(&json!({"cooldown": "10m"})),
+            expires_at: None,
+            next_check_at: Some(now - ChronoDuration::seconds(5)),
+            expected_revision: None,
+            bound_agent: Some("worker"),
+            bound_task_id: None,
+            max_per_owner: 100,
+            max_per_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    for id in ["ev-b1", "ev-b2", "ev-b3"] {
+        let mut ev = daimyo_types::events::CloudEvent::new(
+            "/orgs/acme/ext",
+            "burst/1",
+            "ext.burst.v1",
+            1,
+            json!({}),
+        );
+        ev.id = id.into();
+        let ev_j = serde_json::to_value(&ev).unwrap();
+        let _ = event_subscriptions::record_pending_delivery(
+            &mut conn,
+            "acme",
+            "sub-cool",
+            1,
+            "nats:daimyo.acme.ext.burst.>",
+            id,
+            now,
+            "delivered",
+            &json!({"subject": "daimyo.acme.ext.burst.1", "event": ev_j, "input": ev_j}),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 2. Dropped session turn (M-3): recorded as suppressed_policy, zero deliveries/turns.
+    let _ = event_subscriptions::upsert(
+        &mut conn,
+        &event_subscriptions::UpsertEventSubscription {
+            id: "sub-drop-sess",
+            org_id: "acme",
+            project: "core",
+            name: "drop-sess",
+            owner_sub: "user:alice",
+            owner_principal: &owner_json,
+            created_by: "user:alice",
+            target_kind: "session",
+            target_ref: &json!({"agent": "worker", "operation": "op", "session": {"key": "'k1'", "onClosed": "drop"}}),
+            target_ref_key: "sess-drop",
+            source: &src,
+            reader_key: &rk,
+            filter: None,
+            input_expr: None,
+            policy: None,
+            expires_at: None,
+            next_check_at: Some(now - ChronoDuration::seconds(5)),
+            expected_revision: None,
+            bound_agent: Some("worker"),
+            bound_task_id: None,
+            max_per_owner: 100,
+            max_per_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut ev_drop = daimyo_types::events::CloudEvent::new(
+        "/orgs/acme/ext",
+        "burst/d",
+        "ext.burst.v1",
+        1,
+        json!({}),
+    );
+    ev_drop.id = "ev-drop".into();
+    let ev_dj = serde_json::to_value(&ev_drop).unwrap();
+    let _ = event_subscriptions::record_pending_delivery(
+        &mut conn,
+        "acme",
+        "sub-drop-sess",
+        1,
+        "nats:daimyo.acme.ext.burst.>",
+        "ev-drop",
+        now,
+        "delivered",
+        &json!({"subject": "daimyo.acme.ext.burst.d", "event": ev_dj, "input": ev_dj}),
+    )
+    .await
+    .unwrap();
+
+    // 3. Conflict retry cap (R4-1): at attempts=7, one more Conflict quarantines `ev-c1` and delivers `ev-c2`.
+    let _ = event_subscriptions::upsert(
+        &mut conn,
+        &event_subscriptions::UpsertEventSubscription {
+            id: "sub-cap",
+            org_id: "acme",
+            project: "core",
+            name: "cap",
+            owner_sub: "user:alice",
+            owner_principal: &owner_json,
+            created_by: "user:alice",
+            target_kind: "agent_operation",
+            target_ref: &json!({"agent": "worker", "operation": "op"}),
+            target_ref_key: "worker:cap",
+            source: &src,
+            reader_key: &rk,
+            filter: None,
+            input_expr: None,
+            policy: None,
+            expires_at: None,
+            next_check_at: Some(now - ChronoDuration::seconds(5)),
+            expected_revision: None,
+            bound_agent: Some("worker"),
+            bound_task_id: None,
+            max_per_owner: 100,
+            max_per_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    for id in ["ev-c1", "ev-c2"] {
+        let mut ev = daimyo_types::events::CloudEvent::new(
+            "/orgs/acme/ext",
+            "burst/c",
+            "ext.burst.v1",
+            1,
+            json!({}),
+        );
+        ev.id = id.into();
+        let ev_j = serde_json::to_value(&ev).unwrap();
+        let _ = event_subscriptions::record_pending_delivery(
+            &mut conn,
+            "acme",
+            "sub-cap",
+            1,
+            "nats:daimyo.acme.ext.burst.>",
+            id,
+            now,
+            "delivered",
+            &json!({"subject": "daimyo.acme.ext.burst.c", "event": ev_j, "input": ev_j}),
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE event_subscription_deliveries SET attempts = 7 \
+         WHERE subscription_id = 'sub-cap' AND upstream_event_id = 'ev-c1'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let launcher = Arc::new(Round4Launcher {
+        mode: "conflict_on_first",
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let authorizer = Arc::new(Authorizer::new(&[]).unwrap());
+    let workflow = Arc::new(WorkflowDeps {
+        store: store.share(),
+        tasks: launcher.clone(),
+        replica_id: "test-1".into(),
+        secrets: Arc::new(StaticSecrets::default()),
+        http: default_http_client(),
+        task_issuer: None,
+    });
+    let runner = ObservationRunner::new(ObservationDeps {
+        workflow,
+        authz: Arc::new(StaticAuthz(authorizer)),
+        nats: None,
+        http: default_http_client(),
+        secrets: Arc::new(StaticSecrets::default()),
+        task_issuer: None,
+        metrics: ObservationMetrics::register(None),
+        backstop: Duration::from_secs(1),
+    });
+
+    runner.tick(now).await.unwrap();
+
+    let cool_states: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT upstream_event_id, state, disposition FROM event_subscription_deliveries \
+         WHERE subscription_id = 'sub-cool' ORDER BY upstream_event_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        cool_states,
+        vec![
+            ("ev-b1".into(), "delivered".into(), "delivered".into()),
+            (
+                "ev-b2".into(),
+                "suppressed".into(),
+                "suppressed_cooldown".into()
+            ),
+            (
+                "ev-b3".into(),
+                "suppressed".into(),
+                "suppressed_cooldown".into()
+            ),
+        ]
+    );
+
+    let (ds_state, ds_disp): (String, String) = sqlx::query_as(
+        "SELECT state, disposition FROM event_subscription_deliveries \
+         WHERE subscription_id = 'sub-drop-sess' AND upstream_event_id = 'ev-drop'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(ds_state, "suppressed");
+    assert_eq!(ds_disp, "suppressed_policy");
+    let ds_sub = event_subscriptions::get(&mut conn, "sub-drop-sess")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ds_sub.deliveries_count, 0);
+    assert_eq!(ds_sub.turns_admitted, 0);
+
+    let cap_states: Vec<(String, String)> = sqlx::query_as(
+        "SELECT upstream_event_id, state FROM event_subscription_deliveries \
+         WHERE subscription_id = 'sub-cap' ORDER BY upstream_event_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        cap_states,
+        vec![
+            ("ev-c1".into(), "failed".into()),
+            ("ev-c2".into(), "delivered".into()),
+        ]
+    );
+}

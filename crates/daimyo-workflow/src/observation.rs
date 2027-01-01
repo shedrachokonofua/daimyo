@@ -40,8 +40,8 @@ use crate::engine::WorkflowDeps;
 use crate::launcher::{CreateTaskRequest, SwarmTriggerRequest};
 use crate::mcp_event_client::{McpEventError, authorize_mcp_event, fetch_mcp_events};
 use crate::native_events::{
-    NativeEventError, approval_finding_value, authorize_native_source, head_native_cursor,
-    read_native_page, reconcile_approvals,
+    NativeEventError, approval_finding_value, authorize_native_source, canonical_approval_event,
+    head_native_cursor, read_native_page, reconcile_approvals,
 };
 use crate::view::StartWorkflow;
 
@@ -61,6 +61,9 @@ const DEFAULT_GROUP_CONCURRENCY: usize = 8;
 pub const MAX_CAUSAL_HOP: i32 = 8;
 /// Retention window for settled delivery ledger rows (days).
 const DELIVERY_RETENTION_DAYS: i64 = 30;
+/// Maximum retry attempts on a single pending delivery before quarantining it
+/// as `failed` so persistent errors (e.g. `Conflict`) never wedge a subscription (R4-1).
+const MAX_DELIVERY_ATTEMPTS: i32 = 8;
 
 /// Prometheus operational metrics for durable observations.
 #[derive(Clone)]
@@ -381,8 +384,18 @@ impl ObservationRunner {
         // Drain any crash-recovered `pending` delivery intents BEFORE reading new
         // occurrences or advancing cursors (commit-before-advance!).
         let mut tracker = InactivityTracker::from_sub(sub, &policy);
+        // Track a single `last_delivered_at` across drain + all read loops so
+        // cooldown stops bursts within a page too (R4-3).
+        let mut last_delivered_at = sub.last_delivered_at;
         if !self
-            .drain_pending_deliveries(sub, &owner, &policy, &mut tracker, now)
+            .drain_pending_deliveries(
+                sub,
+                &owner,
+                &policy,
+                &mut tracker,
+                &mut last_delivered_at,
+                now,
+            )
             .await
         {
             return;
@@ -446,7 +459,14 @@ impl ObservationRunner {
                 // NATS delivery runs in `TriggerConsumer`; advance heartbeat so expiry/inactivity run.
                 let next = next_heartbeat_time(&policy, now);
                 if !self
-                    .finalize_inactivity(sub, &owner, &policy, &mut tracker, now)
+                    .finalize_inactivity(
+                        sub,
+                        &owner,
+                        &policy,
+                        &mut tracker,
+                        &mut last_delivered_at,
+                        now,
+                    )
                     .await
                 {
                     return;
@@ -462,8 +482,16 @@ impl ObservationRunner {
                 .await;
             }
             TriggerSource::Native(native_src) => {
-                self.evaluate_native(sub, &owner, native_src, &policy, &mut tracker, now)
-                    .await;
+                self.evaluate_native(
+                    sub,
+                    &owner,
+                    native_src,
+                    &policy,
+                    &mut tracker,
+                    &mut last_delivered_at,
+                    now,
+                )
+                .await;
             }
             TriggerSource::McpEvent(mcp_src) => {
                 self.evaluate_mcp_event(
@@ -474,6 +502,7 @@ impl ObservationRunner {
                     &policy,
                     shared_mcp_cache,
                     &mut tracker,
+                    &mut last_delivered_at,
                     now,
                 )
                 .await;
@@ -487,6 +516,7 @@ impl ObservationRunner {
                     &policy,
                     shared_obs_cache,
                     &mut tracker,
+                    &mut last_delivered_at,
                     now,
                 )
                 .await;
@@ -508,6 +538,7 @@ impl ObservationRunner {
         owner: &Principal,
         policy: &HeartbeatPolicy,
         tracker: &mut InactivityTracker,
+        last_delivered_at: &mut Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> bool {
         let pending = match self.deps.workflow.store.engine_conn().await {
@@ -537,7 +568,6 @@ impl ObservationRunner {
         }
         let target_kind = SubscriptionTargetKind::parse(&sub.target_kind)
             .unwrap_or(SubscriptionTargetKind::FindingOnly);
-        let mut last_delivered_at = sub.last_delivered_at;
         for row in pending {
             let Some(payload) = row.payload.as_ref() else {
                 if let Ok(mut conn) = self.deps.workflow.store.engine_conn().await {
@@ -571,7 +601,7 @@ impl ObservationRunner {
             // Enforce unified policy gate (`hop`, self-loop, `activeHours`, `cooldown`, `check`)
             // on queued rows too (N-3 / H-4).
             let mut gated_sub = sub.clone();
-            gated_sub.last_delivered_at = last_delivered_at;
+            gated_sub.last_delivered_at = *last_delivered_at;
             match self
                 .evaluate_policy_gate(
                     &gated_sub,
@@ -602,7 +632,7 @@ impl ObservationRunner {
                     }
                     continue;
                 }
-                Err(err) if err.is_permanent() => {
+                Err(err) if err.is_permanent() || row.attempts + 1 >= MAX_DELIVERY_ATTEMPTS => {
                     if let Ok(mut conn) = self.deps.workflow.store.engine_conn().await {
                         let _ = event_subscriptions::record_delivery_attempt_error(
                             &mut conn,
@@ -653,7 +683,7 @@ impl ObservationRunner {
                 }
             }
 
-            let dispatch_result: Result<bool, DispatchError> = match target_kind {
+            let dispatch_result: Result<DispatchOutcome, DispatchError> = match target_kind {
                 SubscriptionTargetKind::FindingOnly => {
                     if let Ok(mut tx) = self.deps.workflow.store.engine_tx().await {
                         if let Err(err) =
@@ -750,7 +780,7 @@ impl ObservationRunner {
                                 warn!(error = %err, "failed committing settled machine delivery");
                                 return false;
                             }
-                            last_delivered_at = Some(now);
+                            *last_delivered_at = Some(now);
                             continue;
                         }
                         Err(err) => Err(err),
@@ -763,7 +793,44 @@ impl ObservationRunner {
             };
 
             match dispatch_result {
-                Ok(admitted_turn) => {
+                Ok(DispatchOutcome::Suppressed {
+                    disposition,
+                    reason,
+                }) => {
+                    if let Ok(mut tx) = self.deps.workflow.store.engine_tx().await {
+                        if let Err(err) = event_subscriptions::settle_delivery_suppressed(
+                            &mut tx,
+                            row.id,
+                            disposition.as_str(),
+                            &reason,
+                        )
+                        .await
+                        {
+                            warn!(error = %err, delivery = row.id, "failed to settle suppressed delivery");
+                            return false;
+                        }
+                        let _ = event_subscriptions::commit_checkpoint(
+                            &mut tx,
+                            &sub.id,
+                            sub.generation,
+                            sub.lease_token,
+                            &tracker.apply_to(CheckpointUpdate {
+                                suppressions_delta: 1,
+                                last_disposition: Some(disposition.as_str()),
+                                keep_lease: true,
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
+                        if let Err(err) = tx.commit().await {
+                            warn!(error = %err, "failed committing suppressed delivery");
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                Ok(DispatchOutcome::Delivered { admitted_turn }) => {
                     if let Ok(mut tx) = self.deps.workflow.store.engine_tx().await {
                         if let Err(err) =
                             event_subscriptions::settle_delivery_done(&mut tx, row.id, None).await
@@ -792,12 +859,12 @@ impl ObservationRunner {
                             warn!(error = %err, "failed committing settled delivery");
                             return false;
                         }
-                        last_delivered_at = Some(now);
+                        *last_delivered_at = Some(now);
                     } else {
                         return false;
                     }
                 }
-                Err(err) if err.is_permanent() => {
+                Err(err) if err.is_permanent() || row.attempts + 1 >= MAX_DELIVERY_ATTEMPTS => {
                     // Quarantine permanent `ProblemKind` failures (e.g. schema mismatch,
                     // forbidden, not found) so one bad event never blocks healthy events
                     // behind it (N-4 / H-7).
@@ -867,6 +934,7 @@ impl ObservationRunner {
         native_src: &daimyo_types::trigger_source::NativeEventSource,
         policy: &HeartbeatPolicy,
         tracker: &mut InactivityTracker,
+        last_delivered_at: &mut Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) {
         let org: OrgName = match sub.org_id.parse() {
@@ -968,12 +1036,24 @@ impl ObservationRunner {
                 )
                 .await;
                 match self
-                    .apply_approval_snapshot(sub, owner, policy, tracker, &snap, now)
+                    .apply_approval_snapshot(
+                        sub,
+                        owner,
+                        policy,
+                        tracker,
+                        last_delivered_at,
+                        &snap,
+                        now,
+                    )
                     .await
                 {
-                    Ok((d, t)) => {
+                    Ok((drained_ok, d, t)) => {
                         reconcile_deliveries += d;
                         reconcile_turns += t;
+                        if !drained_ok {
+                            // Preserve backoff/degraded state set by drain (M-4).
+                            return;
+                        }
                     }
                     Err(err) => {
                         self.mark_degraded(sub, "reconcile_commit_failed", &err, now)
@@ -1050,34 +1130,61 @@ impl ObservationRunner {
                             let ev_lag = (now - occ.event.time).num_milliseconds().max(0);
                             lag_ms = Some(lag_ms.map_or(ev_lag, |cur| cur.max(ev_lag)));
                             tracker.observe(sub, policy, &occ.event, Some(&occ.subject));
-                            // Share the exact ledger key and event ID with `apply_approval_snapshot`
-                            // so approvals opened between polls never wake twice (N-7 / H-14).
-                            let (occ_source_key, occ_event_id) = match (
+                            // Build the SAME canonical payload from the approval row that
+                            // `apply_approval_snapshot` builds so filters never mismatch and
+                            // lose wakes on the shared `approval:{id}:{state}` key (R4-2).
+                            let (occ_source_key, occ_event_id, occ_event) = match (
                                 occ.event.data.get("id").and_then(Value::as_str),
                                 occ.event.data.get("state").and_then(Value::as_str),
                             ) {
-                                (Some(aid), Some(state_str)) => (
-                                    "approval_lifecycle".to_owned(),
-                                    format!("approval:{aid}:{state_str}"),
-                                ),
-                                _ => (sub.source_key(), occ.event.id.clone()),
+                                (Some(aid), Some(state_str)) => {
+                                    let canonical =
+                                        match self.deps.workflow.store.engine_conn().await {
+                                            Ok(mut conn) => {
+                                                daimyo_store::approvals::get(&mut conn, aid)
+                                                    .await
+                                                    .ok()
+                                                    .flatten()
+                                                    .map(|row| {
+                                                        canonical_approval_event(
+                                                            &sub.org_id,
+                                                            &row,
+                                                            Some(state_str),
+                                                            Some(&occ.event.data),
+                                                            occ.sequence,
+                                                            occ.event.time,
+                                                        )
+                                                    })
+                                            }
+                                            Err(_) => None,
+                                        };
+                                    (
+                                        "approval_lifecycle".to_owned(),
+                                        format!("approval:{aid}:{state_str}"),
+                                        canonical.unwrap_or_else(|| occ.event.clone()),
+                                    )
+                                }
+                                _ => (sub.source_key(), occ.event.id.clone(), occ.event.clone()),
                             };
+                            let mut eval_sub = sub.clone();
+                            eval_sub.last_delivered_at = *last_delivered_at;
                             match self
                                 .process_occurrence(
-                                    sub,
+                                    &eval_sub,
                                     owner,
                                     policy,
                                     &occ_source_key,
                                     &occ_event_id,
-                                    occ.event.time,
+                                    occ_event.time,
                                     &occ.subject,
-                                    &occ.event,
+                                    &occ_event,
                                     None,
                                     now,
                                 )
                                 .await
                             {
                                 Ok(ProcessOutcome::Delivered { admitted_turn }) => {
+                                    *last_delivered_at = Some(now);
                                     deliveries += 1;
                                     if admitted_turn {
                                         turns += 1;
@@ -1115,7 +1222,14 @@ impl ObservationRunner {
                             "active"
                         };
                         if !self
-                            .finalize_inactivity(sub, owner, policy, tracker, now)
+                            .finalize_inactivity(
+                                sub,
+                                owner,
+                                policy,
+                                tracker,
+                                last_delivered_at,
+                                now,
+                            )
                             .await
                         {
                             return;
@@ -1165,7 +1279,7 @@ impl ObservationRunner {
                     "active"
                 };
                 if !self
-                    .finalize_inactivity(sub, owner, policy, tracker, now)
+                    .finalize_inactivity(sub, owner, policy, tracker, last_delivered_at, now)
                     .await
                 {
                     return;
@@ -1196,53 +1310,97 @@ impl ObservationRunner {
             return;
         }
 
-        // For workflow `waitEvent` subscriptions that have not established a
-        // cursor yet, check whether the target workflow run is already terminal
-        // before capturing the JetStream head cursor (N-5 / H-13).
+        // For workflow `waitEvent` subscriptions without an established cursor,
+        // capture the JetStream head cursor FIRST, THEN check whether the target
+        // workflow run is already terminal (using the real `WORKFLOW_RUN_V1` type)
+        // so completions racing the check are never missed (R4-4).
+        let mut initial_wf_cursor: Option<String> = None;
         if sub.target_kind == "wait_event"
             && !sub.checkpoint_established
             && let crate::native_events::ResolvedNativeSource::Workflow { ref run_id, .. } =
                 resolved
-            && let Ok(mut conn) = self.deps.workflow.store.engine_conn().await
-            && let Ok(Some(run_row)) = daimyo_store::workflow_runs::get(&mut conn, run_id).await
-            && run_row.state.is_terminal()
         {
-            let term_ev = CloudEvent::new(
-                format!("/orgs/{}/workflows/{run_id}", sub.org_id),
-                format!("workflows/{run_id}"),
-                "daimyo.workflow.state.v1",
-                0,
-                json!({
-                    "id": run_id,
-                    "workflow": run_row.workflow,
-                    "state": run_row.state.as_str(),
-                }),
-            );
-            let _ = self
-                .process_occurrence(
-                    sub,
-                    owner,
-                    policy,
-                    &sub.source_key(),
-                    &format!("workflow:{run_id}:{}", run_row.state.as_str()),
-                    run_row.updated_at,
-                    &format!("daimyo.{}.workflows.{run_id}", sub.org_id),
-                    &term_ev,
-                    None,
-                    now,
+            if self.deps.nats.is_some() {
+                match head_native_cursor(
+                    &self.deps.workflow.store,
+                    self.deps.nats.as_ref(),
+                    &resolved,
                 )
-                .await;
-            tracker.mark_terminal();
+                .await
+                {
+                    Ok((c, _)) => initial_wf_cursor = Some(c),
+                    Err(err) => {
+                        self.mark_degraded(sub, "checkpoint_error", &err.to_string(), now)
+                            .await;
+                        return;
+                    }
+                }
+            }
+            let run_opt = match self.deps.workflow.store.engine_conn().await {
+                Ok(mut conn) => daimyo_store::workflow_runs::get(&mut conn, run_id)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let run_row = match run_opt {
+                Ok(r) => r,
+                Err(err) => {
+                    self.mark_degraded(sub, "workflow_read_failed", &err, now)
+                        .await;
+                    return;
+                }
+            };
+            if let Some(run_row) = run_row
+                && run_row.state.is_terminal()
+            {
+                let term_ev = CloudEvent::new(
+                    format!("/orgs/{}/workflows/{run_id}", sub.org_id),
+                    format!("workflows/{run_id}"),
+                    daimyo_types::events::WORKFLOW_RUN_V1,
+                    0,
+                    json!({
+                        "id": run_id,
+                        "workflow": run_row.workflow,
+                        "state": run_row.state.as_str(),
+                    }),
+                );
+                let mut eval_sub = sub.clone();
+                eval_sub.last_delivered_at = *last_delivered_at;
+                match self
+                    .process_occurrence(
+                        &eval_sub,
+                        owner,
+                        policy,
+                        &sub.source_key(),
+                        &format!("workflow:{run_id}:{}", run_row.state.as_str()),
+                        run_row.updated_at,
+                        &format!("daimyo.{}.workflows.{run_id}", sub.org_id),
+                        &term_ev,
+                        None,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(ProcessOutcome::Delivered { .. }) => *last_delivered_at = Some(now),
+                    Ok(ProcessOutcome::Suppressed) => {}
+                    Err(err) => {
+                        self.mark_degraded(sub, "delivery_failed", &err, now).await;
+                        return;
+                    }
+                }
+                tracker.mark_terminal();
+            }
         }
 
         // Other native streams (`task.events`, `session.events`, `workflow.events`, `machine.events`).
+        let read_cursor = sub.cursor.as_deref().or(initial_wf_cursor.as_deref());
         let page = match read_native_page(
             &self.deps.workflow.store,
             self.deps.nats.as_ref(),
             &authorizer,
             owner,
             &resolved,
-            sub.cursor.as_deref(),
+            read_cursor,
             100,
         )
         .await
@@ -1264,9 +1422,11 @@ impl ObservationRunner {
             let ev_lag = (now - occ.event.time).num_milliseconds().max(0);
             lag_ms = Some(lag_ms.map_or(ev_lag, |cur| cur.max(ev_lag)));
             tracker.observe(sub, policy, &occ.event, Some(&occ.subject));
+            let mut eval_sub = sub.clone();
+            eval_sub.last_delivered_at = *last_delivered_at;
             match self
                 .process_occurrence(
-                    sub,
+                    &eval_sub,
                     owner,
                     policy,
                     &sub.source_key(),
@@ -1280,6 +1440,7 @@ impl ObservationRunner {
                 .await
             {
                 Ok(ProcessOutcome::Delivered { admitted_turn }) => {
+                    *last_delivered_at = Some(now);
                     deliveries += 1;
                     if admitted_turn {
                         turns += 1;
@@ -1303,7 +1464,7 @@ impl ObservationRunner {
             self.deps.metrics.replay_lag_seconds.set(ms / 1000);
         }
         if !self
-            .finalize_inactivity(sub, owner, policy, tracker, now)
+            .finalize_inactivity(sub, owner, policy, tracker, last_delivered_at, now)
             .await
         {
             return;
@@ -1351,6 +1512,7 @@ impl ObservationRunner {
             Result<crate::mcp_event_client::McpEventBatch, McpEventError>,
         >,
         tracker: &mut InactivityTracker,
+        last_delivered_at: &mut Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) {
         let (grants, org_openbao_path) = match self.load_authorized_grants(sub, owner).await {
@@ -1480,9 +1642,11 @@ impl ObservationRunner {
             lag_ms = Some(lag_ms.map_or(ev_lag, |cur| cur.max(ev_lag)));
             let subj = format!("mcp.{}.{}", mcp_src.grant, mcp_src.event);
             tracker.observe(sub, policy, &ev.event, Some(&subj));
+            let mut eval_sub = sub.clone();
+            eval_sub.last_delivered_at = *last_delivered_at;
             match self
                 .process_occurrence(
-                    sub,
+                    &eval_sub,
                     owner,
                     policy,
                     &sub.source_key(),
@@ -1496,6 +1660,7 @@ impl ObservationRunner {
                 .await
             {
                 Ok(ProcessOutcome::Delivered { admitted_turn }) => {
+                    *last_delivered_at = Some(now);
                     deliveries += 1;
                     if admitted_turn {
                         turns += 1;
@@ -1520,7 +1685,7 @@ impl ObservationRunner {
             self.deps.metrics.replay_lag_seconds.set(ms / 1000);
         }
         if !self
-            .finalize_inactivity(sub, owner, policy, tracker, now)
+            .finalize_inactivity(sub, owner, policy, tracker, last_delivered_at, now)
             .await
         {
             return;
@@ -1580,6 +1745,7 @@ impl ObservationRunner {
         policy: &HeartbeatPolicy,
         shared_cache: &mut Option<Result<Value, String>>,
         tracker: &mut InactivityTracker,
+        last_delivered_at: &mut Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) {
         let (grants, org_openbao_path) = match self.load_authorized_grants(sub, owner).await {
@@ -1669,9 +1835,11 @@ impl ObservationRunner {
                     let up_id = format!("{key}:opened:s{next_sample_seq}:{digest}");
                     let subj = format!("observation.{}.opened", sub.name);
                     tracker.observe(sub, policy, &ev, Some(&subj));
+                    let mut eval_sub = sub.clone();
+                    eval_sub.last_delivered_at = *last_delivered_at;
                     match self
                         .process_occurrence(
-                            sub,
+                            &eval_sub,
                             owner,
                             policy,
                             &sub.source_key(),
@@ -1685,6 +1853,7 @@ impl ObservationRunner {
                         .await
                     {
                         Ok(ProcessOutcome::Delivered { admitted_turn }) => {
+                            *last_delivered_at = Some(now);
                             deliveries += 1;
                             if admitted_turn {
                                 turns += 1;
@@ -1703,7 +1872,7 @@ impl ObservationRunner {
                 self.deps.metrics.idle_reads_total.inc();
             }
             if !self
-                .finalize_inactivity(sub, owner, policy, tracker, now)
+                .finalize_inactivity(sub, owner, policy, tracker, last_delivered_at, now)
                 .await
             {
                 return;
@@ -1782,9 +1951,11 @@ impl ObservationRunner {
             let up_id = format!("{key}:{change}:s{next_sample_seq}:{digest}");
             let subj = format!("observation.{}.{change}", sub.name);
             tracker.observe(sub, policy, &ev, Some(&subj));
+            let mut eval_sub = sub.clone();
+            eval_sub.last_delivered_at = *last_delivered_at;
             match self
                 .process_occurrence(
-                    sub,
+                    &eval_sub,
                     owner,
                     policy,
                     &sub.source_key(),
@@ -1798,6 +1969,7 @@ impl ObservationRunner {
                 .await
             {
                 Ok(ProcessOutcome::Delivered { admitted_turn }) => {
+                    *last_delivered_at = Some(now);
                     deliveries += 1;
                     if admitted_turn {
                         turns += 1;
@@ -1815,7 +1987,7 @@ impl ObservationRunner {
             self.deps.metrics.idle_reads_total.inc();
         }
         if !self
-            .finalize_inactivity(sub, owner, policy, tracker, now)
+            .finalize_inactivity(sub, owner, policy, tracker, last_delivered_at, now)
             .await
         {
             return;
@@ -1841,15 +2013,17 @@ impl ObservationRunner {
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_approval_snapshot(
         &self,
         sub: &EventSubscriptionRow,
         owner: &Principal,
         policy: &HeartbeatPolicy,
         tracker: &mut InactivityTracker,
+        last_delivered_at: &mut Option<DateTime<Utc>>,
         snap: &crate::native_events::ApprovalSnapshot,
         now: DateTime<Utc>,
-    ) -> Result<(i64, i64), String> {
+    ) -> Result<(bool, i64, i64), String> {
         let mut tx = self
             .deps
             .workflow
@@ -1861,7 +2035,7 @@ impl ObservationRunner {
             .await
             .map_err(|e| e.to_string())?
         {
-            return Ok((0, 0));
+            return Ok((true, 0, 0));
         }
         let mut seen_keys = HashSet::new();
         let mut newly_opened = Vec::new();
@@ -1887,7 +2061,7 @@ impl ObservationRunner {
             .await
             .map_err(|e| e.to_string())?;
             if let event_subscriptions::FindingUpsertOutcome::Changed(f) = outcome {
-                newly_opened.push((row.id.clone(), payload, observed_at, f.revision));
+                newly_opened.push((row.clone(), observed_at, f.revision));
             }
         }
         // Only resolve missing findings when the snapshot was COMPLETE AND the
@@ -1964,18 +2138,10 @@ impl ObservationRunner {
             .unwrap_or(SubscriptionTargetKind::FindingOnly);
         let mut enqueued_any = false;
         if target_kind != SubscriptionTargetKind::FindingOnly {
-            for (aid, payload, observed_at, rev) in newly_opened {
-                let state_str = payload["state"].as_str().unwrap_or("open");
-                let occ_id = format!("approval:{aid}:{state_str}");
-                let mut ev = CloudEvent::new(
-                    format!("/orgs/{}/approvals/{aid}", sub.org_id),
-                    format!("approvals/{aid}"),
-                    "daimyo.approval.v1",
-                    rev,
-                    payload,
-                );
-                ev.id = occ_id.clone();
-                ev.time = observed_at;
+            for (row, observed_at, rev) in newly_opened {
+                let aid = row.id.clone();
+                let ev = canonical_approval_event(&sub.org_id, &row, None, None, rev, observed_at);
+                let occ_id = ev.id.clone();
                 let ev_json = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
                 if let Some(ref filter) = sub.filter {
                     let mut scope = Scope::new().with_event(ev_json.clone());
@@ -2066,15 +2232,19 @@ impl ObservationRunner {
         tx.commit().await.map_err(|e| e.to_string())?;
 
         // Immediately drain newly enqueued pending approval wakes (safe on crash/503,
-        // enforces unified policy gate and atomic machine delivery!).
+        // enforces unified policy gate and atomic machine delivery!). Propagate
+        // `drained_ok = false` so caller never overwrites backoff with `active` (M-4).
         let mut deliveries = 0i64;
+        let mut drained_ok = true;
         if enqueued_any {
-            let _ = self
-                .drain_pending_deliveries(sub, owner, policy, tracker, now)
+            drained_ok = self
+                .drain_pending_deliveries(sub, owner, policy, tracker, last_delivered_at, now)
                 .await;
-            deliveries = 1;
+            if drained_ok {
+                deliveries = 1;
+            }
         }
-        Ok((deliveries, 0))
+        Ok((drained_ok, deliveries, 0))
     }
 
     /// Evaluates the inactivity state machine AFTER reading the current page.
@@ -2085,6 +2255,7 @@ impl ObservationRunner {
         owner: &Principal,
         policy: &HeartbeatPolicy,
         tracker: &mut InactivityTracker,
+        last_delivered_at: &mut Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> bool {
         let Some(inactivity) = &policy.inactivity else {
@@ -2179,7 +2350,7 @@ impl ObservationRunner {
                             return true;
                         }
                         Err(err) => {
-                            self.mark_degraded(sub, "inactivity_recheck_failed", &err, now)
+                            self.mark_degraded(sub, "inactivity_recheck_failed", &err.message, now)
                                 .await;
                             return false;
                         }
@@ -2199,9 +2370,11 @@ impl ObservationRunner {
                 );
                 ev.id = incident_key.clone();
                 ev.time = now;
+                let mut eval_sub = sub.clone();
+                eval_sub.last_delivered_at = *last_delivered_at;
                 match self
                     .process_occurrence(
-                        sub,
+                        &eval_sub,
                         owner,
                         policy,
                         "inactivity",
@@ -2215,6 +2388,7 @@ impl ObservationRunner {
                     .await
                 {
                     Ok(ProcessOutcome::Delivered { admitted_turn }) => {
+                        *last_delivered_at = Some(now);
                         tracker.mark_escalated(incident_key);
                         self.commit_simple_update(
                             sub,
@@ -2374,12 +2548,7 @@ impl ObservationRunner {
                         reason: "pre-admission check evaluated to false".to_owned(),
                     });
                 }
-                Err(err) => {
-                    return Err(DispatchError::new(
-                        ProblemKind::Unavailable,
-                        format!("pre-admission check failed: {err}"),
-                    ));
-                }
+                Err(err) => return Err(err),
             }
         }
         Ok(PolicyGate::Allow)
@@ -2689,7 +2858,24 @@ impl ObservationRunner {
                     .dispatch_to_target(sub, owner, target_kind, subject, event, input)
                     .await
                 {
-                    Ok(admitted_turn) => {
+                    Ok(DispatchOutcome::Suppressed {
+                        disposition,
+                        reason,
+                    }) => {
+                        if let Ok(mut settle_tx) = self.deps.workflow.store.engine_tx().await {
+                            event_subscriptions::settle_delivery_suppressed(
+                                &mut settle_tx,
+                                pending_id,
+                                disposition.as_str(),
+                                &reason,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                            settle_tx.commit().await.map_err(|e| e.to_string())?;
+                        }
+                        Ok(ProcessOutcome::Suppressed)
+                    }
+                    Ok(DispatchOutcome::Delivered { admitted_turn }) => {
                         if let Ok(mut settle_tx) = self.deps.workflow.store.engine_tx().await {
                             event_subscriptions::settle_delivery_done(
                                 &mut settle_tx,
@@ -2965,7 +3151,7 @@ impl ObservationRunner {
         _subject: &str,
         event: &CloudEvent,
         input: Value,
-    ) -> Result<bool, DispatchError> {
+    ) -> Result<DispatchOutcome, DispatchError> {
         let org: OrgName = sub
             .org_id
             .parse()
@@ -2978,7 +3164,9 @@ impl ObservationRunner {
         let trigger = TriggerInfo::new(TriggerKind::Trigger, format!("subscription:{}", sub.id));
 
         match target_kind {
-            SubscriptionTargetKind::FindingOnly => Ok(false),
+            SubscriptionTargetKind::FindingOnly => Ok(DispatchOutcome::Delivered {
+                admitted_turn: false,
+            }),
             SubscriptionTargetKind::AgentOperation => {
                 let agent: AgentName = sub.target_ref["agent"]
                     .as_str()
@@ -3023,7 +3211,9 @@ impl ObservationRunner {
                     )
                     .await
                     .map_err(DispatchError::from_problem)?;
-                Ok(true)
+                Ok(DispatchOutcome::Delivered {
+                    admitted_turn: true,
+                })
             }
             SubscriptionTargetKind::Session => {
                 let agent: AgentName = sub.target_ref["agent"]
@@ -3054,7 +3244,8 @@ impl ObservationRunner {
                 let ev_json = serde_json::to_value(event).unwrap_or(Value::Null);
                 let key = resolve_cel_string_required(&session_spec.key, &ev_json, "session.key")
                     .map_err(|m| DispatchError::new(ProblemKind::InvalidInput, m))?;
-                self.deps
+                match self
+                    .deps
                     .workflow
                     .tasks
                     .start_session_turn(
@@ -3077,8 +3268,20 @@ impl ObservationRunner {
                         },
                     )
                     .await
-                    .map_err(DispatchError::from_problem)?;
-                Ok(true)
+                    .map_err(DispatchError::from_problem)?
+                {
+                    crate::launcher::SessionTurnOutcome::Started(_) => {
+                        Ok(DispatchOutcome::Delivered {
+                            admitted_turn: true,
+                        })
+                    }
+                    crate::launcher::SessionTurnOutcome::Dropped { reason } => {
+                        Ok(DispatchOutcome::Suppressed {
+                            disposition: DeliveryDisposition::SuppressedPolicy,
+                            reason: format!("session turn dropped by policy: {reason}"),
+                        })
+                    }
+                }
             }
             SubscriptionTargetKind::Swarm => {
                 let swarm_target: SwarmTriggerTarget =
@@ -3119,7 +3322,8 @@ impl ObservationRunner {
                     })
                     .transpose()?;
                 let body = input.to_string();
-                self.deps
+                let posted = self
+                    .deps
                     .workflow
                     .tasks
                     .post_swarm_trigger(
@@ -3137,7 +3341,16 @@ impl ObservationRunner {
                     )
                     .await
                     .map_err(DispatchError::from_problem)?;
-                Ok(false)
+                if posted {
+                    Ok(DispatchOutcome::Delivered {
+                        admitted_turn: false,
+                    })
+                } else {
+                    Ok(DispatchOutcome::Suppressed {
+                        disposition: DeliveryDisposition::SuppressedPolicy,
+                        reason: "target swarm missing or closed".to_owned(),
+                    })
+                }
             }
             SubscriptionTargetKind::Workflow => {
                 let workflow = sub.target_ref["workflow"]
@@ -3196,8 +3409,17 @@ impl ObservationRunner {
                     .await
                     .map_err(DispatchError::from_problem)?
                 {
-                    crate::admission::StartTriggeredOutcome::Started(_)
-                    | crate::admission::StartTriggeredOutcome::InCooldown { .. } => Ok(false),
+                    crate::admission::StartTriggeredOutcome::Started(_) => {
+                        Ok(DispatchOutcome::Delivered {
+                            admitted_turn: false,
+                        })
+                    }
+                    crate::admission::StartTriggeredOutcome::InCooldown { .. } => {
+                        Ok(DispatchOutcome::Suppressed {
+                            disposition: DeliveryDisposition::SuppressedCooldown,
+                            reason: "workflow trigger key in cooldown".to_owned(),
+                        })
+                    }
                     crate::admission::StartTriggeredOutcome::ActiveOverlap { active_run_id } => {
                         match on_overlap.unwrap_or_default() {
                             daimyo_types::crd::TriggerOverlap::Defer
@@ -3205,7 +3427,12 @@ impl ObservationRunner {
                                 ProblemKind::Unavailable,
                                 format!("workflow run {active_run_id} overlaps trigger key"),
                             )),
-                            _ => Ok(false),
+                            _ => Ok(DispatchOutcome::Suppressed {
+                                disposition: DeliveryDisposition::SuppressedPolicy,
+                                reason: format!(
+                                    "workflow run {active_run_id} overlaps trigger key"
+                                ),
+                            }),
                         }
                     }
                 }
@@ -3222,7 +3449,9 @@ impl ObservationRunner {
                     .on_typed_event_wait(&org, wait_id, event)
                     .await
                     .map_err(DispatchError::from_problem)?;
-                Ok(false)
+                Ok(DispatchOutcome::Delivered {
+                    admitted_turn: false,
+                })
             }
             SubscriptionTargetKind::SessionMachine | SubscriptionTargetKind::SwarmMachine => {
                 Err(DispatchError::new(
@@ -3240,7 +3469,7 @@ impl ObservationRunner {
         org_openbao_path: &str,
         check: &daimyo_types::trigger_source::PreAdmissionCheck,
         event: &Value,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, DispatchError> {
         let timeout = check
             .timeout
             .map(|d| d.to_std())
@@ -3265,12 +3494,21 @@ impl ObservationRunner {
             &format!("subscription.{}.check", sub.name),
         )
         .await
-        .map_err(|e| e.to_string())?;
-        let expr = Expr::compile(&check.predicate).map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            daimyo_types::machine::CallFailure::Refused(msg) => {
+                DispatchError::new(ProblemKind::PolicyDenied, msg)
+            }
+            daimyo_types::machine::CallFailure::Retryable(msg)
+            | daimyo_types::machine::CallFailure::Ambiguous(msg) => {
+                DispatchError::new(ProblemKind::Unavailable, msg)
+            }
+        })?;
+        let expr = Expr::compile(&check.predicate)
+            .map_err(|e| DispatchError::new(ProblemKind::InvalidInput, e.to_string()))?;
         let mut scope = Scope::new().with_event(event.clone());
         scope.add("result", result);
         expr.eval_bool(&scope, "heartbeat.check.predicate")
-            .map_err(|e| e.to_string())
+            .map_err(|e| DispatchError::new(ProblemKind::InvalidInput, e.to_string()))
     }
 
     async fn load_org_openbao_path(&self, org_id: &str) -> Result<String, String> {
@@ -3659,6 +3897,16 @@ impl DispatchError {
                 | ProblemKind::Unauthenticated
         )
     }
+}
+
+enum DispatchOutcome {
+    Delivered {
+        admitted_turn: bool,
+    },
+    Suppressed {
+        disposition: DeliveryDisposition,
+        reason: String,
+    },
 }
 
 enum PolicyGate {
