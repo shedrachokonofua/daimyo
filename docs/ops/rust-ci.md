@@ -77,6 +77,11 @@ protected refs, tags and explicit branch pipelines all use full tests.
 Set `DAIMYO_FULL_TESTS=1` to force them. The workspace and engine jobs
 partition that selection. A binaries-only pipeline has one combined job.
 
+When `main` is red, a selected merge request run can pass while a skipped
+package still fails on `main`. A repair for a red `main` must have a full
+run before merge. Check `python3 scripts/ci_rust.py plan`: it shows
+`"packages": null` for a full run.
+
 The workspace and engine jobs end their script output with
 `== Rust test recap ==`, on success and on failure. A log reader that only
 shows the end of a long job log still shows it.
