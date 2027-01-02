@@ -439,15 +439,14 @@ impl JobReporter {
             .map(|(key, report)| (key.clone(), report.clone()))
             .collect();
         for (key, report) in reports {
-            let sent = match (
-                report.consumed_by.as_ref(),
-                report.job.delivery_error.as_ref(),
-            ) {
-                (Some(_), Some(error)) => Err(error.clone()),
-                _ => self.send_report(&report).await,
+            let sent = match report.job.delivery_error.as_ref() {
+                Some(error) => Err(error.clone()),
+                None => self.send_report(&report).await,
             };
             if let Err(error) = sent {
-                if report.consumed_by.is_some() && error.starts_with("job report refused: 409") {
+                let refused_receipt =
+                    report.consumed_by.is_some() && error.starts_with("job report refused: 409");
+                if refused_receipt || is_closed_session_refusal(&error) {
                     // A released/reassigned claim must not be stolen by a
                     // stale receipt. Retain the refusal for inspection, but
                     // do not keep retrying a definitive engine decision.
@@ -523,6 +522,10 @@ impl JobReporter {
     }
 }
 
+fn is_closed_session_refusal(error: &str) -> bool {
+    error.starts_with("job report refused: 409") && error.contains(" is closed")
+}
+
 impl JobReporter {
     async fn publish(
         &self,
@@ -530,10 +533,25 @@ impl JobReporter {
         task: &str,
         turn: u32,
     ) -> Result<Option<String>, String> {
+        let signature = format!(
+            "{}:{:?}:{}",
+            job_state(snapshot.state).as_str(),
+            snapshot.exit_code,
+            snapshot.output_cursor
+        );
+        let native_id = snapshot.native_id.clone();
         let Some(report) = self.report(snapshot, task, turn).await? else {
             return Ok(None);
         };
-        self.send_report(&report).await.map(Some)
+        match self.send_report(&report).await {
+            Ok(id) => Ok(Some(id)),
+            Err(error) if is_closed_session_refusal(&error) => {
+                self.seen.lock().await.insert(native_id, signature);
+                tracing::warn!(%error, event_id = %report.event_id, "dropping background job snapshot for closed session");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn report(
@@ -3757,6 +3775,33 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn closed_session_snapshot_is_archived_without_retrying() {
+        let (reporter, reports, server) = reporter_fixture().await;
+        let mut report = report_fixture("closed-snap");
+        report.consumed_by = None;
+        report.job.delivery_error = Some(
+            "job report refused: 409 Conflict {\"detail\":\"session s1 is closed\"}".to_owned(),
+        );
+        reporter
+            .enqueue("snapshot:closed-snap".to_owned(), report.clone())
+            .await
+            .unwrap();
+        reporter.flush().await;
+        assert!(reporter.pending.lock().await.is_empty());
+        assert!(reports.lock().await.is_empty());
+        let rejected: std::collections::BTreeMap<String, daimyo_types::jobs::JobReport> =
+            serde_json::from_slice(
+                &std::fs::read(reporter.spool.with_extension("rejected.json")).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rejected["snapshot:closed-snap"], report);
+        reporter.flush().await;
+        assert!(reports.lock().await.is_empty());
+        server.abort();
+        std::fs::remove_dir_all(reporter.spool.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
