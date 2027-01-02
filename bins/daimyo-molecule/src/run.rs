@@ -2162,23 +2162,6 @@ fn stage_input_json(work: &Path, input: &Value) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Validates a structured operation's final answer against its declared JSON
-/// Schema using the same JSON extraction rules as `molecule::react::check_answer`.
-fn validate_structured_answer(answer: &str, schema: &Value) -> Result<Value, String> {
-    let instance = crate::harness::extract_answer_json(answer)?;
-    let validator =
-        jsonschema::validator_for(schema).map_err(|error| format!("invalid schema: {error}"))?;
-    let errors: Vec<String> = validator
-        .iter_errors(&instance)
-        .map(|error| format!("{}: {error}", error.instance_path()))
-        .collect();
-    if errors.is_empty() {
-        Ok(instance)
-    } else {
-        Err(errors.join("\n"))
-    }
-}
-
 /// Ensures a forwarded A2A `AgentEvent` serializes comfortably below `max_bytes`
 /// (384 KiB supervisor limit). When oversized, spools the full payload beneath
 /// `work/.daimyo/outputs/` using `cap-primitives` and replaces oversized fields
@@ -2348,6 +2331,7 @@ struct TimedModel {
     inner: Arc<dyn molecule_host::hooks::ModelProvider>,
     started: Instant,
     first_call: Arc<std::sync::OnceLock<Duration>>,
+    primary_calls: Arc<std::sync::atomic::AtomicU32>,
     admission: Arc<DeliveryAdmission>,
 }
 
@@ -2401,6 +2385,10 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
         request: molecule_host::hooks::ChatRequest,
     ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
         let _ = self.first_call.set(self.started.elapsed());
+        if self.role == "primary" {
+            self.primary_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let span = tracing::info_span!(
             "model_call",
             molecule.model.role = self.role,
@@ -2852,6 +2840,7 @@ impl Turn {
         let (artifact_tx, mut artifact_rx) = mpsc::unbounded_channel::<UploadedArtifact>();
         let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel();
         let first_call = Arc::new(std::sync::OnceLock::new());
+        let primary_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let memory_bytes = daimyo_types::quantity::value(&run.spec.resources.memory)
             .map(|bytes| bytes as usize)
             .unwrap_or(2 << 30);
@@ -3089,6 +3078,7 @@ impl Turn {
                 inner: Arc::new(inner),
                 started,
                 first_call: first_call.clone(),
+                primary_calls: primary_calls.clone(),
                 admission: admission.clone(),
             })
         };
@@ -3330,11 +3320,46 @@ impl Turn {
         }
         // `agent_ready_ms`: message to the agent's first model request, i.e.
         // instance start plus the agent's own setup (SPEC-0003 §12).
-        tracing::info!(workload = %run.workload, task_id = %message.task.id,
+        let exit_status = match &outcome {
+            Ok(out) => match out.status {
+                Status::Completed => "completed",
+                Status::Stuck => "stuck",
+                Status::MaxTurns => "max_turns",
+                Status::Deadline => "deadline",
+                Status::Canceled => "canceled",
+                Status::Failed => "failed",
+            },
+            Err(_) if *cancel.borrow() => "canceled",
+            Err(_) => "runner_error",
+        };
+        let primary_model_calls = primary_calls.load(std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            workload = %run.workload,
+            task_id = %message.task.id,
             a2a_task_id = %self.task_id,
+            operation = %operation.name,
+            exit_status,
+            max_turns = ?effective.max_turns,
+            child_max_turns = ?effective.child_max_turns,
+            primary_model_calls,
             agent_ready_ms = first_call.get().map(|elapsed: &Duration| elapsed.as_millis() as u64),
             first_event_ms = first_event.map(|elapsed| elapsed.as_millis() as u64),
-            total_ms = started.elapsed().as_millis() as u64, "turn ended");
+            total_ms = started.elapsed().as_millis() as u64,
+            "turn ended"
+        );
+        if matches!(exit_status, "max_turns" | "deadline") {
+            tracing::warn!(
+                workload = %run.workload,
+                task_id = %message.task.id,
+                a2a_task_id = %self.task_id,
+                operation = %operation.name,
+                exit_status,
+                max_turns = ?effective.max_turns,
+                child_max_turns = ?effective.child_max_turns,
+                primary_model_calls,
+                "turn stopped by execution limit"
+            );
+        }
 
         let terminal = match outcome {
             Ok(outcome) => {
@@ -3534,22 +3559,12 @@ impl Turn {
     }
 }
 
-/// Settles `Status::MaxTurns`: for schema-declared structured operations ONLY,
-/// accepts a non-empty wrap-up answer that strictly validates against
-/// `operation.output_schema`, settling as `Terminal::Completed` with
-/// `limit: "max_turns"`. Unstructured operations and invalid answers remain
-/// `Terminal::Limit`.
-fn settle_max_turns(operation: &crate::harness::Operation, answer: String) -> Terminal {
-    if operation.structured
-        && let Some(schema) = operation.output_schema.as_ref()
-        && !answer.trim().is_empty()
-        && let Ok(parsed) = validate_structured_answer(&answer, schema)
-    {
-        return Terminal::Completed(json!({
-            "result": parsed,
-            "limit": "max_turns",
-        }));
-    }
+/// Settles `Status::MaxTurns`: always returns `Terminal::Limit` preserving the
+/// wrap-up text as `partial`. Exhausted runs must never masquerade as
+/// `Terminal::Completed`, even when wrap-up text happens to match
+/// `operation.output_schema`. Genuine answers produced on the final allowed
+/// turn already settle with `Status::Completed` in Molecule.
+fn settle_max_turns(_operation: &crate::harness::Operation, answer: String) -> Terminal {
     limit_result(Status::MaxTurns, answer)
 }
 
@@ -4012,6 +4027,7 @@ mod tests {
             inner: Arc::new(AdmissionProvider { accept: false }),
             started: Instant::now(),
             first_call: Arc::new(std::sync::OnceLock::new()),
+            primary_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             admission: admission.clone(),
         };
         assert!(model.complete(request()).await.is_err());
@@ -4808,7 +4824,7 @@ mod tests {
     }
 
     #[test]
-    fn settle_max_turns_accepts_only_schema_declared_valid_answers() {
+    fn settle_max_turns_always_returns_limit_and_preserves_partial_answer() {
         let schema = json!({
             "type": "object",
             "properties": { "ok": { "type": "boolean" } },
@@ -4830,36 +4846,26 @@ mod tests {
             harness: None,
         };
 
-        // 1. Structured + schema + valid plain JSON -> Completed with limit: "max_turns".
-        match settle_max_turns(&structured_op, r#"{"ok": true}"#.to_owned()) {
-            Terminal::Completed(val) => {
-                assert_eq!(val["result"], json!({"ok": true}));
-                assert_eq!(val["limit"], json!("max_turns"));
-            }
-            _ => panic!("valid structured MaxTurns answer must settle Completed"),
-        }
-
-        // 2. Structured + schema + valid fenced JSON -> Completed with parsed object.
-        match settle_max_turns(&structured_op, "```json\n{\"ok\": false}\n```".to_owned()) {
-            Terminal::Completed(val) => {
-                assert_eq!(val["result"], json!({"ok": false}));
-                assert_eq!(val["limit"], json!("max_turns"));
-            }
-            _ => panic!("valid fenced structured MaxTurns answer must settle Completed"),
-        }
-
-        // 3. Structured + schema + invalid JSON / schema violation -> Limit.
-        for bad in ["not json", r#"{"ok": "nope"}"#, r#"{"extra": 1}"#, "   "] {
-            match settle_max_turns(&structured_op, bad.to_owned()) {
+        // Even schema-valid plain or fenced JSON produced on exhaustion must
+        // settle as Limit so no gate can mistake truncated work for success.
+        for answer in [
+            r#"{"ok": true}"#,
+            "```json\n{\"ok\": false}\n```",
+            "not json",
+            r#"{"ok": "nope"}"#,
+            r#"{"extra": 1}"#,
+            "   ",
+        ] {
+            match settle_max_turns(&structured_op, answer.to_owned()) {
                 Terminal::Limit { reason, partial } => {
                     assert_eq!(reason, "max_turns");
-                    assert_eq!(partial, bad);
+                    assert_eq!(partial, answer);
                 }
-                _ => panic!("invalid structured answer `{bad}` must remain Limit"),
+                _ => panic!("exhausted structured answer `{answer}` must remain Limit"),
             }
         }
 
-        // 4. Unstructured operation -> always Limit even with non-empty text or JSON.
+        // Unstructured operations also remain Limit with partial preserved.
         match settle_max_turns(&unstructured_op, "partial draft".to_owned()) {
             Terminal::Limit { reason, partial } => {
                 assert_eq!(reason, "max_turns");
