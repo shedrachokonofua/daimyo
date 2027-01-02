@@ -270,8 +270,6 @@ impl Places {
             .collect();
         let rules = Rules {
             capacity: 1,
-            extra: 0,
-            extra_for: &[],
             overdue: 9,
         };
         for i in places(&rules, &running, &BTreeMap::new(), &waiting) {
@@ -705,9 +703,7 @@ impl Model for Urgent {
                     age: 0,
                 }));
                 let rules = Rules {
-                    capacity: usize::from(s.paused != Pause::Now),
-                    extra: 1,
-                    extra_for: &[1, 2],
+                    capacity: usize::from(s.paused != Pause::Now) * 2,
                     overdue: 10,
                 };
                 for i in places(&rules, &running, &BTreeMap::new(), &waiting) {
@@ -913,8 +909,6 @@ impl Model for Turns {
             .collect();
         let rules = Rules {
             capacity: 1,
-            extra: 0,
-            extra_for: &[],
             overdue: 1,
         };
         n.runs = places(&rules, &[], &last, &waiting)

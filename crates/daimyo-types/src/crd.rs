@@ -451,19 +451,22 @@ pub struct OrgSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaseGroup {
-    /// Places anyone may take. At `0` the group is paused and nothing new starts, by `overflow` neither.
+    /// Places anyone matching this group may take. At `0` the group is paused and nothing new starts.
     pub capacity: u32,
     /// The projects that may use it.
     pub projects: Vec<String>,
+    /// Turn agents matched by this group. Empty matches any agent in `projects` (catch-all).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    /// Turn operations matched by this group. Empty matches any operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<String>,
     /// Turn operations served first within the shared capacity, after overdue work.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preferred_operations: Vec<String>,
     /// What takes and ends a place.
     #[serde(default, skip_serializing_if = "LeaseLifetime::is_explicit")]
     pub lifetime: LeaseLifetime,
-    /// Places on top of `capacity` for some priorities. Absent: none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overflow: Option<LeaseOverflow>,
     /// Who has waited this long goes next, whatever its priority; `1d` when
     /// absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -479,8 +482,8 @@ pub enum LeaseLifetime {
     /// An app asks for it and gives it back. It counts until then.
     #[default]
     Explicit,
-    /// Every agent turn of the group's projects takes one before it starts,
-    /// without asking, and gives it back when it ends. Nobody else may.
+    /// Every matching agent turn of the group's projects takes one before it
+    /// starts, without asking, and gives it back when it ends. Nobody else may.
     Turn,
 }
 
@@ -490,25 +493,12 @@ impl LeaseLifetime {
     }
 }
 
-/// The places of a [`LeaseGroup`] beyond its capacity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct LeaseOverflow {
-    /// How many, on top of the group's own capacity.
-    pub capacity: u32,
-    /// The priorities (1 goes first, 5 last) that may take one. Who is overdue
-    /// may too.
-    pub priorities: Vec<i16>,
-}
-
 impl LeaseGroup {
     /// What decides who is next.
-    pub fn rules(&self) -> daimyo_kernel::lease::Rules<'_> {
+    pub fn rules(&self) -> daimyo_kernel::lease::Rules {
         let places = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
         daimyo_kernel::lease::Rules {
             capacity: places(self.capacity),
-            extra: self.overflow.as_ref().map_or(0, |o| places(o.capacity)),
-            extra_for: self.overflow.as_ref().map_or(&[], |o| &o.priorities),
             overdue: self.overdue_after.map_or(24 * 60 * 60, |d| {
                 i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
             }),
@@ -517,22 +507,29 @@ impl LeaseGroup {
 }
 
 /// Why `Org.spec.leaseGroups` cannot be applied as written: a group name that
-/// is not a DNS label, a priority out of range, or a project whose turns two groups would limit.
+/// is not a DNS label, invalid turn-only selectors, or two turn groups claiming
+/// the exact same `(project, agent, operation)` scope.
 pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut limited: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut limited: BTreeMap<(&str, Option<&str>, Option<&str>), &str> = BTreeMap::new();
     for (name, group) in groups {
         if name.parse::<crate::ids::ProjectName>().is_err() {
             problems.push(format!("leaseGroups.{name}: the name is not a DNS label"));
         }
-        if group
-            .overflow
-            .iter()
-            .flat_map(|o| &o.priorities)
-            .any(|p| !(1..=5).contains(p))
+        if !group.agents.is_empty()
+            && (group.lifetime != LeaseLifetime::Turn
+                || group.agents.iter().any(|a| a.trim().is_empty()))
         {
             problems.push(format!(
-                "leaseGroups.{name}: overflow.priorities go from 1 to 5"
+                "leaseGroups.{name}: agents require turn lifetime and nonempty names"
+            ));
+        }
+        if !group.operations.is_empty()
+            && (group.lifetime != LeaseLifetime::Turn
+                || group.operations.iter().any(|op| op.trim().is_empty()))
+        {
+            problems.push(format!(
+                "leaseGroups.{name}: operations require turn lifetime and nonempty names"
             ));
         }
         if !group.preferred_operations.is_empty()
@@ -546,15 +543,29 @@ pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<Strin
                 "leaseGroups.{name}: preferredOperations require turn lifetime and nonempty names"
             ));
         }
-        for project in group
-            .projects
-            .iter()
-            .filter(|_| group.lifetime == LeaseLifetime::Turn)
-        {
-            if let Some(other) = limited.insert(project, name) {
-                problems.push(format!(
-                    "leaseGroups.{name}: the turns of project {project} are already in {other}"
-                ));
+        if group.lifetime == LeaseLifetime::Turn {
+            let agents: Vec<Option<&str>> = if group.agents.is_empty() {
+                vec![None]
+            } else {
+                group.agents.iter().map(|a| Some(a.as_str())).collect()
+            };
+            let ops: Vec<Option<&str>> = if group.operations.is_empty() {
+                vec![None]
+            } else {
+                group.operations.iter().map(|o| Some(o.as_str())).collect()
+            };
+            for project in &group.projects {
+                for &agent in &agents {
+                    for &op in &ops {
+                        if let Some(other) = limited.insert((project, agent, op), name) {
+                            problems.push(format!(
+                                "leaseGroups.{name}: the turns of project {project} (agent={}, operation={}) are already in {other}",
+                                agent.unwrap_or("*"),
+                                op.unwrap_or("*"),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -7033,5 +7044,39 @@ spec:
         }))
         .unwrap();
         assert!(reserved.validate().is_err());
+    }
+
+    #[test]
+    fn validate_lease_groups_allows_scoped_turn_pools_and_rejects_ambiguity() {
+        let valid: BTreeMap<String, LeaseGroup> = serde_json::from_value(json!({
+            "cicada-triage": {"capacity": 3, "projects": ["cicada"]},
+            "cicada-stateless": {
+                "capacity": 6,
+                "projects": ["cicada"],
+                "agents": ["reviewer", "reviewer-agy", "lead"],
+                "lifetime": "turn",
+                "preferredOperations": ["audit-release"]
+            },
+            "cicada-agents": {
+                "capacity": 8,
+                "projects": ["cicada"],
+                "lifetime": "turn"
+            }
+        }))
+        .unwrap();
+        assert!(validate_lease_groups(&valid).is_empty(), "{valid:?}");
+
+        let dup_agent: BTreeMap<String, LeaseGroup> = serde_json::from_value(json!({
+            "pool-a": {"capacity": 2, "projects": ["cicada"], "agents": ["reviewer"], "lifetime": "turn"},
+            "pool-b": {"capacity": 2, "projects": ["cicada"], "agents": ["reviewer"], "lifetime": "turn"}
+        }))
+        .unwrap();
+        assert!(!validate_lease_groups(&dup_agent).is_empty());
+
+        let bad_explicit: BTreeMap<String, LeaseGroup> = serde_json::from_value(json!({
+            "pool-a": {"capacity": 2, "projects": ["cicada"], "agents": ["reviewer"]}
+        }))
+        .unwrap();
+        assert!(!validate_lease_groups(&bad_explicit).is_empty());
     }
 }

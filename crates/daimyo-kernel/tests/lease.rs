@@ -184,20 +184,14 @@ fn last() -> impl Strategy<Value = BTreeMap<&'static str, i64>> {
 prop_compose! {
     fn rules()(
         capacity in 0usize..5,
-        extra in 0usize..3,
-        extra_for in prop_oneof![Just(&[][..]), Just(&[1][..]), Just(&[1, 2][..])],
-    ) -> Rules<'static> {
-        Rules { capacity, extra, extra_for, overdue: 10 }
+    ) -> Rules {
+        Rules { capacity, overdue: 10 }
     }
 }
 
-fn may_take_extra(rules: &Rules<'_>, w: &Waiter<'_>) -> bool {
-    rules.capacity > 0 && (w.waited >= rules.overdue || rules.extra_for.contains(&w.priority))
-}
-
 proptest! {
-    /// INV-LEASE-6, 8: no waiter gets two places, no grant passes what its
-    /// work may use, and whoever may start does.
+    /// INV-LEASE-6, 8: no waiter gets two places, no grant passes capacity,
+    /// and whoever may start does.
     #[test]
     fn places_fill_the_group_exactly(
         rules in rules(),
@@ -211,15 +205,13 @@ proptest! {
         once.sort_unstable();
         once.dedup();
         prop_assert_eq!(once.len(), granted.len());
-        for (n, i) in granted.iter().enumerate() {
+        for (n, _) in granted.iter().enumerate() {
             let used = running.len() + n;
-            let extra = may_take_extra(&rules, &waiting[*i]);
-            prop_assert!(used < rules.capacity || (extra && used < rules.capacity + rules.extra));
+            prop_assert!(used < rules.capacity);
         }
         let used = running.len() + granted.len();
-        for (_, w) in waiting.iter().enumerate().filter(|(i, _)| !granted.contains(i)) {
-            let extra = if may_take_extra(&rules, w) { rules.extra } else { 0 };
-            prop_assert!(used >= rules.capacity + extra);
+        if waiting.len() > granted.len() {
+            prop_assert!(used >= rules.capacity);
         }
     }
 
@@ -233,7 +225,7 @@ proptest! {
         waiting in waiters(),
     ) {
         let running: Vec<&str> = running.into_iter().map(|k| KEYS[k]).collect();
-        let rules = Rules { capacity: running.len() + 1, extra: 0, extra_for: &[], overdue: 10 };
+        let rules = Rules { capacity: running.len() + 1, overdue: 10 };
         if let [first] = places(&rules, &running, &last, &waiting)[..] {
             let held = |w: &Waiter<'_>| running.iter().filter(|k| **k == w.key).count();
             let chosen = &waiting[first];
@@ -386,8 +378,6 @@ fn promotion_is_fifo_and_consistent_exhaustively() {
 fn explicit_order_cannot_fake_or_suppress_wait_time() {
     let rules = Rules {
         capacity: 5,
-        extra: 0,
-        extra_for: &[],
         overdue: 10,
     };
     let ordered = |priority, key, order_key, waited| Waiter {
@@ -406,17 +396,20 @@ fn explicit_order_cannot_fake_or_suppress_wait_time() {
     ];
     let last = BTreeMap::from([("old", 42)]);
     assert_eq!(places(&rules, &["old"], &last, &waiting), [1, 0, 3, 2]);
-    let full = Rules {
-        capacity: 1,
-        extra: 1,
+    let one_slot = Rules {
+        capacity: 2,
         ..rules
     };
-    assert_eq!(places(&full, &["old"], &last, &waiting), [1]);
-    assert!(places(&full, &["old"], &last, &waiting[2..]).is_empty());
+    assert_eq!(places(&one_slot, &["old"], &last, &waiting), [1]);
+    let full = Rules {
+        capacity: 1,
+        ..rules
+    };
+    assert!(places(&full, &["old"], &last, &waiting).is_empty());
     // Existing unkeyed work retains overdue protection in a mixed group.
     let mut mixed = waiting;
     mixed[1].order_key = None;
-    assert_eq!(places(&full, &["old"], &last, &mixed), [1]);
+    assert_eq!(places(&one_slot, &["old"], &last, &mixed), [1]);
 }
 
 proptest! {
@@ -429,7 +422,7 @@ proptest! {
             w.order_key = Some(w.key);
             w.waited %= 10;
         }
-        let rules = Rules { capacity: 10, extra: 0, extra_for: &[], overdue: 10 };
+        let rules = Rules { capacity: 10, overdue: 10 };
         let key = |i: usize| (waiting[i].priority, waiting[i].order_key);
         let mut expected: Vec<_> = (0..waiting.len()).map(key).collect();
         expected.sort_unstable();
@@ -442,8 +435,6 @@ proptest! {
 fn preference_orders_but_never_reserves_places() {
     let rules = Rules {
         capacity: 10,
-        extra: 0,
-        extra_for: &[],
         overdue: 10,
     };
     let start = Waiter {
@@ -495,8 +486,6 @@ fn preference_orders_but_never_reserves_places() {
 fn explicit_order_key_sorts_ahead_of_missing_order_key() {
     let rules = Rules {
         capacity: 10,
-        extra: 0,
-        extra_for: &[],
         overdue: 24 * 60 * 60,
     };
     let waiter = |preferred, priority, key, order_key, waited| Waiter {

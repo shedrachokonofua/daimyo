@@ -88,7 +88,7 @@ pub struct PutPlace {
     #[serde(default)]
     pub wake: Option<Wake>,
     /// Resumes a resting place in this group through the queue (respecting
-    /// `capacity + overflow` and priority order), or registers an untracked
+    /// `capacity` and priority order), or registers an untracked
     /// open swarm (`registered`).
     #[serde(default)]
     pub continuing: bool,

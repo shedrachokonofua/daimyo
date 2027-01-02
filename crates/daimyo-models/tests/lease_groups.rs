@@ -130,8 +130,6 @@ impl Groups {
             .collect();
         let rules = Rules {
             capacity: n.size.into(),
-            extra: 0,
-            extra_for: &[],
             overdue: OVERDUE.into(),
         };
         for i in places(&rules, &running, &BTreeMap::new(), &waiting) {

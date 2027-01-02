@@ -82,7 +82,7 @@ pub struct PutPlaceDoc {
     /// Whom to signal when the place is granted.
     pub wake: Option<WakeDoc>,
     /// Resumes a place resting in this group through the queue (respecting
-    /// `capacity + overflow` and priority order), or registers an untracked
+    /// `capacity` and priority order), or registers an untracked
     /// open swarm (`registered`).
     pub continuing: Option<bool>,
 }
@@ -136,16 +136,6 @@ pub struct PlaceDoc {
     pub reason: Option<String>,
 }
 
-/// Places on top of a group's capacity.
-#[derive(utoipa::ToSchema)]
-#[allow(dead_code)]
-pub struct LeaseOverflowDoc {
-    /// How many.
-    pub capacity: u32,
-    /// The priorities that may take one.
-    pub priorities: Vec<i16>,
-}
-
 /// One lease group with everyone in it.
 #[derive(utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -155,13 +145,17 @@ pub struct LeaseGroupDoc {
     pub name: String,
     /// Whether the Org still has it. If not, it limits nothing.
     pub configured: bool,
-    /// Places anyone may take.
+    /// Places anyone matching this group may take.
     pub capacity: u32,
-    /// Places on top of that for some priorities.
-    pub overflow: Option<LeaseOverflowDoc>,
     /// The projects that may use it.
     pub projects: Vec<String>,
-    /// `turn`: every agent turn takes one. Absent: an app asks.
+    /// Turn agents matched by this group. Empty matches any agent in `projects`.
+    pub agents: Vec<String>,
+    /// Turn operations matched by this group. Empty matches any operation.
+    pub operations: Vec<String>,
+    /// Turn operations served first within the shared capacity, after overdue work.
+    pub preferred_operations: Vec<String>,
+    /// `turn`: every matching agent turn takes one. Absent: an app asks.
     pub lifetime: Option<String>,
     /// Who has waited this long goes next; a day when absent.
     pub overdue_after: Option<String>,

@@ -201,14 +201,9 @@ pub const DEFAULT_PRIORITY: i16 = 3;
 /// The rules of a lease group: the Org's settings, and nothing of who holds
 /// or waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Rules<'a> {
-    /// Places anyone may take; at 0 the group is paused, extra places and all.
+pub struct Rules {
+    /// Places anyone may take; at 0 the group is paused and nothing new starts.
     pub capacity: usize,
-    /// Places on top of `capacity`, for the priorities in `extra_for` and for
-    /// who is overdue.
-    pub extra: usize,
-    /// The priorities that may take an extra place.
-    pub extra_for: &'a [i16],
     /// Seconds after which a waiter goes before any that is not overdue.
     pub overdue: i64,
 }
@@ -234,7 +229,7 @@ pub struct Waiter<'a> {
 
 impl Waiter<'_> {
     /// Only elapsed queue time counts, never the caller-provided ordering key.
-    fn overdue(&self, rules: &Rules<'_>) -> bool {
+    fn overdue(&self, rules: &Rules) -> bool {
         self.waited >= rules.overdue
     }
 }
@@ -254,15 +249,13 @@ impl Waiter<'_> {
 ///
 /// Postconditions:
 /// - a group of capacity 0 gives no place to anyone, overdue or not;
-/// - the places in use never exceed `capacity + extra` by a grant, nor
-///   `capacity` by one for work that may not take an extra place
-///   (`INV-LEASE-8`);
+/// - the places in use never exceed `capacity` by a grant (`INV-LEASE-8`);
 /// - no other waiter that may start is left waiting, whoever is before it
 ///   (`INV-LEASE-6`);
 /// - an overdue waiter is passed over only for one that waited longer
 ///   (`INV-LEASE-9`).
 pub fn places<'a>(
-    rules: &Rules<'_>,
+    rules: &Rules,
     running: &[&'a str],
     last: &BTreeMap<&'a str, i64>,
     waiting: &[Waiter<'a>],
@@ -280,29 +273,22 @@ pub fn places<'a>(
     let mut granted: Vec<usize> = Vec::new();
     loop {
         let used = running.len() + granted.len();
-        let next = left
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(_, i)| {
-                let w = &waiting[i];
-                let extra = w.overdue(rules) || rules.extra_for.contains(&w.priority);
-                used < rules.capacity
-                    || (extra && used < rules.capacity.saturating_add(rules.extra))
-            })
-            .min_by_key(|&(_, i)| {
-                let w = &waiting[i];
-                let held = holders.get(w.key).copied().unwrap_or(0);
-                let in_turn = (!w.overdue(rules)).then_some((
-                    !w.preferred,
-                    w.priority,
-                    (w.order_key.is_none(), w.order_key),
-                    held,
-                    last.get(w.key).copied(),
-                    Reverse(w.age),
-                ));
-                (in_turn, Reverse(w.waited), i)
-            });
+        if used >= rules.capacity {
+            break;
+        }
+        let next = left.iter().copied().enumerate().min_by_key(|&(_, i)| {
+            let w = &waiting[i];
+            let held = holders.get(w.key).copied().unwrap_or(0);
+            let in_turn = (!w.overdue(rules)).then_some((
+                !w.preferred,
+                w.priority,
+                (w.order_key.is_none(), w.order_key),
+                held,
+                last.get(w.key).copied(),
+                Reverse(w.age),
+            ));
+            (in_turn, Reverse(w.waited), i)
+        });
         let Some((at, i)) = next else { break };
         left.remove(at);
         *holders.entry(waiting[i].key).or_default() += 1;

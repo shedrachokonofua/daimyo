@@ -22,16 +22,14 @@ struct Db {
     conn: PgConnection,
 }
 
-/// An org with one intent place (and one extra for priority 1), one
-/// investigation place and one agent place.
+/// An org with one intent place, one investigation place and one agent place.
 async fn fresh() -> Db {
     let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
     let db = daimyo_store::TestDatabase::create(&base).await.unwrap();
     let url = db.url.clone();
     let mut conn = PgConnection::connect(&url).await.unwrap();
     let spec = json!({"leaseGroups": {
-        INTENTS: {"capacity": 1, "projects": [PROJECT],
-                  "overflow": {"capacity": 1, "priorities": [1]}},
+        INTENTS: {"capacity": 1, "projects": [PROJECT]},
         INVESTIGATIONS: {"capacity": 1, "projects": [PROJECT]},
         AGENTS: {"capacity": 1, "projects": [PROJECT], "lifetime": "turn"},
     }});
@@ -240,7 +238,7 @@ async fn a_place_goes_with_its_work() {
     assert!(!events.iter().any(|e| e.starts_with("ended")), "{events:?}");
 }
 
-/// Resting resumes obey capacity + overflow and priority order instead of
+/// Resting resumes obey capacity and priority order instead of
 /// cutting ahead of waiting higher-priority work.
 #[tokio::test]
 async fn resting_resume_respects_capacity_and_priority() {
@@ -314,8 +312,8 @@ async fn resting_resume_respects_capacity_and_priority() {
         .unwrap();
     assert_eq!(view[0].in_use, 1);
 
-    // (c) Overflow still applies to resuming work: a resting `p1` intent takes
-    //     the extra slot (`overflow.priorities = [1]`), keeping `in_use <= 2`.
+    // (c) At full capacity (`capacity = 1`), even a priority-1 request waits
+    //     behind the active holder until a slot opens (no overflow bypass).
     db.put(Ask {
         priority: Some(1),
         ..ask("p1", INTENTS)
@@ -323,24 +321,11 @@ async fn resting_resume_respects_capacity_and_priority() {
     .await
     .unwrap();
     db.fill().await;
-    assert_eq!(db.state("p1").await, "held");
-    let number = db.number("p1").await;
-    groups::rest(&mut db.conn, ORG, PROJECT, "p1", number)
-        .await
-        .unwrap()
-        .unwrap();
-    let resumed_p1 = db
-        .put(Ask {
-            continuing: true,
-            ..ask("p1", INTENTS)
-        })
-        .await
-        .unwrap();
-    assert_eq!(resumed_p1.state, "held");
+    assert_eq!(db.state("p1").await, "waiting");
     let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
         .await
         .unwrap();
-    assert_eq!(view[0].in_use, 2);
+    assert_eq!(view[0].in_use, 1);
 
     // (d) When `follows` is a swarm, `ends` stays NULL instead of `'expired'`.
     db.swarm("s1").await;
@@ -362,7 +347,7 @@ async fn resting_resume_respects_capacity_and_priority() {
     let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
         .await
         .unwrap();
-    assert_eq!(view[0].in_use, 3);
+    assert_eq!(view[0].in_use, 2);
 }
 
 /// Only work that held a place in the group may resume; untracked open swarms
@@ -439,9 +424,8 @@ async fn groups_may_come_before_the_app_that_uses_them() {
     })
     .await
     .unwrap();
-    // One place and one extra for priority 1: the last of the three has to be
-    // the only one left before it starts.
-    for (swarm, then) in [("one", "waiting"), ("two", "held")] {
+    // Capacity 1: all three existing swarms must finish before `new` starts.
+    for (swarm, then) in [("one", "waiting"), ("two", "waiting"), ("three", "held")] {
         db.fill().await;
         assert_eq!(db.state("new").await, "waiting");
         let number = db.number(swarm).await;
@@ -450,7 +434,6 @@ async fn groups_may_come_before_the_app_that_uses_them() {
         db.fill().await;
         assert_eq!(db.state("new").await, then);
     }
-    assert_eq!(db.state("three").await, "held");
 }
 
 /// A place whose app forgets it ends with what it follows, or when nobody
@@ -596,10 +579,10 @@ async fn a_round_with_200_waiting_is_cheap() {
     assert!(spent[50] < std::time::Duration::from_millis(250));
 }
 
-/// A group of size 0 is paused, its extra place too: what runs goes on and
-/// ends, no one starts, urgent or overdue, resting resumes wait too, and the
-/// line stands as it was once the size is back. Untracked open swarms still
-/// register as held so existing work counts.
+/// A group of size 0 is paused: what runs goes on and ends, no one starts,
+/// urgent or overdue, resting resumes wait too, and the line stands as it was
+/// once the size is back. Untracked open swarms still register as held so
+/// existing work counts.
 #[tokio::test]
 async fn a_group_of_size_zero_is_paused() {
     let mut db = fresh().await;
@@ -666,10 +649,10 @@ async fn a_group_of_size_zero_is_paused() {
     let number = db.number("runs").await;
     let ended = groups::remove(&mut db.conn, ORG, PROJECT, "runs", number).await;
     ended.unwrap().unwrap();
-    db.sql(size, "1").await;
+    db.sql(size, "2").await;
     db.fill().await;
     assert_eq!(db.state("overdue").await, "held");
-    assert_eq!(db.state("urgent").await, "held", "in the extra place");
+    assert_eq!(db.state("urgent").await, "held");
     assert_eq!(db.state("waits").await, "waiting");
 }
 
@@ -2112,4 +2095,70 @@ async fn workflow_child_deadline_is_capped_at_workflow_run_deadline_after_queue_
             && capped <= run_deadline + Duration::seconds(1),
         "queue wait credit must cap workflow child at run.deadline (capped={capped}, run_deadline={run_deadline})"
     );
+}
+
+/// Agent- and operation-scoped turn groups isolate lightweight workloads from
+/// heavy catch-all pools without any overflow bypass.
+#[tokio::test]
+async fn turn_groups_route_by_agent_and_operation_independently() {
+    let mut db = fresh().await;
+    sqlx::query("UPDATE orgs SET spec = $1 WHERE org_id = $2")
+        .bind(json!({"leaseGroups": {
+            "stateless": {
+                "capacity": 1,
+                "projects": [PROJECT],
+                "agents": ["reviewer"],
+                "lifetime": "turn"
+            },
+            "agents": {
+                "capacity": 1,
+                "projects": [PROJECT],
+                "lifetime": "turn"
+            }
+        }}))
+        .bind(ORG)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+
+    let builder_t = daimyo_types::ids::TaskId::generate();
+    let reviewer_t = daimyo_types::ids::TaskId::generate();
+    for (id, agent, op) in [
+        (&builder_t, "builder", "implement"),
+        (&reviewer_t, "reviewer", "audit-release"),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+                 trigger, principal, deadline)
+             VALUES ($1, $2, $3, $4, $5, 'r1', 'admitted', '{}', '{}', 'owner', now() + interval '1 hour')",
+        )
+        .bind(id.as_str())
+        .bind(ORG)
+        .bind(PROJECT)
+        .bind(agent)
+        .bind(op)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        groups::stand(&mut db.conn, &builder_t).await.unwrap(),
+        groups::Standing::Wait
+    );
+    assert_eq!(
+        groups::stand(&mut db.conn, &reviewer_t).await.unwrap(),
+        groups::Standing::Wait
+    );
+    db.fill().await;
+
+    // Both start simultaneously in separate pools even though each pool has capacity 1.
+    match groups::stand(&mut db.conn, &builder_t).await.unwrap() {
+        groups::Standing::Begun { group, .. } => assert_eq!(group, "agents"),
+        other => panic!("builder expected agents pool, got {other:?}"),
+    }
+    match groups::stand(&mut db.conn, &reviewer_t).await.unwrap() {
+        groups::Standing::Begun { group, .. } => assert_eq!(group, "stateless"),
+        other => panic!("reviewer expected stateless pool, got {other:?}"),
+    }
 }

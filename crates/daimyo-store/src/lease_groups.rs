@@ -92,7 +92,15 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                 (SELECT g.key FROM orgs o, jsonb_each(o.spec->'leaseGroups') g
                  WHERE o.org_id = t.org_id AND g.value->>'lifetime' = 'turn'
                    AND g.value->'projects' ? t.project
-                 ORDER BY g.key LIMIT 1),
+                   AND (coalesce(jsonb_array_length(g.value->'agents'), 0) = 0
+                        OR g.value->'agents' ? t.agent)
+                   AND (coalesce(jsonb_array_length(g.value->'operations'), 0) = 0
+                        OR g.value->'operations' ? t.operation)
+                 ORDER BY
+                   (coalesce(jsonb_array_length(g.value->'operations'), 0) > 0) DESC,
+                   (coalesce(jsonb_array_length(g.value->'agents'), 0) > 0) DESC,
+                   g.key
+                 LIMIT 1),
                 l.scope_id, l.status, l.begun_at IS NOT NULL,
                 (l.priority, l.fairness_key, l.order_key) = (
                     coalesce(t.priority, s.priority),
@@ -715,7 +723,7 @@ pub async fn fill_reporting(
     .bind(group)
     .fetch_all(&mut *conn)
     .await?;
-    if running.len() >= rules.capacity.saturating_add(rules.extra) {
+    if running.len() >= rules.capacity {
         return Ok((waited, expired));
     }
     // A row that is being changed is skipped, never waited for: whoever
@@ -1783,7 +1791,7 @@ pub struct GroupView {
     pub name: String,
     /// Whether the Org still has it. If not, it limits nothing.
     pub configured: bool,
-    /// The Org's settings: `capacity`, `overflow`, `projects`, `lifetime`.
+    /// The Org's settings: `capacity`, `projects`, `agents`, `operations`, `lifetime`.
     #[serde(flatten)]
     pub spec: LeaseGroup,
     /// Places in use.
@@ -1912,9 +1920,10 @@ pub async fn view(
         let spec = spec.unwrap_or(LeaseGroup {
             capacity: 0,
             projects: Vec::new(),
+            agents: Vec::new(),
+            operations: Vec::new(),
             preferred_operations: Vec::new(),
             lifetime: LeaseLifetime::Explicit,
-            overflow: None,
             overdue_after: None,
         });
         let of = |status: &'static str| {
@@ -1931,8 +1940,6 @@ pub async fn view(
         // With room for everyone the rules give the whole line in order.
         let everyone = daimyo_kernel::lease::Rules {
             capacity: counted.len() + waiting.len(),
-            extra: 0,
-            extra_for: &[],
             overdue: spec.rules().overdue,
         };
         let line: Vec<Waiter<'_>> = waiting.iter().map(|r| r.waiter(&spec)).collect();
