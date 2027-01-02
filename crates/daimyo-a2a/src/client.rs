@@ -597,6 +597,33 @@ fn completed_terminal(data: Option<&Map<String, Value>>) -> Result<Terminal, A2a
             "completed task has no data part".to_owned(),
         ));
     };
+    // Older runners could settle an exhausted `max_turns` wrap-up as
+    // `completed` with a `limit` marker. Fail closed so no rolling-deploy
+    // window can satisfy a gate with truncated work.
+    if let Some(limit) = data
+        .get("limit")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let partial = data
+            .get("result")
+            .map(Value::to_string)
+            .or_else(|| {
+                data.get("partial")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let message = if partial.is_empty() {
+            limit.to_owned()
+        } else {
+            format!("{limit}: {partial}")
+        };
+        return Ok(Terminal::Failed {
+            message,
+            reason: Some(FailureReason::Limits),
+        });
+    }
     if let Some(blocked) = data.get("blocked") {
         let blocked: Blocked = serde_json::from_value(blocked.clone())
             .map_err(|error| A2aError::Malformed(format!("blocked payload: {error}")))?;
@@ -610,10 +637,13 @@ fn completed_terminal(data: Option<&Map<String, Value>>) -> Result<Terminal, A2a
     }
 }
 
-/// The reason a failed task's data part reports; only `budget` counts.
+/// The reason a failed task's data part reports for structured limit failures.
 fn failure_reason(data: Option<&Map<String, Value>>) -> Option<FailureReason> {
-    let reason = data?.get("reason")?.as_str()?;
-    (reason == FailureReason::Budget.to_string()).then_some(FailureReason::Budget)
+    match data?.get("reason")?.as_str()? {
+        "budget" => Some(FailureReason::Budget),
+        "max_turns" | "limits" => Some(FailureReason::Limits),
+        _ => None,
+    }
 }
 
 fn failure_message(event: &TaskStatusUpdateEvent, data: Option<&Map<String, Value>>) -> String {
@@ -998,6 +1028,90 @@ mod tests {
                 assert_eq!(payload["agent"], "inquest-telemetry");
             }
             other => panic!("expected capabilities_snapshot artifact event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_with_limit_marker_and_failed_max_turns_map_to_limits_failure() {
+        let limited_completed = vec![status_frame(
+            json!({"result": {"ok": true}, "limit": "max_turns"}),
+            true,
+        )];
+        let items: Vec<StreamItem> =
+            map_stream(futures::stream::iter(limited_completed), Arc::default())
+                .map(|item| item.expect("valid frame"))
+                .collect()
+                .await;
+        match &items[0] {
+            StreamItem::Terminal(Terminal::Failed { message, reason }) => {
+                assert_eq!(*reason, Some(FailureReason::Limits));
+                assert!(message.starts_with("max_turns:"), "got {message}");
+                assert!(message.contains("\"ok\":true"), "got {message}");
+            }
+            other => panic!("expected Limits failure for completed+limit, got {other:?}"),
+        }
+
+        let failed_max_turns = vec![frame(json!({
+            "kind": "status-update",
+            "taskId": "a2a-3",
+            "contextId": "c-3",
+            "status": {
+                "state": "failed",
+                "message": {
+                    "kind": "message",
+                    "role": "agent",
+                    "messageId": "m-limit",
+                    "parts": [{"kind": "data", "data": {
+                        "message": "max_turns: partial draft",
+                        "reason": "max_turns",
+                        "partial": "partial draft"
+                    }}]
+                }
+            },
+            "final": true
+        }))];
+        let items: Vec<StreamItem> =
+            map_stream(futures::stream::iter(failed_max_turns), Arc::default())
+                .map(|item| item.expect("valid frame"))
+                .collect()
+                .await;
+        match &items[0] {
+            StreamItem::Terminal(Terminal::Failed { message, reason }) => {
+                assert_eq!(*reason, Some(FailureReason::Limits));
+                assert_eq!(message, "max_turns: partial draft");
+            }
+            other => panic!("expected Limits failure for failed max_turns, got {other:?}"),
+        }
+
+        let failed_budget = vec![frame(json!({
+            "kind": "status-update",
+            "taskId": "a2a-4",
+            "contextId": "c-4",
+            "status": {
+                "state": "failed",
+                "message": {
+                    "kind": "message",
+                    "role": "agent",
+                    "messageId": "m-budget",
+                    "parts": [{"kind": "data", "data": {
+                        "message": "budget exceeded",
+                        "reason": "budget"
+                    }}]
+                }
+            },
+            "final": true
+        }))];
+        let items: Vec<StreamItem> =
+            map_stream(futures::stream::iter(failed_budget), Arc::default())
+                .map(|item| item.expect("valid frame"))
+                .collect()
+                .await;
+        match &items[0] {
+            StreamItem::Terminal(Terminal::Failed { message, reason }) => {
+                assert_eq!(*reason, Some(FailureReason::Budget));
+                assert_eq!(message, "budget exceeded");
+            }
+            other => panic!("expected Budget failure, got {other:?}"),
         }
     }
 }

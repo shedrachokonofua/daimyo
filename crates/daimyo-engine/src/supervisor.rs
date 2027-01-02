@@ -1654,10 +1654,11 @@ impl Supervisor {
             }
             Terminal::Failed { message, reason } => {
                 warn!(%message, ?reason, "agent reported a failure");
-                // An agent stopped by its model budget reports `budget`
-                // (§8.6); every other failure is the agent's own error.
-                let input = match reason {
-                    Some(FailureReason::Budget) => TaskInput::BudgetExceeded,
+                // Map structured budget and limit exits to their task machine
+                // inputs; `LimitExceeded` is only legal from `Running`.
+                let input = match (reason, self.row.state) {
+                    (Some(FailureReason::Budget), _) => TaskInput::BudgetExceeded,
+                    (Some(FailureReason::Limits), TaskState::Running) => TaskInput::LimitExceeded,
                     _ => TaskInput::AgentFailed,
                 };
                 let message = (!message.is_empty()).then_some(message);
