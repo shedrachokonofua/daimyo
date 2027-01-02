@@ -50,7 +50,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 34] = [
+const INSTRUMENTS: [(&str, &str, &str); 35] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -80,6 +80,11 @@ const INSTRUMENTS: [(&str, &str, &str); 34] = [
     (
         "daimyo_lease_group_wait_seconds",
         "Seconds waited for a place in a lease group, by org and group.",
+        "histogram",
+    ),
+    (
+        "daimyo_lease_group_operation_wait_seconds",
+        "Seconds waited for a place in a lease group, by org, group and operation.",
         "histogram",
     ),
     ("daimyo_active_sandboxes", "Live sandboxes.", "gauge"),
@@ -333,6 +338,7 @@ pub struct Metrics {
     active_tasks: IntGaugeVec,
     lease_group_places: IntGaugeVec,
     lease_group_wait_seconds: HistogramVec,
+    lease_group_operation_wait_seconds: HistogramVec,
     active_sandboxes: IntGaugeVec,
     active_sessions: IntGaugeVec,
     trigger_consumer_pending: IntGaugeVec,
@@ -534,6 +540,15 @@ impl Metrics {
             &["org", "group"],
         )
         .expect("metric names are valid");
+        let lease_group_operation_wait_seconds = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "daimyo_lease_group_operation_wait_seconds",
+                "Seconds waited for a place in a lease group, by org, group and operation.",
+            )
+            .buckets(LEASE_WAIT_BUCKETS.to_vec()),
+            &["org", "group", "operation"],
+        )
+        .expect("metric names are valid");
         let active_tasks = IntGaugeVec::new(
             prometheus::Opts::new("daimyo_active_tasks", "Non-terminal tasks."),
             &["org"],
@@ -695,6 +710,7 @@ impl Metrics {
             session_cold_resume_stage_seconds.clone(),
             launch_stage_seconds.clone(),
             lease_group_wait_seconds.clone(),
+            lease_group_operation_wait_seconds.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -725,6 +741,7 @@ impl Metrics {
             active_tasks,
             lease_group_places,
             lease_group_wait_seconds,
+            lease_group_operation_wait_seconds,
             active_sandboxes,
             active_sessions,
             trigger_consumer_pending,
@@ -961,6 +978,24 @@ impl Metrics {
         self.lease_group_wait_seconds
             .with_label_values(&[org, group])
             .observe(seconds.max(0.0));
+    }
+
+    /// Records a lease-group wait attributed to a specific turn `operation`
+    /// while preserving [`Self::observe_lease_wait`] for existing dashboards.
+    pub fn observe_lease_wait_for_operation(
+        &self,
+        org: &str,
+        group: &str,
+        operation: &str,
+        seconds: f64,
+    ) {
+        let secs = seconds.max(0.0);
+        self.lease_group_wait_seconds
+            .with_label_values(&[org, group])
+            .observe(secs);
+        self.lease_group_operation_wait_seconds
+            .with_label_values(&[org, group, operation])
+            .observe(secs);
     }
 
     /// Sets how many places of `group` are in `state`: `used`, `waiting`,
@@ -1413,5 +1448,24 @@ mod tests {
             !body.contains(r#"daimyo_task_duration_seconds_bucket{agent="marrow-author",org="seven30",project="marrow",le="0.005"}"#),
             "default HTTP buckets must not be used for task duration:\n{body}"
         );
+    }
+
+    #[test]
+    fn lease_wait_by_operation_exposes_operation_label() {
+        let metrics = Metrics::new();
+        metrics.observe_lease_wait_for_operation(
+            "personal",
+            "cicada-agents",
+            "verify-outcome",
+            42.0,
+        );
+        let body = metrics.render();
+        for expected in [
+            r#"daimyo_lease_group_wait_seconds_count{group="cicada-agents",org="personal"} 1"#,
+            r#"daimyo_lease_group_operation_wait_seconds_count{group="cicada-agents",operation="verify-outcome",org="personal"} 1"#,
+            r#"daimyo_lease_group_operation_wait_seconds_sum{group="cicada-agents",operation="verify-outcome",org="personal"} 42"#,
+        ] {
+            assert!(body.contains(expected), "missing {expected} in:\n{body}");
+        }
     }
 }

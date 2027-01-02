@@ -1735,7 +1735,12 @@ impl Guard {
         tx.commit().await?;
         if let Standing::Begun { group, waited } = &standing {
             let metrics = &self.deps.metrics;
-            metrics.observe_lease_wait(&self.row.org_id, group, *waited);
+            metrics.observe_lease_wait_for_operation(
+                &self.row.org_id,
+                group,
+                turn.operation.as_str(),
+                *waited,
+            );
         }
         Ok(standing)
     }

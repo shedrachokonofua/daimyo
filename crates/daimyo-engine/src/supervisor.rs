@@ -615,9 +615,12 @@ impl Supervisor {
                     tx.commit()
                         .await
                         .map_err(|err| StepError::Failed(err.to_string()))?;
-                    self.deps
-                        .metrics
-                        .observe_lease_wait(self.meta.org.as_str(), &group, waited);
+                    self.deps.metrics.observe_lease_wait_for_operation(
+                        self.meta.org.as_str(),
+                        &group,
+                        row.operation.as_str(),
+                        waited,
+                    );
                     self.row = row;
                     return Ok(None);
                 }

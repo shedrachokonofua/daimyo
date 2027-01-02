@@ -850,6 +850,11 @@ pub struct OperationHarnessOverride {
     /// agent-level `harness.skills` for this operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    /// Operation-specific system instructions appended after the agent-level
+    /// `harness.systemPrompt` so the shared prefix remains cache-friendly while
+    /// avoiding cross-operation instruction bloat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
 }
 
 impl OperationHarnessOverride {
@@ -863,6 +868,7 @@ impl OperationHarnessOverride {
             && self.answer_repair_attempts.is_none()
             && self.max_identical_failures.is_none()
             && self.skills.is_none()
+            && self.system_prompt.is_none()
     }
 }
 

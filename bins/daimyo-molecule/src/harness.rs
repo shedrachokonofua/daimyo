@@ -143,6 +143,9 @@ pub struct EffectiveHarness {
     /// Whether the effective skills differ from the run's full `doc.skills`
     /// directory (requiring a narrowed per-operation skills directory).
     pub narrowed_skills: bool,
+    /// Optional operation-specific instructions appended after the agent-level
+    /// `systemPrompt`.
+    pub system_prompt: Option<String>,
 }
 
 impl HarnessDoc {
@@ -228,6 +231,11 @@ impl HarnessDoc {
             }
             None => (self.skills.clone(), false),
         };
+        let system_prompt = ov
+            .and_then(|o| o.system_prompt.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         EffectiveHarness {
             model,
             reasoning_effort,
@@ -238,6 +246,7 @@ impl HarnessDoc {
             max_identical_failures,
             skills,
             narrowed_skills,
+            system_prompt,
         }
     }
 
