@@ -94,6 +94,38 @@ pub enum StartTriggeredOutcome {
     },
 }
 
+/// Outcome of starting a workflow run under an optional [`TriggerKeyPolicy`],
+/// carrying commit-scoped admission evidence for internal trigger logging
+/// without changing the public [`StartTriggeredOutcome`] contract.
+pub(crate) enum StartAdmissionOutcome {
+    Started {
+        view: Box<WorkflowRunView>,
+        admission: Option<AdmissionEvidence>,
+    },
+    InCooldown {
+        cooldown_until: DateTime<Utc>,
+    },
+    ActiveOverlap {
+        active_run_id: String,
+    },
+}
+
+/// Admission timestamps for a newly inserted workflow run.
+///
+/// `admitted_at` is the microsecond-truncated clock used to compute `deadline`,
+/// and `deadline` is read back from the inserted `workflow_runs` row inside the
+/// same transaction. Neither value is derived from the other for telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdmissionEvidence {
+    pub(crate) admitted_at: DateTime<Utc>,
+    pub(crate) deadline: Option<DateTime<Utc>>,
+}
+
+struct LoadedRun {
+    view: WorkflowRunView,
+    deadline: Option<DateTime<Utc>>,
+}
+
 /// A script stored as a workflow, before it is started.
 struct NewScript {
     org: daimyo_types::ids::OrgName,
@@ -141,11 +173,33 @@ impl WorkflowAdmission {
         req: StartWorkflow,
         trigger_key: Option<TriggerKeyPolicy>,
     ) -> Result<StartTriggeredOutcome, Problem> {
+        match self
+            .start_with_trigger_key_detailed(principal, req, trigger_key)
+            .await?
+        {
+            StartAdmissionOutcome::Started { view, .. } => Ok(StartTriggeredOutcome::Started(view)),
+            StartAdmissionOutcome::InCooldown { cooldown_until } => {
+                Ok(StartTriggeredOutcome::InCooldown { cooldown_until })
+            }
+            StartAdmissionOutcome::ActiveOverlap { active_run_id } => {
+                Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id })
+            }
+        }
+    }
+
+    /// Starts a workflow run under an optional trigger key and commits before
+    /// returning internal admission evidence for a newly inserted run.
+    pub(crate) async fn start_with_trigger_key_detailed(
+        &self,
+        principal: &Principal,
+        req: StartWorkflow,
+        trigger_key: Option<TriggerKeyPolicy>,
+    ) -> Result<StartAdmissionOutcome, Problem> {
         self.authorize_start(principal, &req.org, &req.project, &req.workflow)
             .await?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
         let outcome = self.start_in(&mut tx, principal, req, trigger_key).await?;
-        if matches!(outcome, StartTriggeredOutcome::Started(_)) {
+        if matches!(outcome, StartAdmissionOutcome::Started { .. }) {
             tx.commit().await.map_err(into_problem)?;
         }
         Ok(outcome)
@@ -179,7 +233,7 @@ impl WorkflowAdmission {
         principal: &Principal,
         req: StartWorkflow,
         trigger_key: Option<TriggerKeyPolicy>,
-    ) -> Result<StartTriggeredOutcome, Problem> {
+    ) -> Result<StartAdmissionOutcome, Problem> {
         if let Some(key) = &req.idempotency_key
             && let Some(existing) = idempotency::get(tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
                 .await
@@ -187,7 +241,10 @@ impl WorkflowAdmission {
         {
             return load_view(tx, &existing)
                 .await
-                .map(|view| StartTriggeredOutcome::Started(Box::new(view)));
+                .map(|view| StartAdmissionOutcome::Started {
+                    view: Box::new(view),
+                    admission: None,
+                });
         }
         let (row, spec_hash) = workflows::get_with_spec_hash(tx, req.org.as_str(), &req.workflow)
             .await
@@ -209,7 +266,8 @@ impl WorkflowAdmission {
         })?;
 
         let id = ulid::Ulid::generate().to_string();
-        let now = Utc::now();
+        let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros())
+            .expect("current time fits in microsecond timestamp");
         if let Some(policy) = trigger_key {
             if let Some(name) = &policy.signal_name {
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
@@ -226,15 +284,16 @@ impl WorkflowAdmission {
                             .await
                             .map_err(into_problem)?
                 {
-                    return Ok(StartTriggeredOutcome::Started(Box::new(
-                        load_view(tx, &existing).await?,
-                    )));
+                    return Ok(StartAdmissionOutcome::Started {
+                        view: Box::new(load_view(tx, &existing).await?),
+                        admission: None,
+                    });
                 }
                 if let Some(active)=sqlx::query_scalar::<_,String>("SELECT active_run_id FROM workflow_trigger_keys WHERE org=$1 AND workflow=$2 AND trigger_key=$3 AND active_run_id IS NOT NULL FOR UPDATE").bind(req.org.as_str()).bind(&req.workflow).bind(&*daimyo_store::jsonb::text(&policy.key)).fetch_optional(&mut *tx).await.map_err(into_problem)?{
  crate::signals::deliver(tx,&active,&principal.sub(),req.idempotency_key.as_deref(),name,&req.input,true).await?;
  if let Some(key)=&req.idempotency_key{idempotency::insert(tx,req.org.as_str(),IDEMPOTENCY_SCOPE,key,&active).await.map_err(into_problem)?;}
  let view=load_view(tx,&active).await?;
- return Ok(StartTriggeredOutcome::Started(Box::new(view)));
+ return Ok(StartAdmissionOutcome::Started{view:Box::new(view),admission:None});
  }
             }
             let cooldown_until = policy
@@ -254,10 +313,10 @@ impl WorkflowAdmission {
             {
                 TriggerKeyAcquire::Acquired => {}
                 TriggerKeyAcquire::InCooldown { cooldown_until } => {
-                    return Ok(StartTriggeredOutcome::InCooldown { cooldown_until });
+                    return Ok(StartAdmissionOutcome::InCooldown { cooldown_until });
                 }
                 TriggerKeyAcquire::ActiveOverlap { active_run_id } => {
-                    return Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id });
+                    return Ok(StartAdmissionOutcome::ActiveOverlap { active_run_id });
                 }
             }
         }
@@ -318,8 +377,14 @@ impl WorkflowAdmission {
             None,
         )
         .await?;
-        let view = load_view(tx, &id).await?;
-        Ok(StartTriggeredOutcome::Started(Box::new(view)))
+        let run = load_run(tx, &id).await?;
+        Ok(StartAdmissionOutcome::Started {
+            view: Box::new(run.view),
+            admission: Some(AdmissionEvidence {
+                admitted_at: now,
+                deadline: run.deadline,
+            }),
+        })
     }
 
     /// Runs an ad-hoc script (§11.5).
@@ -812,12 +877,20 @@ async fn load_view_from_row(
     Ok(view)
 }
 
-async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView, Problem> {
+async fn load_run(conn: &mut PgConnection, id: &str) -> Result<LoadedRun, Problem> {
     let row = workflow_runs::get(conn, id)
         .await
         .map_err(into_problem)?
         .ok_or_else(|| not_found("workflow run", id))?;
-    load_view_from_row(conn, &row).await
+    let view = load_view_from_row(conn, &row).await?;
+    Ok(LoadedRun {
+        view,
+        deadline: row.deadline,
+    })
+}
+
+async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView, Problem> {
+    load_run(conn, id).await.map(|run| run.view)
 }
 
 /// Refuses a workflow name that is not a DNS label (§11.5), so the workflow can

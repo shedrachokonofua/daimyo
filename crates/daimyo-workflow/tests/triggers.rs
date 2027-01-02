@@ -1941,3 +1941,434 @@ async fn a_batch_ends_with_the_transaction_that_stores_its_run() {
     assert_eq!(first + second, 1);
     assert_eq!(runs_of(&world, "batched").await, 1);
 }
+
+const TRIGGER_STARTED_MESSAGE: &str = "workflow trigger started a workflow run";
+
+/// Captures structured tracing events across `.await` points with `WithSubscriber`
+/// without adding a dev-dependency on `tracing-subscriber`.
+#[derive(Clone, Default)]
+struct AdmissionLogCapture(Arc<Mutex<Vec<serde_json::Map<String, Value>>>>);
+
+impl AdmissionLogCapture {
+    fn events(&self, message: &str) -> Vec<serde_json::Map<String, Value>> {
+        self.0
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|m| m.get("message").and_then(Value::as_str) == Some(message))
+            .cloned()
+            .collect()
+    }
+}
+
+struct JsonMapVisitor<'a>(&'a mut serde_json::Map<String, Value>);
+
+impl tracing::field::Visit for JsonMapVisitor<'_> {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_owned(), json!(format!("{value:?}")));
+    }
+}
+
+impl tracing::Subscriber for AdmissionLogCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut map = serde_json::Map::new();
+        event.record(&mut JsonMapVisitor(&mut map));
+        self.0.lock().expect("lock").push(map);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+async fn drain_capturing(
+    world: &World,
+    consumer: &TriggerConsumer,
+    want: usize,
+    capture: &AdmissionLogCapture,
+) {
+    use tracing::instrument::WithSubscriber;
+
+    world
+        .drain(consumer, want)
+        .with_subscriber(tracing::Dispatch::new(capture.clone()))
+        .await;
+}
+
+fn parse_rfc3339_utc_micros(value: &Value, field: &str) -> chrono::DateTime<chrono::Utc> {
+    let raw = value
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} must be a string, got {value:?}"));
+    assert!(raw.ends_with('Z'), "{field} must be UTC RFC 3339: {raw}");
+    let frac = raw
+        .split_once('.')
+        .map(|(_, tail)| tail.trim_end_matches('Z'))
+        .unwrap_or_else(|| panic!("{field} must include microsecond precision: {raw}"));
+    assert_eq!(
+        frac.len(),
+        6,
+        "{field} must have exactly 6 fractional digits: {raw}"
+    );
+    assert!(
+        frac.bytes().all(|b| b.is_ascii_digit()),
+        "{field} fractional part must be digits: {raw}"
+    );
+    let parsed = chrono::DateTime::parse_from_rfc3339(raw)
+        .unwrap_or_else(|err| panic!("{field} must parse as RFC 3339 ({raw}): {err}"))
+        .with_timezone(&chrono::Utc);
+    assert_eq!(
+        parsed.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        raw,
+        "{field} must use canonical microsecond RFC 3339 formatting"
+    );
+    parsed
+}
+
+fn assert_no_forbidden_admission_fields(event: &serde_json::Map<String, Value>) {
+    for key in [
+        "input",
+        "output",
+        "principal",
+        "event",
+        "idempotency_key",
+        "idempotencyKey",
+        "token",
+        "secret",
+        "authorization",
+    ] {
+        assert!(
+            !event.contains_key(key),
+            "admission event must not include {key}: {event:?}"
+        );
+    }
+}
+
+async fn assert_new_admission_matches_db(
+    world: &World,
+    event: &serde_json::Map<String, Value>,
+    workflow: &str,
+    expected_seconds: i64,
+) -> String {
+    assert_no_forbidden_admission_fields(event);
+    assert_eq!(
+        event.get("org").and_then(Value::as_str),
+        Some(world.org.as_str())
+    );
+    assert_eq!(event.get("project").and_then(Value::as_str), Some("siege"));
+    assert_eq!(
+        event.get("workflow").and_then(Value::as_str),
+        Some(workflow)
+    );
+    assert_eq!(event.get("generation").and_then(Value::as_i64), Some(1));
+    assert_eq!(
+        event.get("new_admission").and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let run_id = event
+        .get("run")
+        .and_then(Value::as_str)
+        .expect("run field")
+        .to_owned();
+    let admitted_at = parse_rfc3339_utc_micros(
+        event.get("admitted_at").expect("admitted_at field"),
+        "admitted_at",
+    );
+    let logged_deadline =
+        parse_rfc3339_utc_micros(event.get("deadline").expect("deadline field"), "deadline");
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let row = workflow_runs::get(&mut tx, &run_id)
+        .await
+        .expect("get run")
+        .expect("run row exists");
+    drop(tx);
+    let db_deadline = row.deadline.expect("stored deadline");
+    assert_eq!(row.id, run_id);
+    assert_eq!(row.generation, 1);
+    assert_eq!(
+        logged_deadline.timestamp_micros(),
+        db_deadline.timestamp_micros(),
+        "logged deadline must match the stored database deadline"
+    );
+    assert_eq!(
+        event.get("deadline").and_then(Value::as_str),
+        Some(
+            db_deadline
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                .as_str()
+        ),
+        "logged deadline must preserve exact microsecond RFC 3339 UTC format"
+    );
+    assert_eq!(
+        (logged_deadline - admitted_at).num_microseconds(),
+        Some(expected_seconds * 1_000_000),
+        "deadline - admitted_at must equal {expected_seconds}s"
+    );
+    run_id
+}
+
+#[tokio::test]
+async fn trigger_logs_committed_admission_deadlines_for_three_day_and_default_timeouts() {
+    let world = World::new(&[]).await;
+    let three_day_subject = format!("daimyo.{}.ext.review-three-day", world.org);
+    let default_subject = format!("daimyo.{}.ext.review-default", world.org);
+
+    let mut three_day = started_workflow(&three_day_subject);
+    three_day["timeout"] = json!("3d");
+    world.mirror_workflow("review-three-day", three_day).await;
+    world
+        .mirror_workflow("review-default", started_workflow(&default_subject))
+        .await;
+
+    let consumer = world.consumer();
+    let capture = AdmissionLogCapture::default();
+
+    world
+        .publish(&ext_event(&world, &three_day_subject), &three_day_subject)
+        .await;
+    drain_capturing(&world, &consumer, 1, &capture).await;
+
+    let events = capture.events(TRIGGER_STARTED_MESSAGE);
+    assert_eq!(events.len(), 1, "expected one admission event: {events:?}");
+    assert_new_admission_matches_db(&world, &events[0], "review-three-day", 259_200).await;
+
+    world
+        .publish(&ext_event(&world, &default_subject), &default_subject)
+        .await;
+    drain_capturing(&world, &consumer, 2, &capture).await;
+
+    let events = capture.events(TRIGGER_STARTED_MESSAGE);
+    assert_eq!(events.len(), 2, "expected two admission events: {events:?}");
+    assert_new_admission_matches_db(&world, &events[1], "review-default", 86_400).await;
+}
+
+#[tokio::test]
+async fn redelivered_and_signal_trigger_events_record_existing_run_without_timestamps() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.review-signal", world.org);
+    world
+        .mirror_workflow(
+            "review-signal",
+            json!({
+                "project": "siege",
+                "timeout": "3d",
+                "input": {"schema": {"type": "object"}},
+                "signals": {"edit": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(),
+                    "key": "event.data.key",
+                    "onOverlap": "signal",
+                    "signalName": "edit",
+                    "input": "{\"key\": event.data.key}"
+                }],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+
+    let consumer = world.consumer();
+    let capture = AdmissionLogCapture::default();
+    let first = CloudEvent::new(
+        format!("/orgs/{}/webhooks/ci", world.org),
+        subject.clone(),
+        "daimyo.ext.v1",
+        1,
+        json!({"key": "mr-42"}),
+    );
+
+    world.publish(&first, &subject).await;
+    drain_capturing(&world, &consumer, 1, &capture).await;
+
+    let events = capture.events(TRIGGER_STARTED_MESSAGE);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let run_id =
+        assert_new_admission_matches_db(&world, &events[0], "review-signal", 259_200).await;
+
+    // Redeliver the exact same CloudEvent id (idempotency-key path).
+    world.publish(&first, &subject).await;
+    drain_capturing(&world, &consumer, 2, &capture).await;
+
+    // Deliver a distinct event for the same active key (signal-overlap path).
+    let second = CloudEvent::new(
+        format!("/orgs/{}/webhooks/ci", world.org),
+        subject.clone(),
+        "daimyo.ext.v1",
+        1,
+        json!({"key": "mr-42"}),
+    );
+    world.publish(&second, &subject).await;
+    drain_capturing(&world, &consumer, 3, &capture).await;
+
+    assert_eq!(
+        runs_of(&world, "review-signal").await,
+        1,
+        "redelivery and overlap signal must not start a second run"
+    );
+    let events = capture.events(TRIGGER_STARTED_MESSAGE);
+    assert_eq!(events.len(), 3, "{events:?}");
+    for existing in &events[1..] {
+        assert_no_forbidden_admission_fields(existing);
+        assert_eq!(
+            existing.get("org").and_then(Value::as_str),
+            Some(world.org.as_str())
+        );
+        assert_eq!(
+            existing.get("project").and_then(Value::as_str),
+            Some("siege")
+        );
+        assert_eq!(
+            existing.get("workflow").and_then(Value::as_str),
+            Some("review-signal")
+        );
+        assert_eq!(existing.get("generation").and_then(Value::as_i64), Some(1));
+        assert_eq!(
+            existing.get("run").and_then(Value::as_str),
+            Some(run_id.as_str())
+        );
+        assert_eq!(
+            existing.get("new_admission").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(
+            !existing.contains_key("admitted_at"),
+            "existing run must omit admitted_at: {existing:?}"
+        );
+        assert!(
+            !existing.contains_key("deadline"),
+            "existing run must omit deadline: {existing:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_and_uncommitted_trigger_starts_emit_no_admission_evidence() {
+    let world = World::new(&[]).await;
+    let rejected_subject = format!("daimyo.{}.ext.rejected", world.org);
+    let overlap_subject = format!("daimyo.{}.ext.overlap", world.org);
+
+    world
+        .mirror_workflow(
+            "rejected",
+            json!({
+                "project": "siege",
+                "input": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["requiredField"]
+                    }
+                },
+                "triggers": [{"subject": rejected_subject.clone()}],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+    world
+        .mirror_workflow(
+            "overlap",
+            json!({
+                "project": "siege",
+                "timeout": "3d",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": overlap_subject.clone(),
+                    "key": "event.data.key",
+                    "onOverlap": "skip"
+                }],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+
+    let consumer = world.consumer();
+    let capture = AdmissionLogCapture::default();
+
+    // Schema validation rejects the start permanently.
+    world
+        .publish(&ext_event(&world, &rejected_subject), &rejected_subject)
+        .await;
+    drain_capturing(&world, &consumer, 1, &capture).await;
+    assert_eq!(runs_of(&world, "rejected").await, 0);
+    assert!(capture.events(TRIGGER_STARTED_MESSAGE).is_empty());
+
+    // Active overlap skips the second event without emitting admission evidence.
+    let mk_overlap = || {
+        CloudEvent::new(
+            format!("/orgs/{}/webhooks/ci", world.org),
+            overlap_subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"key": "mr-99"}),
+        )
+    };
+    world.publish(&mk_overlap(), &overlap_subject).await;
+    drain_capturing(&world, &consumer, 2, &capture).await;
+    world.publish(&mk_overlap(), &overlap_subject).await;
+    drain_capturing(&world, &consumer, 3, &capture).await;
+
+    assert_eq!(runs_of(&world, "overlap").await, 1);
+    let events = capture.events(TRIGGER_STARTED_MESSAGE);
+    assert_eq!(
+        events.len(),
+        1,
+        "only the admitted run emits admission evidence: {events:?}"
+    );
+    assert_new_admission_matches_db(&world, &events[0], "overlap", 259_200).await;
+
+    // A database failure before commit leaves no run and emits no success event.
+    // Run last so the unacked message cannot redeliver into earlier assertions.
+    let uncommitted_subject = format!("daimyo.{}.ext.uncommitted", world.org);
+    world
+        .mirror_workflow("uncommitted", started_workflow(&uncommitted_subject))
+        .await;
+    owner_sql(
+        &world,
+        "CREATE FUNCTION refuse_run() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse_run BEFORE INSERT ON workflow_runs
+             FOR EACH ROW EXECUTE FUNCTION refuse_run();",
+    )
+    .await;
+    world
+        .publish(
+            &ext_event(&world, &uncommitted_subject),
+            &uncommitted_subject,
+        )
+        .await;
+    drain_capturing(&world, &consumer, 4, &capture).await;
+    assert_eq!(runs_of(&world, "uncommitted").await, 0);
+    assert_eq!(
+        capture.events(TRIGGER_STARTED_MESSAGE).len(),
+        1,
+        "failed uncommitted start must emit no admission event"
+    );
+}
