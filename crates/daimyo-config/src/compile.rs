@@ -3735,6 +3735,7 @@ mod tests {
                     answer_repair_attempts: Some(2),
                     max_identical_failures: Some(3),
                     skills: Some(vec!["deep-only".to_owned()]),
+                    system_prompt: Some("Deep op instructions.".to_owned()),
                 }),
             },
         ];
@@ -3768,6 +3769,7 @@ mod tests {
         assert_eq!(ops[1]["harness"]["answerRepairAttempts"], 2);
         assert_eq!(ops[1]["harness"]["maxIdenticalFailures"], 3);
         assert_eq!(ops[1]["harness"]["skills"], json!(["deep-only"]));
+        assert_eq!(ops[1]["harness"]["systemPrompt"], "Deep op instructions.");
 
         // Precedence cascade & model narrowing.
         let default_op = OperationName::new("default-op").unwrap();

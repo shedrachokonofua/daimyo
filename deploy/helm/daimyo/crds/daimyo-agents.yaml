@@ -944,6 +944,13 @@ spec:
                             type: string
                           nullable: true
                           type: array
+                        systemPrompt:
+                          description: |-
+                            Operation-specific system instructions appended after the agent-level
+                            `harness.systemPrompt` so the shared prefix remains cache-friendly while
+                            avoiding cross-operation instruction bloat.
+                          nullable: true
+                          type: string
                         temperature:
                           description: |-
                             Optional sampling temperature forwarded to the model provider

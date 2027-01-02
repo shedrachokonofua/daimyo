@@ -1945,53 +1945,62 @@ impl Run {
 
     /// The system prompt: replaces the built-in frame when `systemPromptMode:
     /// replace` is set; otherwise prepends a short frame naming `/work` and
-    /// any granted git remotes before the agent's own prompt.
-    fn system_prompt(&self) -> String {
-        if self.doc.system_prompt_mode == daimyo_types::crd::SystemPromptMode::Replace
+    /// any granted git remotes before the agent's own prompt. When `op_prompt`
+    /// is set, appends it after the shared agent prompt so prefix caching
+    /// stays intact across operations.
+    fn system_prompt_for(&self, op_prompt: Option<&str>) -> String {
+        let mut prompt = if self.doc.system_prompt_mode
+            == daimyo_types::crd::SystemPromptMode::Replace
             && let Some(own) = &self.doc.system_prompt
         {
-            return own.clone();
-        }
-        let mut prompt = String::from(
-            "You are an agent running in Daimyo. Your workspace is /work; files you create there persist for this task or session.",
-        );
-        let remotes: Vec<String> = self
-            .grants
-            .current()
-            .file
-            .grants
-            .iter()
-            .filter_map(|grant| match grant {
-                IssuedGrant::Git {
-                    upstream,
-                    repo,
-                    access,
-                    ..
-                } => Some(format!(
-                    "- {}/{}.git ({})",
-                    upstream.as_str().trim_end_matches('/'),
-                    repo.replace('*', "<project>"),
-                    match access {
-                        daimyo_types::crd::GitAccess::Read => "read",
-                        daimyo_types::crd::GitAccess::Write => "read and push",
-                    }
-                )),
-                _ => None,
-            })
-            .collect();
-        if !remotes.is_empty() {
-            prompt.push_str(
-                "\n\nGit remotes you may use with the `git` command (clone, fetch, pull, push over https):\n",
+            own.clone()
+        } else {
+            let mut base = String::from(
+                "You are an agent running in Daimyo. Your workspace is /work; files you create there persist for this task or session.",
             );
-            prompt.push_str(&remotes.join("\n"));
-        }
-        if let Some(s3_note) = crate::s3::s3_prompt_section(&self.grants.current().file) {
+            let remotes: Vec<String> = self
+                .grants
+                .current()
+                .file
+                .grants
+                .iter()
+                .filter_map(|grant| match grant {
+                    IssuedGrant::Git {
+                        upstream,
+                        repo,
+                        access,
+                        ..
+                    } => Some(format!(
+                        "- {}/{}.git ({})",
+                        upstream.as_str().trim_end_matches('/'),
+                        repo.replace('*', "<project>"),
+                        match access {
+                            daimyo_types::crd::GitAccess::Read => "read",
+                            daimyo_types::crd::GitAccess::Write => "read and push",
+                        }
+                    )),
+                    _ => None,
+                })
+                .collect();
+            if !remotes.is_empty() {
+                base.push_str(
+                    "\n\nGit remotes you may use with the `git` command (clone, fetch, pull, push over https):\n",
+                );
+                base.push_str(&remotes.join("\n"));
+            }
+            if let Some(s3_note) = crate::s3::s3_prompt_section(&self.grants.current().file) {
+                base.push_str("\n\n");
+                base.push_str(&s3_note);
+            }
+            if let Some(own) = &self.doc.system_prompt {
+                base.push_str("\n\n");
+                base.push_str(own);
+            }
+            base
+        };
+        if let Some(op_text) = op_prompt.map(str::trim).filter(|s| !s.is_empty()) {
             prompt.push_str("\n\n");
-            prompt.push_str(&s3_note);
-        }
-        if let Some(own) = &self.doc.system_prompt {
-            prompt.push_str("\n\n");
-            prompt.push_str(own);
+            prompt.push_str(op_text);
         }
         prompt
     }
@@ -2968,7 +2977,7 @@ impl Turn {
         let request = RunRequest {
             input,
             config: AgentConfig {
-                system_prompt: run.system_prompt(),
+                system_prompt: run.system_prompt_for(effective.system_prompt.as_deref()),
                 action_space: if run.doc.files_enabled() {
                     ActionSpace::Tools
                 } else {
