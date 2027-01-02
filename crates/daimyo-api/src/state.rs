@@ -24,8 +24,20 @@ use url::Url;
 
 use crate::dto::{EndpointView, OperationView, RevisionView};
 
-/// Longest an OIDC discovery document is reused (§7.1).
+/// Longest an OIDC discovery document is reused without revalidating (§7.1).
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+
+/// Maximum age a previously fetched `jwks_uri` may still be served when
+/// upstream discovery returns a transient transport error, timeout, 429, or 5xx.
+const DISCOVERY_STALE_TTL: Duration = Duration::from_secs(86_400);
+
+/// Coalesces concurrent OIDC discovery refreshes per issuer without blocking
+/// cache hits for other issuers.
+#[derive(Default)]
+struct IssuerDiscoveryCache {
+    entries: HashMap<String, DiscoveredIssuer>,
+    inflight: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+}
 
 /// Everything the HTTP layer needs to serve a request.
 pub struct ApiState {
@@ -58,7 +70,9 @@ pub struct ApiState {
     /// report arrives.
     require_attestations: bool,
     /// Cached OIDC discovery documents, keyed by issuer URL.
-    discovery: Mutex<HashMap<String, DiscoveredIssuer>>,
+    discovery: Mutex<IssuerDiscoveryCache>,
+    /// Shared HTTP client for OIDC issuer discovery (reuses TLS/connections).
+    discovery_client: reqwest::Client,
     /// The workflow admission M4 wires in (§11, §14.1).
     ///
     /// Always `Some` once M4's [`WorkflowSetup`] builds the services: the MCP
@@ -209,13 +223,11 @@ impl ApiState {
         molecule: Option<daimyo_launcher::MoleculeRunners>,
     ) -> Result<Self, Problem> {
         let verifier = task_token_verifier(&engine.store, &signer, public_base_url.clone()).await?;
-        let authenticator = Authenticator::new(
-            ::reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("reqwest client builds"),
-            verifier,
-        );
+        let discovery_client = ::reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest discovery client builds");
+        let authenticator = Authenticator::new(discovery_client.clone(), verifier);
         let issuer = Arc::new(TaskTokenIssuer::new(
             public_base_url.clone(),
             signer.clone(),
@@ -245,7 +257,8 @@ impl ApiState {
             authenticator,
             issuer,
             public_base_url,
-            discovery: Mutex::new(HashMap::new()),
+            discovery: Mutex::new(IssuerDiscoveryCache::default()),
+            discovery_client,
             workflow: Some(Arc::new(WorkflowAdmission::new(
                 workflow.deps.clone(),
                 workflow.authz.clone(),
@@ -582,72 +595,188 @@ impl ApiState {
         })
     }
 
-    /// The `jwks_uri` of `issuer`, from the discovery cache when it is fresh.
+    /// The `jwks_uri` of `issuer`, from the discovery cache when fresh,
+    /// coalesced per issuer on refresh, and falling back to a bounded stale
+    /// entry only on transient upstream failures.
     async fn jwks_uri(&self, issuer: &Url) -> Result<Url, Problem> {
-        let key = issuer.to_string();
-        if let Some(cached) = self.cached_jwks_uri(&key) {
-            return Ok(cached);
-        }
-        let mut discovery_url = issuer.clone();
-        discovery_url.set_path(&format!(
-            "{}/.well-known/openid-configuration",
-            discovery_url.path().trim_end_matches('/')
-        ));
-        let body = reqwest::Client::new()
-            .get(discovery_url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|err| unavailable(format!("issuer discovery failed: {err}")))?;
-        if !body.status().is_success() {
-            return Err(unavailable(format!(
-                "issuer discovery for {issuer} returned {}",
-                body.status()
-            )));
-        }
-        let document: Value = body
-            .json()
-            .await
-            .map_err(|err| unavailable(format!("issuer discovery was not JSON: {err}")))?;
-        let jwks_uri = document
-            .get("jwks_uri")
-            .and_then(Value::as_str)
-            .and_then(|uri| Url::parse(uri).ok())
-            .ok_or_else(|| {
-                unavailable(format!(
-                    "issuer discovery for {issuer} published no jwks_uri"
-                ))
-            })?;
-        self.store_jwks_uri(key, jwks_uri.clone());
-        Ok(jwks_uri)
-    }
-
-    /// The cached `jwks_uri` for `issuer`, when the entry is still fresh.
-    fn cached_jwks_uri(&self, issuer: &str) -> Option<Url> {
-        let cache = self
-            .discovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache
-            .get(issuer)
-            .filter(|entry| entry.fetched_at.elapsed() < DISCOVERY_TTL)
-            .map(|entry| entry.jwks_uri.clone())
-    }
-
-    /// Records the `jwks_uri` of `issuer`.
-    fn store_jwks_uri(&self, issuer: String, jwks_uri: Url) {
-        let mut cache = self
-            .discovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.insert(
+        resolve_jwks_uri(
+            &self.discovery,
+            &self.discovery_client,
             issuer,
-            DiscoveredIssuer {
-                jwks_uri,
-                fetched_at: std::time::Instant::now(),
-            },
+            DISCOVERY_TTL,
+            DISCOVERY_STALE_TTL,
+        )
+        .await
+    }
+}
+
+fn discovery_gate(
+    cache: &Mutex<IssuerDiscoveryCache>,
+    issuer: &str,
+    fresh_ttl: Duration,
+) -> (Option<Url>, Arc<tokio::sync::Mutex<()>>) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = guard
+        .entries
+        .get(issuer)
+        .filter(|entry| entry.fetched_at.elapsed() < fresh_ttl)
+    {
+        return (
+            Some(entry.jwks_uri.clone()),
+            Arc::new(tokio::sync::Mutex::new(())),
         );
     }
+    let gate = match guard.inflight.get(issuer).and_then(Weak::upgrade) {
+        Some(existing) => existing,
+        None => {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            guard
+                .inflight
+                .insert(issuer.to_owned(), Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    (None, gate)
+}
+
+fn fresh_or_stale_jwks_uri(
+    cache: &Mutex<IssuerDiscoveryCache>,
+    issuer: &str,
+    fresh_ttl: Duration,
+    stale_ttl: Duration,
+) -> (Option<Url>, Option<Url>) {
+    let guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.entries.get(issuer) {
+        Some(entry) if entry.fetched_at.elapsed() < fresh_ttl => {
+            (Some(entry.jwks_uri.clone()), None)
+        }
+        Some(entry) if entry.fetched_at.elapsed() < stale_ttl => {
+            (None, Some(entry.jwks_uri.clone()))
+        }
+        _ => (None, None),
+    }
+}
+
+fn store_jwks_uri(cache: &Mutex<IssuerDiscoveryCache>, issuer: String, jwks_uri: Url) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.entries.insert(
+        issuer,
+        DiscoveredIssuer {
+            jwks_uri,
+            fetched_at: std::time::Instant::now(),
+        },
+    );
+}
+
+fn clear_discovery_inflight(
+    cache: &Mutex<IssuerDiscoveryCache>,
+    issuer: &str,
+    gate: &Arc<tokio::sync::Mutex<()>>,
+) {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard
+        .inflight
+        .get(issuer)
+        .and_then(Weak::upgrade)
+        .is_some_and(|current| Arc::ptr_eq(&current, gate))
+    {
+        guard.inflight.remove(issuer);
+    }
+}
+
+async fn resolve_jwks_uri(
+    cache: &Mutex<IssuerDiscoveryCache>,
+    client: &reqwest::Client,
+    issuer: &Url,
+    fresh_ttl: Duration,
+    stale_ttl: Duration,
+) -> Result<Url, Problem> {
+    let key = issuer.to_string();
+    let (fresh, _) = fresh_or_stale_jwks_uri(cache, &key, fresh_ttl, stale_ttl);
+    if let Some(cached) = fresh {
+        return Ok(cached);
+    }
+    let (cached, gate) = discovery_gate(cache, &key, fresh_ttl);
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let _flight = gate.lock().await;
+    let (fresh, stale) = fresh_or_stale_jwks_uri(cache, &key, fresh_ttl, stale_ttl);
+    if let Some(cached) = fresh {
+        clear_discovery_inflight(cache, &key, &gate);
+        return Ok(cached);
+    }
+    let mut discovery_url = issuer.clone();
+    discovery_url.set_path(&format!(
+        "{}/.well-known/openid-configuration",
+        discovery_url.path().trim_end_matches('/')
+    ));
+    let fetched = match client.get(discovery_url).send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                resp.json::<Value>()
+                    .await
+                    .map_err(|err| {
+                        (
+                            unavailable(format!("issuer discovery was not JSON: {err}")),
+                            false,
+                        )
+                    })
+                    .and_then(|document| {
+                        document
+                            .get("jwks_uri")
+                            .and_then(Value::as_str)
+                            .and_then(|uri| Url::parse(uri).ok())
+                            .ok_or_else(|| {
+                                (
+                                    unavailable(format!(
+                                        "issuer discovery for {issuer} published no jwks_uri"
+                                    )),
+                                    false,
+                                )
+                            })
+                    })
+            } else {
+                let transient =
+                    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                Err((
+                    unavailable(format!("issuer discovery for {issuer} returned {status}")),
+                    transient,
+                ))
+            }
+        }
+        Err(err) => Err((unavailable(format!("issuer discovery failed: {err}")), true)),
+    };
+    let result = match fetched {
+        Ok(jwks_uri) => {
+            store_jwks_uri(cache, key.clone(), jwks_uri.clone());
+            Ok(jwks_uri)
+        }
+        Err((problem, true)) => {
+            if let Some(fallback) = stale {
+                tracing::warn!(
+                    issuer = %issuer,
+                    detail = problem.detail.as_deref().unwrap_or(problem.title.as_str()),
+                    "issuer discovery failed transiently; serving cached jwks_uri within stale window"
+                );
+                Ok(fallback)
+            } else {
+                Err(problem)
+            }
+        }
+        Err((problem, false)) => Err(problem),
+    };
+    clear_discovery_inflight(cache, &key, &gate);
+    result
 }
 
 impl std::fmt::Debug for ApiState {
@@ -1003,5 +1132,162 @@ mod org_authorizer_tests {
 
         drop(held);
         blocked.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod issuer_discovery_tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn spawn_discovery_server(
+        hits: Arc<AtomicUsize>,
+        status: Arc<Mutex<StatusCode>>,
+        jwks_uri: String,
+    ) -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let hits = hits.clone();
+                let status = status.clone();
+                let jwks_uri = jwks_uri.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let code = *status.lock().unwrap();
+                    if code.is_success() {
+                        (
+                            code,
+                            axum::Json(serde_json::json!({ "jwks_uri": jwks_uri })),
+                        )
+                    } else {
+                        (code, axum::Json(serde_json::json!({ "error": "down" })))
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_discovery_misses_coalesce_to_one_upstream_call() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(Mutex::new(StatusCode::OK));
+        let issuer = spawn_discovery_server(
+            hits.clone(),
+            status,
+            "https://issuer.example/jwks".to_owned(),
+        )
+        .await;
+        let cache = Arc::new(Mutex::new(IssuerDiscoveryCache::default()));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let futs = (0..8).map(|_| {
+            let cache = cache.clone();
+            let client = client.clone();
+            let issuer = issuer.clone();
+            async move {
+                resolve_jwks_uri(
+                    &cache,
+                    &client,
+                    &issuer,
+                    Duration::from_secs(300),
+                    Duration::from_secs(3600),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        let results = futures::future::join_all(futs).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        for url in results {
+            assert_eq!(url.as_str(), "https://issuer.example/jwks");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_if_error_serves_only_transient_failures_within_stale_window() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE));
+        let issuer = spawn_discovery_server(
+            hits.clone(),
+            status.clone(),
+            "https://issuer.example/jwks".to_owned(),
+        )
+        .await;
+        let cache = Mutex::new(IssuerDiscoveryCache::default());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // Cold 503 fails closed.
+        assert!(
+            resolve_jwks_uri(
+                &cache,
+                &client,
+                &issuer,
+                Duration::from_secs(60),
+                Duration::from_secs(3600),
+            )
+            .await
+            .is_err()
+        );
+
+        // Warm entry within stale TTL survives upstream 503.
+        let cached = Url::parse("https://issuer.example/cached-jwks").unwrap();
+        cache.lock().unwrap().entries.insert(
+            issuer.to_string(),
+            DiscoveredIssuer {
+                jwks_uri: cached.clone(),
+                fetched_at: std::time::Instant::now() - Duration::from_secs(120),
+            },
+        );
+        let fallback = resolve_jwks_uri(
+            &cache,
+            &client,
+            &issuer,
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback, cached);
+
+        // Non-transient 404 must not mask a configuration error with stale cache.
+        *status.lock().unwrap() = StatusCode::NOT_FOUND;
+        assert!(
+            resolve_jwks_uri(
+                &cache,
+                &client,
+                &issuer,
+                Duration::from_secs(60),
+                Duration::from_secs(3600),
+            )
+            .await
+            .is_err()
+        );
+
+        // Stale entry older than stale_ttl fails closed even on 503.
+        *status.lock().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
+        assert!(
+            resolve_jwks_uri(
+                &cache,
+                &client,
+                &issuer,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            )
+            .await
+            .is_err()
+        );
     }
 }
